@@ -87,7 +87,7 @@ class AppSplashScreen(QWidget):
         layout.addWidget(self.lbl_title)
 
         self.lbl_subtitle = QLabel(
-            "Bit-Exact Disassembly • Cloud AI Synthesizer • Behavioral Equivalence",
+            "Bit-Exact Disassembly • Hybrid AI Synthesizer • Behavioral Equivalence",
             self.container
         )
         self.lbl_subtitle.setStyleSheet("font-size: 12px; color: #94A3B8;")

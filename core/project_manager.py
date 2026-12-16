@@ -215,6 +215,15 @@ class ProjectManager:
         self._write_metadata(metadata)
         return metadata
 
+    def save_disasm(self, asm_text: str, filename: str = "firmware.asm") -> Path:
+        """Сохраняет отредактированный ассемблерный листинг в каталог disasm."""
+        if not self.asm_dir:
+            raise RuntimeError("Проект не инициализирован.")
+        self.asm_dir.mkdir(parents=True, exist_ok=True)
+        out = self.asm_dir / Path(filename).name
+        out.write_text(asm_text, encoding="utf-8")
+        return out
+
     def save_reconstructed_cpp(self, cpp_code: str, filename: str = "reconstructed.cpp") -> Path:
         """Сохраняет реконструированный C++ код в каталог reconstructed_src."""
         if not self.src_dir:

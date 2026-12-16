@@ -1,5 +1,7 @@
 # gui/main_window.py
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 _curr = Path(__file__).resolve()
@@ -23,15 +25,17 @@ from core.behavioral_verifier import BehavioralVerifier
 from core.config_manager import config
 from core.cpp_compiler import CppCompiler
 from core.emulator.emulator_engine import EmulatorEngine
+from core.hardware_manager import HardwareManager
 from core.i18n import tr
 from core.project_manager import ProjectManager
 from core.toolchain_finder import ToolchainFinder, ToolchainPaths
 
 from gui.highlighters import AsmHighlighter, CppHighlighter
 from gui.icons import create_app_icon
-from gui.theme_manager import get_theme_stylesheet
+from gui.theme_manager import get_theme_stylesheet, normalize_theme_name
 from gui.widgets.ai_dock import AIDockWidget
 from gui.widgets.code_editor import CodeEditor
+from gui.widgets.dump_mcu_dialog import DumpMcuDialog
 from gui.widgets.help_dialog import HelpDialog
 from gui.widgets.serial_dock import SerialDockWidget
 from gui.widgets.settings_dialog import SettingsDialog
@@ -63,6 +67,17 @@ class PipelineWorker(QThread):
                 )
                 self.result_ready.emit({"type": "disasm_verify", "result": res})
 
+            elif self.action_name == "reasm_verify":
+                backend = self.kwargs["backend"]
+                res = backend.verify_asm_file(
+                    self.kwargs["orig_hex"],
+                    self.kwargs["asm_file"],
+                    self.kwargs["reasm_hex"],
+                    mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
+                    segments=self.kwargs.get("segments"),
+                )
+                self.result_ready.emit({"type": "reasm_verify", "result": res})
+
             elif self.action_name == "ai_reconstruct":
                 orchestrator = self.kwargs["orchestrator"]
                 res = orchestrator.full_ai_pipeline(
@@ -70,6 +85,15 @@ class PipelineWorker(QThread):
                     self.kwargs.get("mcu_type", "atmega328p"),
                 )
                 self.result_ready.emit({"type": "ai_reconstruct", "result": res})
+
+            elif self.action_name == "compile_cpp":
+                compiler = self.kwargs["compiler"]
+                res = compiler.compile_cpp(
+                    self.kwargs["cpp_code"],
+                    self.kwargs["output_hex"],
+                    mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
+                )
+                self.result_ready.emit({"type": "compile_cpp", "result": res})
 
             elif self.action_name == "verify_io":
                 verifier = self.kwargs["verifier"]
@@ -79,6 +103,42 @@ class PipelineWorker(QThread):
                     mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
                 )
                 self.result_ready.emit({"type": "verify_io", "result": res})
+
+            elif self.action_name == "dump_mcu":
+                hw: HardwareManager = self.kwargs["hardware"]
+                port = self.kwargs["port"]
+                mcu_type = self.kwargs["mcu_type"]
+                programmer = self.kwargs["programmer"]
+                baudrate = int(self.kwargs["baudrate"])
+                check_sec = bool(self.kwargs.get("check_security", False))
+                tmp_out = Path(self.kwargs["temp_output"])
+
+                security_res = None
+                if check_sec:
+                    security_res = hw.read_mcu_security_and_fuses(
+                        port=port,
+                        mcu_type=mcu_type,
+                        programmer=programmer,
+                        baudrate=baudrate,
+                        include_fuses=True,
+                    )
+
+                dump_res = hw.dump_flash(
+                    port=port,
+                    output_path=tmp_out,
+                    mcu_type=mcu_type,
+                    programmer=programmer,
+                    baudrate=baudrate,
+                )
+                self.result_ready.emit({
+                    "type": "dump_mcu",
+                    "result": {
+                        "dump": dump_res,
+                        "security": security_res,
+                        "temp_output": str(tmp_out),
+                        "mcu_type": mcu_type,
+                    },
+                })
 
         except Exception as e:
             self.error.emit(str(e))
@@ -94,9 +154,7 @@ class MainWindow(QMainWindow):
         ws = Path(workspace_dir) if workspace_dir is not None else (ROOT_DIR / "workspace")
         self.pm = ProjectManager(workspace_dir=ws)
 
-        self.toolchain = toolchain or ToolchainFinder.find_all_tools(
-            config.get("custom_toolchain_dir") or None
-        )
+        self.toolchain = toolchain or self._discover_toolchain()
         self._init_services()
 
         self.current_project_dir: Path | None = None
@@ -109,11 +167,23 @@ class MainWindow(QMainWindow):
         self._init_ui()
         self.apply_theme()
 
+    @staticmethod
+    def _discover_toolchain(force_refresh: bool = False) -> ToolchainPaths:
+        return ToolchainFinder.find_all_tools(
+            custom_bin_dir=config.get("custom_toolchain_dir") or None,
+            custom_avrdude_path=config.get("custom_avrdude_path") or None,
+            custom_simavr_path=config.get("custom_simavr_path") or None,
+            force_refresh=force_refresh,
+        )
+
     def _init_services(self) -> None:
-        custom_dir = config.get("custom_toolchain_dir") or None
         self.backend = AVRBackend(toolchain=self.toolchain)
-        self.compiler = CppCompiler(custom_bin_dir=custom_dir)
+        self.compiler = CppCompiler(toolchain=self.toolchain)
         self.verifier = BehavioralVerifier(EmulatorEngine(toolchain=self.toolchain))
+        self.hardware = HardwareManager(
+            avrdude_path=str(self.toolchain.avrdude) if self.toolchain.avrdude else "avrdude",
+            avrdude_conf=self.toolchain.avrdude_conf,
+        )
         self.orchestrator = self._build_orchestrator()
 
     @staticmethod
@@ -132,55 +202,67 @@ class MainWindow(QMainWindow):
     def _init_menu(self):
         menu = self.menuBar()
 
-        file_menu = menu.addMenu(tr("menu_file"))
-        file_menu.addAction(tr("btn_new_project"), self.action_new_project)
-        file_menu.addAction(tr("btn_open_project"), self.action_open_project)
-        file_menu.addAction(tr("btn_open_hex"), self.action_open_hex)
-        file_menu.addSeparator()
-        file_menu.addAction("Выход / Exit", self.close)
+        self.file_menu = menu.addMenu(tr("menu_file"))
+        self.act_m_new = self.file_menu.addAction(tr("btn_new_project"), self.action_new_project)
+        self.act_m_open_proj = self.file_menu.addAction(tr("btn_open_project"), self.action_open_project)
+        self.act_m_open_hex = self.file_menu.addAction(tr("btn_open_hex"), self.action_open_hex)
+        self.act_m_dump = self.file_menu.addAction(tr("btn_dump_mcu"), self.action_dump_mcu)
+        self.file_menu.addSeparator()
+        self.act_m_exit = self.file_menu.addAction(tr("menu_exit"), self.close)
 
-        tools_menu = menu.addMenu(tr("menu_tools"))
+        self.tools_menu = menu.addMenu(tr("menu_tools"))
+        self.act_m_disasm = self.tools_menu.addAction(tr("btn_disasm_verify"), self.action_disasm_verify)
+        self.act_m_reasm = self.tools_menu.addAction(tr("btn_reasm_verify"), self.action_reasm_verify)
+        self.act_m_ai = self.tools_menu.addAction(tr("btn_ai_reconstruct"), self.action_ai_reconstruct)
+        self.act_m_compile = self.tools_menu.addAction(tr("btn_compile_cpp"), self.action_compile_cpp)
+        self.act_m_verify_io = self.tools_menu.addAction(tr("btn_verify_io"), self.action_verify_io)
+
         self._pipeline_actions.extend([
-            tools_menu.addAction(tr("btn_disasm_verify"), self.action_disasm_verify),
-            tools_menu.addAction(tr("btn_ai_reconstruct"), self.action_ai_reconstruct),
-            tools_menu.addAction(tr("btn_compile_cpp"), self.action_compile_cpp),
-            tools_menu.addAction(tr("btn_verify_io"), self.action_verify_io),
+            self.act_m_dump,
+            self.act_m_disasm,
+            self.act_m_reasm,
+            self.act_m_ai,
+            self.act_m_compile,
+            self.act_m_verify_io,
         ])
 
-        menu.addAction(tr("menu_settings"), self.open_settings)
-        menu.addAction(tr("menu_help"), self.open_help)
+        self.act_m_settings = menu.addAction(tr("menu_settings"), self.open_settings)
+        self.act_m_help = menu.addAction(tr("menu_help"), self.open_help)
 
     def _init_ui(self):
+        theme_name = normalize_theme_name(str(config.get("theme", "dark")))
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
         asm_container = QWidget()
         asm_lay = QVBoxLayout(asm_container)
         asm_lay.setContentsMargins(0, 0, 0, 0)
-        asm_lay.addWidget(QLabel(f"  {tr('tab_asm')}"))
-        self.asm_editor = CodeEditor()
-        self.asm_highlighter = AsmHighlighter(self.asm_editor.document())
+        self.lbl_tab_asm = QLabel(f"  {tr('tab_asm')}")
+        asm_lay.addWidget(self.lbl_tab_asm)
+        self.asm_editor = CodeEditor(theme_name=theme_name)
+        self.asm_highlighter = AsmHighlighter(self.asm_editor.document(), theme_name=theme_name)
         asm_lay.addWidget(self.asm_editor)
         splitter.addWidget(asm_container)
 
         cpp_container = QWidget()
         cpp_lay = QVBoxLayout(cpp_container)
         cpp_lay.setContentsMargins(0, 0, 0, 0)
-        cpp_lay.addWidget(QLabel(f"  {tr('tab_cpp')}"))
-        self.cpp_editor = CodeEditor()
-        self.cpp_highlighter = CppHighlighter(self.cpp_editor.document())
+        self.lbl_tab_cpp = QLabel(f"  {tr('tab_cpp')}")
+        cpp_lay.addWidget(self.lbl_tab_cpp)
+        self.cpp_editor = CodeEditor(theme_name=theme_name)
+        self.cpp_highlighter = CppHighlighter(self.cpp_editor.document(), theme_name=theme_name)
         cpp_lay.addWidget(self.cpp_editor)
         splitter.addWidget(cpp_container)
 
         splitter.setSizes([650, 700])
         self.setCentralWidget(splitter)
 
-        self.dock_terminal = SerialDockWidget(self)
+        self.dock_terminal = SerialDockWidget(self, theme_name=theme_name)
         self.dock_terminal.setWindowTitle(tr("dock_terminal"))
         self.dock_terminal.setObjectName("dock_terminal")
         self.serial_dock = self.dock_terminal
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.dock_terminal)
 
-        self.ai_dock = AIDockWidget(self)
+        self.ai_dock = AIDockWidget(self, theme_name=theme_name)
         self.dock_ai = QDockWidget(tr("dock_ai"), self)
         self.dock_ai.setWidget(self.ai_dock)
         self.dock_ai.setObjectName("dock_ai")
@@ -189,50 +271,92 @@ class MainWindow(QMainWindow):
         toolbar = QToolBar("Main Toolbar")
         self.addToolBar(toolbar)
 
-        toolbar.addAction(tr("btn_new_project"), self.action_new_project)
-        toolbar.addAction(tr("btn_open_project"), self.action_open_project)
-        toolbar.addAction(tr("btn_open_hex"), self.action_open_hex)
+        self.act_t_new = toolbar.addAction(tr("btn_new_project"), self.action_new_project)
+        self.act_t_open_proj = toolbar.addAction(tr("btn_open_project"), self.action_open_project)
+        self.act_t_open_hex = toolbar.addAction(tr("btn_open_hex"), self.action_open_hex)
+        self.act_t_dump = toolbar.addAction(tr("btn_dump_mcu"), self.action_dump_mcu)
         toolbar.addSeparator()
+        self.act_t_disasm = toolbar.addAction(tr("btn_disasm_verify"), self.action_disasm_verify)
+        self.act_t_reasm = toolbar.addAction(tr("btn_reasm_verify"), self.action_reasm_verify)
+        self.act_t_ai = toolbar.addAction(tr("btn_ai_reconstruct"), self.action_ai_reconstruct)
+        self.act_t_compile = toolbar.addAction(tr("btn_compile_cpp"), self.action_compile_cpp)
+        self.act_t_verify_io = toolbar.addAction(tr("btn_verify_io"), self.action_verify_io)
         self._pipeline_actions.extend([
-            toolbar.addAction(tr("btn_disasm_verify"), self.action_disasm_verify),
-            toolbar.addAction(tr("btn_ai_reconstruct"), self.action_ai_reconstruct),
-            toolbar.addAction(tr("btn_compile_cpp"), self.action_compile_cpp),
-            toolbar.addAction(tr("btn_verify_io"), self.action_verify_io),
+            self.act_t_dump,
+            self.act_t_disasm,
+            self.act_t_reasm,
+            self.act_t_ai,
+            self.act_t_compile,
+            self.act_t_verify_io,
         ])
         toolbar.addSeparator()
-        toolbar.addAction(tr("btn_settings"), self.open_settings)
+        self.act_t_settings = toolbar.addAction(tr("btn_settings"), self.open_settings)
 
         toolbar.addSeparator()
 
         self.btn_toggle_terminal = QPushButton("⌨")
+        self.btn_toggle_terminal.setObjectName("dockToggleBtn")
         self.btn_toggle_terminal.setToolTip(tr("dock_terminal"))
         self.btn_toggle_terminal.setFixedSize(28, 28)
         self.btn_toggle_terminal.setCheckable(True)
         self.btn_toggle_terminal.setChecked(True)
-        self.btn_toggle_terminal.setStyleSheet(
-            "QPushButton { font-size: 16px; border: none; border-radius: 4px; }"
-            "QPushButton:hover { background: #1E293B; }"
-            "QPushButton:checked { background: #0284C7; color: white; }"
-        )
         self.btn_toggle_terminal.clicked.connect(self._toggle_terminal_dock)
         toolbar.addWidget(self.btn_toggle_terminal)
 
         self.btn_toggle_ai = QPushButton("🧠")
+        self.btn_toggle_ai.setObjectName("dockToggleBtn")
         self.btn_toggle_ai.setToolTip(tr("dock_ai"))
         self.btn_toggle_ai.setFixedSize(28, 28)
         self.btn_toggle_ai.setCheckable(True)
         self.btn_toggle_ai.setChecked(True)
-        self.btn_toggle_ai.setStyleSheet(
-            "QPushButton { font-size: 16px; border: none; border-radius: 4px; }"
-            "QPushButton:hover { background: #1E293B; }"
-            "QPushButton:checked { background: #0284C7; color: white; }"
-        )
         self.btn_toggle_ai.clicked.connect(self._toggle_ai_dock)
         toolbar.addWidget(self.btn_toggle_ai)
 
         self.dock_terminal.visibilityChanged.connect(self.btn_toggle_terminal.setChecked)
         self.dock_ai.visibilityChanged.connect(self.btn_toggle_ai.setChecked)
 
+        self.statusBar().showMessage(tr("status_ready"))
+
+    def retranslate_ui(self) -> None:
+        """Обновляет все видимые тексты главного окна и доков без перезапуска."""
+        self.setWindowTitle(tr("app_title"))
+
+        self.file_menu.setTitle(tr("menu_file"))
+        self.act_m_new.setText(tr("btn_new_project"))
+        self.act_m_open_proj.setText(tr("btn_open_project"))
+        self.act_m_open_hex.setText(tr("btn_open_hex"))
+        self.act_m_dump.setText(tr("btn_dump_mcu"))
+        self.act_m_exit.setText(tr("menu_exit"))
+
+        self.tools_menu.setTitle(tr("menu_tools"))
+        self.act_m_disasm.setText(tr("btn_disasm_verify"))
+        self.act_m_reasm.setText(tr("btn_reasm_verify"))
+        self.act_m_ai.setText(tr("btn_ai_reconstruct"))
+        self.act_m_compile.setText(tr("btn_compile_cpp"))
+        self.act_m_verify_io.setText(tr("btn_verify_io"))
+
+        self.act_m_settings.setText(tr("menu_settings"))
+        self.act_m_help.setText(tr("menu_help"))
+
+        self.act_t_new.setText(tr("btn_new_project"))
+        self.act_t_open_proj.setText(tr("btn_open_project"))
+        self.act_t_open_hex.setText(tr("btn_open_hex"))
+        self.act_t_dump.setText(tr("btn_dump_mcu"))
+        self.act_t_disasm.setText(tr("btn_disasm_verify"))
+        self.act_t_reasm.setText(tr("btn_reasm_verify"))
+        self.act_t_ai.setText(tr("btn_ai_reconstruct"))
+        self.act_t_compile.setText(tr("btn_compile_cpp"))
+        self.act_t_verify_io.setText(tr("btn_verify_io"))
+        self.act_t_settings.setText(tr("btn_settings"))
+
+        self.lbl_tab_asm.setText(f"  {tr('tab_asm')}")
+        self.lbl_tab_cpp.setText(f"  {tr('tab_cpp')}")
+        self.dock_ai.setWindowTitle(tr("dock_ai"))
+        self.btn_toggle_terminal.setToolTip(tr("dock_terminal"))
+        self.btn_toggle_ai.setToolTip(tr("dock_ai"))
+
+        self.ai_dock.retranslate_ui()
+        self.dock_terminal.retranslate_ui()
         self.statusBar().showMessage(tr("status_ready"))
 
     def _set_pipeline_enabled(self, enabled: bool) -> None:
@@ -266,26 +390,44 @@ class MainWindow(QMainWindow):
         self._set_pipeline_enabled(True)
 
     def apply_theme(self):
-        theme_name = str(config.get("theme", "dark"))
+        theme_name = normalize_theme_name(str(config.get("theme", "dark")))
         self.setStyleSheet(get_theme_stylesheet(theme_name))
+        self.asm_editor.apply_theme(theme_name)
+        self.cpp_editor.apply_theme(theme_name)
+        self.asm_highlighter.set_theme(theme_name)
+        self.cpp_highlighter.set_theme(theme_name)
+        self.ai_dock.apply_theme(theme_name)
+        self.dock_terminal.apply_theme(theme_name)
 
     def open_settings(self):
         prev_lang = config.get("language")
-        prev_tc_dir = config.get("custom_toolchain_dir")
+        prev_tc = (
+            config.get("custom_toolchain_dir"),
+            config.get("custom_avrdude_path"),
+            config.get("custom_simavr_path"),
+        )
         dlg = SettingsDialog(self)
         if dlg.exec():
             self.apply_theme()
-            new_tc_dir = config.get("custom_toolchain_dir")
-            if new_tc_dir != prev_tc_dir:
-                self.toolchain = ToolchainFinder.find_all_tools(new_tc_dir or None)
+            new_tc = (
+                config.get("custom_toolchain_dir"),
+                config.get("custom_avrdude_path"),
+                config.get("custom_simavr_path"),
+            )
+            if new_tc != prev_tc:
+                self.toolchain = self._discover_toolchain(force_refresh=True)
                 self._init_services()
             else:
                 self.orchestrator = self._build_orchestrator()
 
-            msg = "Настройки применены!"
+            if not self.current_project_dir:
+                self.current_mcu = str(config.get("default_mcu", "atmega328p"))
+            self.dock_terminal.set_default_baudrate(int(config.get("default_baudrate", 115200)))
+
             if config.get("language") != prev_lang:
-                msg += "\nДля полной смены языка интерфейса перезапустите приложение."
-            QMessageBox.information(self, "OK", msg)
+                self.retranslate_ui()
+
+            QMessageBox.information(self, "OK", "Настройки применены!")
 
     def open_help(self):
         dlg = HelpDialog(self)
@@ -296,7 +438,9 @@ class MainWindow(QMainWindow):
         if not ok or not name.strip():
             return
         try:
-            self.current_project_dir = self.pm.create_project(name, self.current_mcu)
+            mcu = str(config.get("default_mcu", "atmega328p"))
+            self.current_project_dir = self.pm.create_project(name, mcu)
+            self.current_mcu = mcu
         except (ValueError, FileExistsError, OSError) as exc:
             QMessageBox.warning(self, "Не удалось создать проект", str(exc))
             return
@@ -360,6 +504,50 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Файл заблокирован: {saved_path.name}")
         QMessageBox.information(self, "Backup OK", f"{tr('msg_backup_ok')}\n{sha256}")
 
+    def action_dump_mcu(self):
+        if not self.current_project_dir:
+            self.action_new_project()
+            if not self.current_project_dir:
+                return
+
+        if self.pm.get_original_firmware_path() is not None:
+            QMessageBox.warning(
+                self,
+                "Внимание",
+                "В этом проекте уже сохранён защищённый оригинал прошивки. "
+                "Создайте новый проект для чтения новой платы.",
+            )
+            return
+
+        if self.dock_terminal.serial_client.is_connected:
+            QMessageBox.warning(
+                self,
+                "Порт занят",
+                "Отключите Serial-терминал перед запуском avrdude, чтобы освободить COM-порт.",
+            )
+            return
+
+        dlg = DumpMcuDialog(
+            self,
+            default_mcu=self.current_mcu,
+            avrdude_found=self.toolchain.avrdude is not None,
+        )
+        if not dlg.exec():
+            return
+
+        params = dlg.get_params()
+        fd, raw_tmp = tempfile.mkstemp(prefix="mcu_dump_", suffix=".hex")
+        os.close(fd)
+        Path(raw_tmp).unlink(missing_ok=True)
+
+        self._start_worker(
+            "dump_mcu",
+            tr("status_dump_progress"),
+            hardware=self.hardware,
+            temp_output=raw_tmp,
+            **params,
+        )
+
     def action_disasm_verify(self):
         if not self.current_project_dir:
             QMessageBox.warning(self, "Внимание", "Сначала создайте проект и откройте HEX/BIN файл.")
@@ -382,6 +570,40 @@ class MainWindow(QMainWindow):
             asm_out=asm_out,
             reasm_hex=reasm_out,
             mcu_type=self.current_mcu,
+        )
+
+    def action_reasm_verify(self):
+        if not self.current_project_dir:
+            QMessageBox.warning(self, "Внимание", "Сначала создайте или откройте проект.")
+            return
+        orig_fw = self.pm.get_original_firmware_path()
+        if orig_fw is None:
+            QMessageBox.warning(self, "Внимание", "В проекте не найден оригинал прошивки.")
+            return
+        asm_text = self.asm_editor.toPlainText()
+        if not asm_text.strip():
+            QMessageBox.warning(self, "Внимание", "Редактор ASM пуст.")
+            return
+
+        try:
+            asm_file = self.pm.save_disasm(asm_text)
+        except Exception as exc:
+            QMessageBox.critical(self, "Ошибка сохранения", str(exc))
+            return
+
+        reasm_ext = orig_fw.suffix.lower() if orig_fw.suffix.lower() in (".hex", ".ihex", ".ihx", ".bin") else ".bin"
+        reasm_out = self.current_project_dir / "disasm" / f"reasm{reasm_ext}"
+        segments = self.disasm_meta.get("segments") if isinstance(self.disasm_meta, dict) else None
+
+        self._start_worker(
+            "reasm_verify",
+            tr("status_reasm_progress"),
+            backend=self.backend,
+            orig_hex=orig_fw,
+            asm_file=asm_file,
+            reasm_hex=reasm_out,
+            mcu_type=self.current_mcu,
+            segments=segments,
         )
 
     def action_ai_reconstruct(self):
@@ -407,17 +629,19 @@ class MainWindow(QMainWindow):
 
         try:
             self.pm.save_reconstructed_cpp(code)
-            out_hex = self.current_project_dir / "reconstructed_src" / "reconstructed.hex"
-            res = self.compiler.compile_cpp(code, out_hex, self.current_mcu)
         except Exception as exc:
             QMessageBox.critical(self, "Build Error", str(exc))
             return
 
-        if res.get("success"):
-            self.statusBar().showMessage("C++ успешно скомпилирован!")
-            QMessageBox.information(self, "Build OK", "Реконструированный C++ успешно собран в .HEX!")
-        else:
-            QMessageBox.critical(self, "Build Error", f"Ошибка компиляции:\n{res.get('error')}")
+        out_hex = self.current_project_dir / "reconstructed_src" / "reconstructed.hex"
+        self._start_worker(
+            "compile_cpp",
+            tr("status_compile_progress"),
+            compiler=self.compiler,
+            cpp_code=code,
+            output_hex=out_hex,
+            mcu_type=self.current_mcu,
+        )
 
     def action_verify_io(self):
         if not self.current_project_dir:
@@ -447,7 +671,7 @@ class MainWindow(QMainWindow):
         w_type = data.get("type")
         res = data.get("result") or {}
 
-        if w_type == "disasm_verify":
+        if w_type in ("disasm_verify", "reasm_verify"):
             disasm = res.get("disassembly")
             if isinstance(disasm, dict) and "asm_text" in disasm:
                 self.disasm_meta = disasm
@@ -472,6 +696,56 @@ class MainWindow(QMainWindow):
             else:
                 self.statusBar().showMessage("Ошибка дизассемблирования / сборки.")
                 QMessageBox.critical(self, "Ошибка", str(res.get("error", "Неизвестная ошибка.")))
+
+        elif w_type == "compile_cpp":
+            if res.get("success"):
+                self.statusBar().showMessage("C++ успешно скомпилирован!")
+                QMessageBox.information(self, "Build OK", "Реконструированный C++ успешно собран в .HEX!")
+            else:
+                self.statusBar().showMessage("Ошибка компиляции C++.")
+                QMessageBox.critical(self, "Build Error", f"Ошибка компиляции:\n{res.get('error')}")
+
+        elif w_type == "dump_mcu":
+            tmp_path = Path(res["temp_output"]) if res.get("temp_output") else None
+            dump_res = res.get("dump") or {}
+            sec_res = res.get("security")
+            try:
+                if dump_res.get("success") and tmp_path and tmp_path.is_file():
+                    saved_path, sha256 = self.pm.save_original_firmware(tmp_path)
+                    self.current_mcu = str(res.get("mcu_type", self.current_mcu))
+                    self.disasm_meta = None
+                    lines = [f"{tr('msg_backup_ok')}\n{sha256}", f"Файл: {saved_path.name}"]
+                    if isinstance(sec_res, dict) and sec_res.get("success"):
+                        sinfo = sec_res.get("security_info") or {}
+                        lines.append(f"Lock-биты: {sinfo.get('raw_value')} — {sinfo.get('description')}")
+                        fuses = sec_res.get("fuses") or {}
+                        if fuses:
+                            fuse_str = ", ".join(f"{k}={v}" for k, v in fuses.items())
+                            lines.append(f"Fuse-биты: {fuse_str}")
+                        for w in sec_res.get("warnings") or []:
+                            lines.append(f"⚠ {w}")
+                    elif isinstance(sec_res, dict) and sec_res.get("error"):
+                        lines.append(f"⚠ Lock/Fuse: {sec_res['error']}")
+                    self.statusBar().showMessage(f"Дамп считан и заблокирован: {saved_path.name}")
+                    QMessageBox.information(self, "Dump OK", "\n\n".join(lines))
+                else:
+                    err = str(dump_res.get("error", "Не удалось считать Flash."))
+                    if isinstance(sec_res, dict) and sec_res.get("success"):
+                        sinfo = sec_res.get("security_info") or {}
+                        if sinfo.get("is_read_protected"):
+                            err += f"\n\nLock-биты: {sinfo.get('description')}"
+                        for w in sec_res.get("warnings") or []:
+                            err += f"\n⚠ {w}"
+                    self.statusBar().showMessage("Ошибка чтения прошивки с платы.")
+                    QMessageBox.critical(self, "Ошибка чтения МК", err)
+            except Exception as exc:
+                QMessageBox.critical(self, "Ошибка сохранения дампа", str(exc))
+            finally:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
         elif w_type == "ai_reconstruct":
             annotated = res.get("annotated_functions") or []

@@ -10,7 +10,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from core.mcu_profiles import MCU_PROFILES
-from core.toolchain_finder import find_tool
+from core.toolchain_finder import ToolchainPaths, find_tool
 
 _INCLUDE_RE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]', re.IGNORECASE)
 _FORBIDDEN_PP_RE = re.compile(r"^\s*#\s*(?:include_next|embed)\b", re.IGNORECASE)
@@ -68,10 +68,21 @@ def check_cpp_safety(cpp_code: str) -> str | None:
 
 
 class CppCompiler:
-    def __init__(self, custom_bin_dir: str | Path | None = None):
+    def __init__(
+        self,
+        custom_bin_dir: str | Path | None = None,
+        toolchain: ToolchainPaths | None = None,
+    ):
         self.custom_bin_dir = custom_bin_dir
-        self.gcc_path = find_tool("avr-gcc", custom_bin_dir)
-        self.gpp_path = find_tool("avr-g++", custom_bin_dir)
+        self.toolchain = toolchain
+        if toolchain is not None and not custom_bin_dir:
+            self.gcc_path = toolchain.avr_gcc
+            self.gpp_path = toolchain.avr_gpp
+            self.objcopy_path = toolchain.avr_objcopy
+        else:
+            self.gcc_path = find_tool("avr-gcc", custom_bin_dir)
+            self.gpp_path = find_tool("avr-g++", custom_bin_dir)
+            self.objcopy_path = find_tool("avr-objcopy", custom_bin_dir)
 
     def check_tools(self) -> bool:
         return self.gcc_path is not None or self.gpp_path is not None
@@ -146,7 +157,7 @@ class CppCompiler:
                     "error": res.stderr.strip(),
                 }
 
-            objcopy = find_tool("avr-objcopy", self.custom_bin_dir)
+            objcopy = self.objcopy_path or find_tool("avr-objcopy", self.custom_bin_dir)
             if not objcopy:
                 return {"success": False, "error": "avr-objcopy не найден."}
 

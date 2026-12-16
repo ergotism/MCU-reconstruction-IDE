@@ -1,0 +1,3884 @@
+From fc9d1425d082dc4d58dce864ccf57078f087ab2b Mon Sep 17 00:00:00 2001
+From: MCU IDE Dev <dev@local>
+Date: Wed, 16 Dec 2026 06:43:37 +0000
+Subject: [PATCH] Stage 2: Reliable AVR pipeline, multi-segment HEX, and GUI
+ polish
+
+---
+ core/backends/avr_backend.py   | 334 ++++++++++++------
+ core/cpp_compiler.py           |  21 +-
+ core/hardware_manager.py       |  43 ++-
+ core/i18n.py                   |  55 ++-
+ core/mcu_profiles.py           |  59 +++-
+ core/project_manager.py        |   9 +
+ core/toolchain_finder.py       | 284 ++++++++++++----
+ gui/highlighters.py            | 153 ++++++---
+ gui/main_window.py             | 398 ++++++++++++++++++----
+ gui/splash_screen.py           |   2 +-
+ gui/theme_manager.py           | 597 ++++++++++++++++++++-------------
+ gui/widgets/ai_dock.py         |  64 ++--
+ gui/widgets/code_editor.py     |  64 ++--
+ gui/widgets/dump_mcu_dialog.py | 164 +++++++++
+ gui/widgets/help_dialog.py     |  41 ++-
+ gui/widgets/serial_dock.py     |  66 +++-
+ gui/widgets/settings_dialog.py |  59 +++-
+ main.py                        |   6 +-
+ tests/test_p1_avr_and_gui.py   | 421 +++++++++++++++++++++++
+ 19 files changed, 2180 insertions(+), 660 deletions(-)
+ create mode 100644 gui/widgets/dump_mcu_dialog.py
+ create mode 100644 tests/test_p1_avr_and_gui.py
+
+diff --git a/core/backends/avr_backend.py b/core/backends/avr_backend.py
+index cb83ee5..4eb5b97 100644
+--- a/core/backends/avr_backend.py
++++ b/core/backends/avr_backend.py
+@@ -32,8 +32,8 @@ from core.hex_utils import (
+     DEFAULT_MAX_FILE_BYTES,
+     DEFAULT_MAX_SPAN_BYTES,
+     check_file_size,
+-    hex_to_flat_bytes,
+     is_hex_path,
++    load_intel_hex,
+ )
+ from core.mcu_profiles import MCU_PROFILES
+ from core.toolchain_finder import ToolchainFinder, ToolchainPaths
+@@ -45,6 +45,8 @@ _ELIDED_ZEROS_PATTERN = re.compile(r"^\s*\.\.\.\s*$")
+ _HEX_ADDR_PATTERN = re.compile(r"0x([0-9a-fA-F]+)")
+ _REL_OFFSET_PATTERN = re.compile(r"\.\s*([+-]\s*\d+)")
+ _DANGEROUS_ASM_DIRECTIVE_PATTERN = re.compile(r"(?im)^\s*\.(?:incbin|include)\b")
++_SECTION_META_PATTERN = re.compile(r"^\s*;\s*@section\s+(\.[A-Za-z0-9_]+)\s+(0x[0-9a-fA-F]+|\d+)\s*$")
++_SAFE_SECTION_NAME_PATTERN = re.compile(r"^\.[A-Za-z0-9_]+$")
+ 
+ _UNCONDITIONAL_CF = frozenset({"jmp", "call", "rjmp", "rcall"})
+ _SUBPROCESS_TIMEOUT_SEC = 60
+@@ -102,6 +104,19 @@ def _check_asm_safety(asm_text: str) -> Optional[str]:
+     return None
+ 
+ 
++def _extract_segments_from_asm(asm_text: str) -> List[Dict[str, Any]]:
++    """Извлекает карту сегментов из служебных комментариев '; @section .name 0xADDR'."""
++    result: List[Dict[str, Any]] = []
++    for line in asm_text.splitlines():
++        m = _SECTION_META_PATTERN.match(line)
++        if m:
++            sec_name = m.group(1)
++            sec_addr = int(m.group(2), 0)
++            if _SAFE_SECTION_NAME_PATTERN.match(sec_name) and sec_addr >= 0:
++                result.append({"name": sec_name, "start": sec_addr})
++    return result
++
++
+ class AVRBackend(BaseBackend):
+     """Бэкенд дизассемблирования и сборки прошивок для микроконтроллеров AVR."""
+ 
+@@ -143,27 +158,73 @@ class AVRBackend(BaseBackend):
+             missing.append("avr-gcc (или avr-ld)")
+         return (len(missing) == 0), missing
+ 
+-    def _prepare_binary(
++    def _prepare_segment_binaries(
+         self,
+         firmware_path: Path,
+         temp_dir: Path,
+         max_span_bytes: int = DEFAULT_MAX_SPAN_BYTES,
+-    ) -> Tuple[Path, int, List[Dict[str, int]]]:
+-        """Подготавливает плоский бинарник для avr-objdump, безопасно проверяя лимиты."""
++    ) -> Tuple[List[Tuple[str, int, int, Path]], int, List[Dict[str, Any]]]:
++        """
++        Подготавливает один или несколько бинарных файлов сегментов для avr-objdump.
++        Для многосегментного Intel HEX (например, приложение + бутлоадер) каждый сегмент
++        выносится в отдельную секцию .seg_N, чтобы не заполнять разрывы лишними 0xFF.
++        """
+         if is_hex_path(firmware_path):
+-            flat, base_addr, seg_tuples = hex_to_flat_bytes(
++            ih, seg_tuples = load_intel_hex(
+                 firmware_path,
+                 max_file_bytes=DEFAULT_MAX_FILE_BYTES,
+                 max_span_bytes=max_span_bytes,
+             )
+-            bin_path = temp_dir / f"{firmware_path.stem}_converted.bin"
+-            bin_path.write_bytes(flat)
+-            segments = [{"start": s, "end": e} for s, e in seg_tuples]
+-            return bin_path, base_addr, segments
++            if not seg_tuples:
++                return [], 0, []
++
++            prepared: List[Tuple[str, int, int, Path]] = []
++            segments: List[Dict[str, Any]] = []
++            single = len(seg_tuples) == 1
++            for idx, (start, end) in enumerate(seg_tuples):
++                sec_name = ".text" if single else f".seg_{idx}"
++                seg_bytes = bytes(ih.tobinstr(start=start, end=end - 1))
++                seg_file = temp_dir / (
++                    f"{firmware_path.stem}_converted.bin" if single else f"seg_{idx}.bin"
++                )
++                seg_file.write_bytes(seg_bytes)
++                prepared.append((sec_name, start, end, seg_file))
++                segments.append({"name": sec_name, "start": start, "end": end})
++            return prepared, seg_tuples[0][0], segments
+ 
+         size = check_file_size(firmware_path, max_file_bytes=max_span_bytes)
+-        segments = [{"start": 0, "end": size}] if size > 0 else []
+-        return firmware_path, 0, segments
++        if size == 0:
++            return [], 0, []
++        return [(".text", 0, size, firmware_path)], 0, [{"name": ".text", "start": 0, "end": size}]
++
++    def _run_objdump(self, avr_arch: str, base_addr: int, bin_file: Path) -> str:
++        cmd = [
++            str(self.tools.avr_objdump),
++            "-m", avr_arch,
++            "-D",
++            "-z",  # не сворачивать нулевые блоки в '...'
++            "-b", "binary",
++            f"--adjust-vma=0x{base_addr:x}",
++            str(bin_file),
++        ]
++        try:
++            proc = subprocess.run(
++                cmd,
++                stdout=subprocess.PIPE,
++                stderr=subprocess.PIPE,
++                text=True,
++                errors="replace",
++                creationflags=_win_creation_flags(),
++                timeout=_SUBPROCESS_TIMEOUT_SEC,
++            )
++        except subprocess.TimeoutExpired as exc:
++            raise RuntimeError(
++                f"avr-objdump превысил таймаут ({_SUBPROCESS_TIMEOUT_SEC} с)."
++            ) from exc
++
++        if proc.returncode != 0:
++            raise RuntimeError(f"avr-objdump вернул ошибку: {proc.stderr.strip()}")
++        return proc.stdout
+ 
+     def disassemble(
+         self,
+@@ -188,46 +249,29 @@ class AVRBackend(BaseBackend):
+ 
+         with tempfile.TemporaryDirectory(prefix="mcu_disasm_") as tmp:
+             tmp_path = Path(tmp)
+-            bin_file, base_addr, segments = self._prepare_binary(
++            prepared, base_addr, segments = self._prepare_segment_binaries(
+                 p, tmp_path, max_span_bytes=max_span_bytes
+             )
+-
+-            if not segments:
++            if not prepared:
+                 raise ValueError(f"Файл прошивки пуст: {p}")
+ 
+-            cmd = [
+-                str(self.tools.avr_objdump),
+-                "-m", avr_arch,
+-                "-D",
+-                "-z",  # не сворачивать нулевые блоки в '...'
+-                "-b", "binary",
+-                f"--adjust-vma=0x{base_addr:x}",
+-                str(bin_file),
+-            ]
++            section_dumps: List[Tuple[str, int, str]] = []
++            for sec_name, start, _end, bin_file in prepared:
++                stdout = self._run_objdump(avr_arch, start, bin_file)
++                section_dumps.append((sec_name, start, stdout))
+ 
+-            try:
+-                proc = subprocess.run(
+-                    cmd,
+-                    stdout=subprocess.PIPE,
+-                    stderr=subprocess.PIPE,
+-                    text=True,
+-                    errors="replace",
+-                    creationflags=_win_creation_flags(),
+-                    timeout=_SUBPROCESS_TIMEOUT_SEC,
++            if len(section_dumps) == 1 and section_dumps[0][0] == ".text" and section_dumps[0][1] == 0:
++                parsed = self.parse_objdump_to_asm(
++                    objdump_text=section_dumps[0][2],
++                    mcu_type=mcu_type,
++                    source_name=p.name,
++                )
++            else:
++                parsed = self._parse_section_dumps(
++                    section_dumps=section_dumps,
++                    mcu_type=mcu_type,
++                    source_name=p.name,
+                 )
+-            except subprocess.TimeoutExpired as exc:
+-                raise RuntimeError(
+-                    f"avr-objdump превысил таймаут ({_SUBPROCESS_TIMEOUT_SEC} с)."
+-                ) from exc
+-
+-            if proc.returncode != 0:
+-                raise RuntimeError(f"avr-objdump вернул ошибку: {proc.stderr.strip()}")
+-
+-            parsed = self.parse_objdump_to_asm(
+-                objdump_text=proc.stdout,
+-                mcu_type=mcu_type,
+-                source_name=p.name,
+-            )
+ 
+         parsed["base_addr"] = base_addr
+         parsed["segments"] = segments
+@@ -256,6 +300,19 @@ class AVRBackend(BaseBackend):
+         source_name: str = "",
+     ) -> dict[str, Any]:
+         """Двухпроходный парсинг вывода avr-objdump в собираемый GNU ASM + метаданные."""
++        return self._parse_section_dumps(
++            section_dumps=[(".text", 0, objdump_text)],
++            mcu_type=mcu_type,
++            source_name=source_name,
++        )
++
++    def _parse_section_dumps(
++        self,
++        section_dumps: List[Tuple[str, int, str]],
++        mcu_type: str = "atmega328p",
++        source_name: str = "",
++    ) -> dict[str, Any]:
++        """Парсит один или несколько сегментов objdump с общим пространством меток."""
+         profile = self._get_profile(mcu_type)
+         vectors_cfg: Dict[int, str] = dict(profile.get("vectors", {}))
+         gcc_mcu = str(profile.get("gcc_mcu", mcu_type))
+@@ -263,35 +320,38 @@ class AVRBackend(BaseBackend):
+ 
+         # (addr, raw_bytes_list, mnem, ops, comment, is_raw_data)
+         instructions: List[Tuple[int, List[str], str, str, str, bool]] = []
++        insn_section: Dict[int, str] = {}
+         known_addrs: set[int] = set()
+         raw_data_words = 0
+ 
+-        for line in objdump_text.splitlines():
+-            if _ELIDED_ZEROS_PATTERN.match(line):
+-                raise ValueError(
+-                    "Обнаружена строка '...' (свёрнутые нулевые байты) в выводе objdump. "
+-                    "Передайте флаг -z в avr-objdump, чтобы сохранить побитовую точность."
+-                )
+-            m = _INST_PATTERN.match(line)
+-            if not m:
+-                continue
+-
+-            addr = int(m.group(1), 16)
+-            byte_tokens = [b.lower() for b in m.group(2).split()]
+-            mnem = m.group(3).lower()
+-            ops_raw = (m.group(4) or "").strip()
+-
+-            ops = ops_raw
+-            comment = ""
+-            if ";" in ops_raw:
+-                ops, comment = (part.strip() for part in ops_raw.split(";", 1))
+-
+-            is_raw_data = mnem.startswith(".") or mnem == "unknown"
+-            if is_raw_data:
+-                raw_data_words += 1
+-
+-            instructions.append((addr, byte_tokens, mnem, ops, comment, is_raw_data))
+-            known_addrs.add(addr)
++        for sec_name, _sec_start, objdump_text in section_dumps:
++            for line in objdump_text.splitlines():
++                if _ELIDED_ZEROS_PATTERN.match(line):
++                    raise ValueError(
++                        "Обнаружена строка '...' (свёрнутые нулевые байты) в выводе objdump. "
++                        "Передайте флаг -z в avr-objdump, чтобы сохранить побитовую точность."
++                    )
++                m = _INST_PATTERN.match(line)
++                if not m:
++                    continue
++
++                addr = int(m.group(1), 16)
++                byte_tokens = [b.lower() for b in m.group(2).split()]
++                mnem = m.group(3).lower()
++                ops_raw = (m.group(4) or "").strip()
++
++                ops = ops_raw
++                comment = ""
++                if ";" in ops_raw:
++                    ops, comment = (part.strip() for part in ops_raw.split(";", 1))
++
++                is_raw_data = mnem.startswith(".") or mnem == "unknown"
++                if is_raw_data:
++                    raw_data_words += 1
++
++                instructions.append((addr, byte_tokens, mnem, ops, comment, is_raw_data))
++                insn_section[addr] = sec_name
++                known_addrs.add(addr)
+ 
+         # Определяем реальную границу таблицы векторов по цели вектора RESET (на 0x0000),
+         # чтобы в коротких bare-metal прошивках (где код начинается раньше 0x0068)
+@@ -412,21 +472,36 @@ class AVRBackend(BaseBackend):
+         vtable: Dict[int, str] = dict(sorted(active_vectors.items()))
+ 
+         # Второй проход: генерация чистого GNU ASM
++        is_multi = len(section_dumps) > 1 or (section_dumps and (section_dumps[0][0] != ".text" or section_dumps[0][1] != 0))
++        first_sec_name = section_dumps[0][0] if section_dumps else ".text"
+         asm_out: List[str] = [
+             "; ==========================================================================",
+             "; RECONSTRUCTED GNU ASSEMBLY DUMP (MCU RECONSTRUCTION IDE)",
+             f"; Source: {source_name or 'memory'}",
+             f"; Target: {gcc_mcu.upper()} ({avr_arch})",
+             "; ==========================================================================",
+-            '.section .text,"ax",@progbits',
+-            ".global __vectors",
+         ]
++        if is_multi:
++            for sec_name, sec_start, _dump in section_dumps:
++                asm_out.append(f"; @section {sec_name} 0x{sec_start:04X}")
++
++        asm_out.extend([
++            f'.section {first_sec_name},"ax",@progbits',
++            ".global __vectors",
++        ])
+         if "reset_handler" in used_names:
+             asm_out.append(".global reset_handler")
+         asm_out.append("")
+         asm_out.append("__vectors:")
+ 
++        current_sec = first_sec_name
+         for addr, byte_tokens, mnem, ops, comment, is_raw_data in instructions:
++            sec = insn_section.get(addr, first_sec_name)
++            if sec != current_sec:
++                asm_out.append("")
++                asm_out.append(f'.section {sec},"ax",@progbits')
++                current_sec = sec
++
+             if addr in labels:
+                 asm_out.append(f"\n{labels[addr]}:")
+ 
+@@ -500,11 +575,12 @@ class AVRBackend(BaseBackend):
+                 "error": "Ни avr-gcc, ни avr-ld не найдены в тулчейне.",
+             }
+ 
++        try:
++            asm_text = asm_p.read_text(encoding="utf-8", errors="replace")
++        except OSError as exc:
++            return {"success": False, "output_path": None, "error": f"Ошибка чтения ASM: {exc}"}
++
+         if not allow_includes:
+-            try:
+-                asm_text = asm_p.read_text(encoding="utf-8", errors="replace")
+-            except OSError as exc:
+-                return {"success": False, "output_path": None, "error": f"Ошибка чтения ASM: {exc}"}
+             safety_err = _check_asm_safety(asm_text)
+             if safety_err:
+                 return {"success": False, "output_path": None, "error": safety_err}
+@@ -514,11 +590,22 @@ class AVRBackend(BaseBackend):
+         gcc_mcu = str(profile.get("gcc_mcu", mcu_type))
+         ld_emul = str(profile.get("ld_emulation", avr_arch))
+ 
+-        text_base = 0
+-        if segments:
+-            first = segments[0]
+-            if isinstance(first, dict) and "start" in first:
+-                text_base = int(first["start"])
++        eff_segments = list(segments) if segments else _extract_segments_from_asm(asm_text)
++        normalized_segments: List[Tuple[str, int]] = []
++        for idx, seg in enumerate(eff_segments):
++            if not isinstance(seg, dict) or "start" not in seg:
++                continue
++            sec_name = str(seg.get("name") or (".text" if len(eff_segments) == 1 else f".seg_{idx}"))
++            if not _SAFE_SECTION_NAME_PATTERN.match(sec_name):
++                return {
++                    "success": False,
++                    "output_path": None,
++                    "error": f"Недопустимое имя секции: {sec_name!r}",
++                }
++            normalized_segments.append((sec_name, int(seg["start"])))
++
++        if not normalized_segments:
++            normalized_segments = [(".text", 0)]
+ 
+         flags = _win_creation_flags()
+ 
+@@ -549,23 +636,23 @@ class AVRBackend(BaseBackend):
+             if p_as.returncode != 0:
+                 return {"success": False, "output_path": None, "error": f"Ошибка avr-as:\n{p_as.stderr}"}
+ 
++            is_single_text = len(normalized_segments) == 1 and normalized_segments[0][0] == ".text"
+             if self.tools.avr_gcc:
+-                cmd_ld = [
+-                    str(self.tools.avr_gcc),
+-                    f"-mmcu={gcc_mcu}",
+-                    "-nostdlib",
+-                    f"-Wl,-Ttext=0x{text_base:x}",
+-                    "-o", str(elf_file),
+-                    str(obj_file),
+-                ]
++                cmd_ld = [str(self.tools.avr_gcc), f"-mmcu={gcc_mcu}", "-nostdlib"]
++                if is_single_text:
++                    cmd_ld.append(f"-Wl,-Ttext=0x{normalized_segments[0][1]:x}")
++                else:
++                    for sec_name, sec_start in normalized_segments:
++                        cmd_ld.append(f"-Wl,--section-start={sec_name}=0x{sec_start:x}")
++                cmd_ld.extend(["-o", str(elf_file), str(obj_file)])
+             else:
+-                cmd_ld = [
+-                    str(self.tools.avr_ld),
+-                    "-m", ld_emul,
+-                    f"-Ttext=0x{text_base:x}",
+-                    "-o", str(elf_file),
+-                    str(obj_file),
+-                ]
++                cmd_ld = [str(self.tools.avr_ld), "-m", ld_emul]
++                if is_single_text:
++                    cmd_ld.append(f"-Ttext=0x{normalized_segments[0][1]:x}")
++                else:
++                    for sec_name, sec_start in normalized_segments:
++                        cmd_ld.append(f"--section-start={sec_name}=0x{sec_start:x}")
++                cmd_ld.extend(["-o", str(elf_file), str(obj_file)])
+ 
+             try:
+                 p_ld = subprocess.run(
+@@ -585,14 +672,13 @@ class AVRBackend(BaseBackend):
+ 
+             out_format = "ihex" if is_hex_path(out_p) else "binary"
+             out_p.parent.mkdir(parents=True, exist_ok=True)
+-            cmd_copy = [
+-                str(self.tools.avr_objcopy),
+-                "-O", out_format,
+-                "-j", ".text",
+-                "-j", ".data",
+-                str(elf_file),
+-                str(out_p),
+-            ]
++            cmd_copy = [str(self.tools.avr_objcopy), "-O", out_format]
++            if is_single_text:
++                cmd_copy.extend(["-j", ".text", "-j", ".data"])
++            else:
++                for sec_name, _sec_start in normalized_segments:
++                    cmd_copy.extend(["-j", sec_name])
++            cmd_copy.extend([str(elf_file), str(out_p)])
+             try:
+                 p_copy = subprocess.run(
+                     cmd_copy,
+@@ -684,3 +770,41 @@ class AVRBackend(BaseBackend):
+             "assembly": asm_res,
+             "verification": verification,
+         }
++
++    def verify_asm_file(
++        self,
++        original_firmware: Union[str, Path],
++        asm_file: Union[str, Path],
++        reassembled_output: Union[str, Path],
++        mcu_type: str = "atmega328p",
++        segments: Optional[List[dict]] = None,
++    ) -> dict[str, Any]:
++        """Пересобирает существующий (отредактированный) .asm и сверяет с оригиналом."""
++        asm_res = self.assemble(
++            asm_file,
++            reassembled_output,
++            mcu_type=mcu_type,
++            segments=segments,
++        )
++        if not asm_res["success"]:
++            return {
++                "success": False,
++                "is_verified": False,
++                "stage": "assemble",
++                "error": asm_res.get("error", "Ошибка сборки ASM."),
++            }
++        try:
++            verification = BinaryVerifier.compare_files(original_firmware, reassembled_output)
++        except Exception as exc:
++            return {
++                "success": False,
++                "is_verified": False,
++                "stage": "verify",
++                "error": f"Ошибка побитовой верификации: {exc}",
++            }
++        return {
++            "success": True,
++            "is_verified": bool(verification["is_exact_match"]),
++            "assembly": asm_res,
++            "verification": verification,
++        }
+diff --git a/core/cpp_compiler.py b/core/cpp_compiler.py
+index 489918c..01f424b 100644
+--- a/core/cpp_compiler.py
++++ b/core/cpp_compiler.py
+@@ -10,7 +10,7 @@ if str(ROOT_DIR) not in sys.path:
+     sys.path.insert(0, str(ROOT_DIR))
+ 
+ from core.mcu_profiles import MCU_PROFILES
+-from core.toolchain_finder import find_tool
++from core.toolchain_finder import ToolchainPaths, find_tool
+ 
+ _INCLUDE_RE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]', re.IGNORECASE)
+ _FORBIDDEN_PP_RE = re.compile(r"^\s*#\s*(?:include_next|embed)\b", re.IGNORECASE)
+@@ -68,10 +68,21 @@ def check_cpp_safety(cpp_code: str) -> str | None:
+ 
+ 
+ class CppCompiler:
+-    def __init__(self, custom_bin_dir: str | Path | None = None):
++    def __init__(
++        self,
++        custom_bin_dir: str | Path | None = None,
++        toolchain: ToolchainPaths | None = None,
++    ):
+         self.custom_bin_dir = custom_bin_dir
+-        self.gcc_path = find_tool("avr-gcc", custom_bin_dir)
+-        self.gpp_path = find_tool("avr-g++", custom_bin_dir)
++        self.toolchain = toolchain
++        if toolchain is not None and not custom_bin_dir:
++            self.gcc_path = toolchain.avr_gcc
++            self.gpp_path = toolchain.avr_gpp
++            self.objcopy_path = toolchain.avr_objcopy
++        else:
++            self.gcc_path = find_tool("avr-gcc", custom_bin_dir)
++            self.gpp_path = find_tool("avr-g++", custom_bin_dir)
++            self.objcopy_path = find_tool("avr-objcopy", custom_bin_dir)
+ 
+     def check_tools(self) -> bool:
+         return self.gcc_path is not None or self.gpp_path is not None
+@@ -146,7 +157,7 @@ class CppCompiler:
+                     "error": res.stderr.strip(),
+                 }
+ 
+-            objcopy = find_tool("avr-objcopy", self.custom_bin_dir)
++            objcopy = self.objcopy_path or find_tool("avr-objcopy", self.custom_bin_dir)
+             if not objcopy:
+                 return {"success": False, "error": "avr-objcopy не найден."}
+ 
+diff --git a/core/hardware_manager.py b/core/hardware_manager.py
+index 0d9b188..4b5f236 100644
+--- a/core/hardware_manager.py
++++ b/core/hardware_manager.py
+@@ -88,10 +88,11 @@ class HardwareManager:
+         mcu_type: str = "atmega328p",
+         programmer: str = "arduino",
+         baudrate: int = 115200,
++        include_fuses: bool = False,
+     ) -> dict:
+         """
+-        Считывает Lock-биты без чтения всей памяти.
+-        Примечание: через бутлоадер Arduino (Optiboot) реальные lock-биты могут не читаться
++        Считывает Lock-биты (и опционально Fuse-биты lfuse/hfuse/efuse) без чтения Flash.
++        Примечание: через бутлоадер Arduino (Optiboot) реальные lock/fuse-биты могут не читаться
+         (возвращается 0x00) — для точной проверки нужен ISP-программатор.
+         """
+         profile = MCU_PROFILES.get(mcu_type)
+@@ -99,15 +100,27 @@ class HardwareManager:
+             raise ValueError(f"Неизвестный тип MCU: {mcu_type}")
+ 
+         part = profile["avrdude_part"]
++        warnings: list[str] = []
+ 
+         with tempfile.TemporaryDirectory() as tmp_dir:
+-            lock_file = _validate_avrdude_file_path(Path(tmp_dir) / "lock.hex")
++            tmp_p = Path(tmp_dir)
++            lock_file = _validate_avrdude_file_path(tmp_p / "lock.hex")
+             try:
+                 cmd = self._base_cmd(part, programmer, port, baudrate)
+             except ValueError as exc:
+                 return {"success": False, "error": str(exc)}
+             cmd.extend(["-U", f"lock:r:{lock_file}:h"])
+ 
++            fuse_files: dict[str, Path] = {}
++            if include_fuses:
++                fuse_names = ["lfuse", "hfuse"]
++                if profile.get("has_efuse", False):
++                    fuse_names.append("efuse")
++                for fname in fuse_names:
++                    fpath = _validate_avrdude_file_path(tmp_p / f"{fname}.hex")
++                    fuse_files[fname] = fpath
++                    cmd.extend(["-U", f"{fname}:r:{fpath}:h"])
++
+             try:
+                 result = subprocess.run(
+                     cmd,
+@@ -135,7 +148,25 @@ class HardwareManager:
+                 raw_hex = lock_file.read_text(encoding="utf-8").strip()
+                 lock_val = int(raw_hex, 16)
+                 security_info = profile["lock_bit_parser"](lock_val)
+-                return {"success": True, "security_info": security_info}
++
++                fuses: dict[str, str] = {}
++                for fname, fpath in fuse_files.items():
++                    if fpath.is_file():
++                        f_val = int(fpath.read_text(encoding="utf-8").strip(), 16)
++                        fuses[fname] = f"0x{f_val:02X}"
++
++                if programmer.strip().lower() == "arduino" and lock_val == 0:
++                    warnings.append(
++                        "Бутлоадер Arduino (Optiboot) часто возвращает 0x00 вместо реальных "
++                        "lock/fuse-битов. Для точной проверки защиты используйте ISP-программатор."
++                    )
++
++                out: dict = {"success": True, "security_info": security_info}
++                if include_fuses:
++                    out["fuses"] = fuses
++                if warnings:
++                    out["warnings"] = warnings
++                return out
+             except Exception as e:
+                 return {"success": False, "error": f"Не удалось распарсить lock-бит: {e}"}
+ 
+@@ -184,6 +215,10 @@ class HardwareManager:
+ 
+         dump_validity = self._validate_dump(safe_out)
+         if not dump_validity["is_valid"]:
++            try:
++                safe_out.unlink(missing_ok=True)
++            except OSError:
++                pass
+             return {
+                 "success": False,
+                 "error": f"Дамп признан невалидным: {dump_validity['reason']}",
+diff --git a/core/i18n.py b/core/i18n.py
+index 26de5d8..d9d933b 100644
+--- a/core/i18n.py
++++ b/core/i18n.py
+@@ -2,7 +2,6 @@
+ import sys
+ from pathlib import Path
+ 
+-# Автопоиск корня проекта
+ _root = Path(__file__).resolve()
+ while _root.parent != _root:
+     if (_root / "core").exists():
+@@ -20,32 +19,37 @@ TRANSLATIONS = {
+         "menu_tools": "Инструменты",
+         "menu_settings": "Настройки",
+         "menu_help": "Справка",
+-        
++        "menu_exit": "Выход",
++
+         "btn_new_project": "Новый проект",
+         "btn_open_project": "Открыть проект",
+         "btn_open_hex": "Открыть .HEX / .BIN",
+         "btn_dump_mcu": "Считать с платы",
+         "btn_disasm_verify": "Дизассемблировать (Бит-в-бит)",
++        "btn_reasm_verify": "Пересобрать ASM",
+         "btn_ai_reconstruct": "Запустить AI-реконструкцию",
+         "btn_compile_cpp": "Скомпилировать C++",
+         "btn_verify_io": "Верификация Вход/Выход",
+         "btn_settings": "Настройки",
+-        
++
+         "tab_asm": "Ассемблерный листинг с комментариями (GNU ASM)",
+-        "tab_cpp": "Реконструированный C/C++ (Arduino compatible)",
++        "tab_cpp": "Реконструированный C/C++",
+         "dock_terminal": "Аппаратный терминал & Тестер",
+         "dock_ai": "Панель AI-аудита и Верификации",
+-        
++
+         "v1_title": "Верификация №1: Ассемблер Бит-в-Бит",
+         "v2_title": "Верификация №2: Поведение Вход/Выход",
+         "bugs_title": "Найденные уязвимости и аппаратные баги",
+-        "notes_title": "Заметки AI по реконструкции",
+-        
++        "notes_title": "Заметки AI и сводка аннотаций",
++
+         "status_ready": "Готов к работе",
+         "status_disasm_progress": "Дизассемблирование и побитовая проверка...",
++        "status_reasm_progress": "Сохранение, пересборка ASM и побитовая проверка...",
+         "status_ai_progress": "AI анализирует граф вызовов и ищет уязвимости...",
++        "status_compile_progress": "Компиляция C/C++ в .HEX...",
+         "status_io_progress": "Эмуляция и проверка реакций на тестовые стимулы...",
+-        
++        "status_dump_progress": "Чтение прошивки с микроконтроллера через avrdude...",
++
+         "msg_proj_created": "Проект успешно создан в папке:",
+         "msg_backup_ok": "Оригинал прошивки заблокирован от перезаписи (Read-Only)!\nSHA-256:",
+         "msg_v1_ok": "Верификация #1 пройдена: 100.00% побитовое совпадение с оригиналом!",
+@@ -60,6 +64,11 @@ TRANSLATIONS = {
+         "chk_autoscroll": "Автопрокрутка",
+         "btn_clear": "Очистить",
+         "btn_send": "Отправить",
++
++        "dump_dialog_title": "Считать прошивку с МК (avrdude)",
++        "dump_check_security": "Проверить Lock- и Fuse-биты перед чтением Flash",
++        "dump_start": "Считать Flash",
++        "btn_cancel": "Отмена",
+     },
+     "en": {
+         "app_title": "MCU Reverse & Verification IDE — Firmware Reconstruction & Audit",
+@@ -67,32 +76,37 @@ TRANSLATIONS = {
+         "menu_tools": "Tools",
+         "menu_settings": "Settings",
+         "menu_help": "Help",
+-        
++        "menu_exit": "Exit",
++
+         "btn_new_project": "New Project",
+         "btn_open_project": "Open Project",
+         "btn_open_hex": "Open .HEX / .BIN",
+         "btn_dump_mcu": "Dump from Board",
+         "btn_disasm_verify": "Disasm & Verify Bit-Exact",
++        "btn_reasm_verify": "Reassemble ASM",
+         "btn_ai_reconstruct": "Run AI Reconstruction",
+-        "btn_compile_cpp": "Compile Reconstructed C++",
++        "btn_compile_cpp": "Compile C++",
+         "btn_verify_io": "Run I/O Verification",
+         "btn_settings": "Settings",
+-        
++
+         "tab_asm": "Disassembled & Verified ASM (GNU Syntax)",
+-        "tab_cpp": "Reconstructed C/C++ (Arduino Compatible)",
++        "tab_cpp": "Reconstructed C/C++",
+         "dock_terminal": "Hardware Terminal & Tester",
+         "dock_ai": "AI Audit & Verification Panel",
+-        
++
+         "v1_title": "Verification #1: Bit-Exact ASM",
+         "v2_title": "Verification #2: I/O Behavioral",
+         "bugs_title": "Detected Vulnerabilities & Hardware Bugs",
+-        "notes_title": "AI Reconstruction Notes",
+-        
++        "notes_title": "AI Notes & Annotation Summary",
++
+         "status_ready": "Ready",
+         "status_disasm_progress": "Disassembling and bit-exact verifying...",
++        "status_reasm_progress": "Saving, reassembling ASM and verifying bit-exact...",
+         "status_ai_progress": "AI analyzing call graph and checking security...",
++        "status_compile_progress": "Compiling C/C++ into .HEX...",
+         "status_io_progress": "Simulating and verifying I/O behavior...",
+-        
++        "status_dump_progress": "Dumping flash memory from MCU via avrdude...",
++
+         "msg_proj_created": "Project successfully created in:",
+         "msg_backup_ok": "Original firmware locked (Read-Only)!\nSHA-256:",
+         "msg_v1_ok": "Verification #1 PASSED: 100.00% bit-exact match with original!",
+@@ -107,10 +121,15 @@ TRANSLATIONS = {
+         "chk_autoscroll": "Autoscroll",
+         "btn_clear": "Clear",
+         "btn_send": "Send",
+-    }
++
++        "dump_dialog_title": "Dump Firmware from MCU (avrdude)",
++        "dump_check_security": "Check Lock and Fuse bits before dumping Flash",
++        "dump_start": "Read Flash",
++        "btn_cancel": "Cancel",
++    },
+ }
+ 
+ 
+ def tr(key: str) -> str:
+     lang = config.get("language", "ru")
+-    return TRANSLATIONS.get(lang, TRANSLATIONS["en"]).get(key, key)
+\ No newline at end of file
++    return TRANSLATIONS.get(lang, TRANSLATIONS["en"]).get(key, key)
+diff --git a/core/mcu_profiles.py b/core/mcu_profiles.py
+index 79fd39c..88d2330 100644
+--- a/core/mcu_profiles.py
++++ b/core/mcu_profiles.py
+@@ -29,24 +29,56 @@ ATMEGA328P_VECTORS = {
+     0x0064: "SPM_READY",
+ }
+ 
++_BLB_MODE_MAP = {
++    0x03: (1, "No SPM/LPM restrictions"),
++    0x02: (2, "SPM write prohibited"),
++    0x00: (3, "SPM write & cross-section LPM prohibited"),
++    0x01: (4, "Cross-section LPM prohibited"),
++}
++
+ 
+ def parse_avr_lock_bits(lock_byte: int) -> dict:
+-    lb_mode = lock_byte & 0x03
++    """
++    Декодирует байт Lock-битов AVR (ATmega328P datasheet, разд. 27.1):
++    - биты 1:0 (LB2:LB1): общая защита Flash/EEPROM (0b01 — зарезервировано);
++    - биты 3:2 (BLB02:BLB01): защита секции приложения;
++    - биты 5:4 (BLB12:BLB11): защита секции бутлоадера.
++    """
++    byte_val = int(lock_byte) & 0xFF
++    lb_mode = byte_val & 0x03
++    blb0_bits = (byte_val >> 2) & 0x03
++    blb1_bits = (byte_val >> 4) & 0x03
+ 
+-    is_read_protected = (lb_mode == 0x00)
+-    is_write_protected = (lb_mode in [0x00, 0x02])
++    is_reserved = lb_mode == 0x01
++    is_read_protected = lb_mode == 0x00
++    is_write_protected = lb_mode in (0x00, 0x02)
+ 
+-    status_str = "No Protection (Read/Write OK)"
+-    if lb_mode == 0x02:
++    if lb_mode == 0x03:
++        mode: int | None = 1
++        status_str = "No Protection (Read/Write OK)"
++    elif lb_mode == 0x02:
++        mode = 2
+         status_str = "Write Protection Active (Further programming disabled)"
+     elif lb_mode == 0x00:
+-        status_str = "READOUT PROTECTION ACTIVE (Flash read locked)"
++        mode = 3
++        status_str = "READOUT PROTECTION ACTIVE (Flash read/verify locked)"
++    else:
++        mode = None
++        status_str = "RESERVED / INVALID LB2:LB1=0b01 (verify via ISP programmer)"
++
++    blb0_mode, blb0_desc = _BLB_MODE_MAP[blb0_bits]
++    blb1_mode, blb1_desc = _BLB_MODE_MAP[blb1_bits]
+ 
+     return {
+-        "raw_value": hex(lock_byte),
+-        "mode": 3 if lb_mode == 0 else (2 if lb_mode == 2 else 1),
++        "raw_value": hex(byte_val),
++        "mode": mode,
++        "is_reserved": is_reserved,
+         "is_read_protected": is_read_protected,
+         "is_write_protected": is_write_protected,
++        "blb0_mode": blb0_mode,
++        "blb0_description": blb0_desc,
++        "blb1_mode": blb1_mode,
++        "blb1_description": blb1_desc,
+         "description": status_str,
+     }
+ 
+@@ -59,10 +91,17 @@ MCU_PROFILES = {
+         "ld_emulation": "avr5",
+         "gcc_mcu": "atmega328p",      # Имя для avr-gcc / avr-g++
+         "avrdude_part": "m328p",      # Имя для avrdude
++        "f_cpu": 16000000,
+         "flash_size": 32 * 1024,
++        "sram_size": 2048,
+         "eeprom_size": 1024,
++        "has_efuse": True,
+         "signature": [0x1E, 0x95, 0x0F],
+         "vectors": ATMEGA328P_VECTORS,
+-        "lock_bit_parser": lambda byte_val: parse_avr_lock_bits(byte_val),
++        "lock_bit_parser": parse_avr_lock_bits,
+     }
+-}
+\ No newline at end of file
++}
++
++
++def get_mcu_profile(mcu_type: str) -> dict | None:
++    return MCU_PROFILES.get(mcu_type)
+diff --git a/core/project_manager.py b/core/project_manager.py
+index df158cd..f999346 100644
+--- a/core/project_manager.py
++++ b/core/project_manager.py
+@@ -215,6 +215,15 @@ class ProjectManager:
+         self._write_metadata(metadata)
+         return metadata
+ 
++    def save_disasm(self, asm_text: str, filename: str = "firmware.asm") -> Path:
++        """Сохраняет отредактированный ассемблерный листинг в каталог disasm."""
++        if not self.asm_dir:
++            raise RuntimeError("Проект не инициализирован.")
++        self.asm_dir.mkdir(parents=True, exist_ok=True)
++        out = self.asm_dir / Path(filename).name
++        out.write_text(asm_text, encoding="utf-8")
++        return out
++
+     def save_reconstructed_cpp(self, cpp_code: str, filename: str = "reconstructed.cpp") -> Path:
+         """Сохраняет реконструированный C++ код в каталог reconstructed_src."""
+         if not self.src_dir:
+diff --git a/core/toolchain_finder.py b/core/toolchain_finder.py
+index c55feae..0afafa9 100644
+--- a/core/toolchain_finder.py
++++ b/core/toolchain_finder.py
+@@ -1,14 +1,17 @@
+ """
+-Модуль автообнаружения кросс-компиляторов и утилит AVR Toolchain (avr-gcc, avr-as, avr-objdump, avrdude).
+-Ищет утилиты в системном PATH, каталогах Arduino15, PlatformIO, WinAVR, Linux /usr/bin и пользовательском каталоге.
++Модуль автообнаружения кросс-компиляторов и утилит AVR Toolchain (avr-gcc, avr-as, avr-objdump, avrdude, simavr).
++Ищет утилиты в системном PATH, каталогах Arduino15 (Windows/Linux/macOS), PlatformIO, WinAVR
++и пользовательских путях. Результаты кэшируются в памяти; каталоги сканируются один раз за вызов.
+ """
+ 
+-import sys
++from __future__ import annotations
++
+ import os
+ import shutil
+-from pathlib import Path
++import sys
+ from dataclasses import dataclass
+-from typing import Optional, List, Union
++from pathlib import Path
++from typing import Dict, List, Optional, Tuple, Union
+ 
+ _root = Path(__file__).resolve()
+ while _root.parent != _root:
+@@ -18,6 +21,8 @@ while _root.parent != _root:
+         break
+     _root = _root.parent
+ 
++_TOOLS_CACHE: Dict[Tuple[str, str, str], "ToolchainPaths"] = {}
++
+ 
+ @dataclass
+ class ToolchainPaths:
+@@ -35,132 +40,271 @@ class ToolchainPaths:
+     def is_avr_complete(self) -> bool:
+         """Проверка наличия минимального набора для дизассемблирования и сборки."""
+         return all([
+-            self.avr_gcc is not None,
++            self.avr_gcc is not None or self.avr_ld is not None,
+             self.avr_as is not None,
+             self.avr_objdump is not None,
+             self.avr_objcopy is not None,
+         ])
+ 
+ 
++def _normalize_opt_path(value: Optional[Union[str, Path]]) -> str:
++    if not value:
++        return ""
++    raw = str(value).strip()
++    if not raw:
++        return ""
++    try:
++        return str(Path(raw).expanduser().resolve())
++    except OSError:
++        return raw
++
++
++def _is_executable_file(path: Path) -> bool:
++    if not path.is_file():
++        return False
++    if os.name == "nt":
++        return True
++    return os.access(path, os.X_OK)
++
++
++def _dedupe_dirs(dirs: List[Path]) -> List[Path]:
++    seen: set[str] = set()
++    unique: List[Path] = []
++    for d in dirs:
++        try:
++            resolved = d.resolve()
++        except OSError:
++            continue
++        if not resolved.is_dir():
++            continue
++        key = str(resolved).lower() if os.name == "nt" else str(resolved)
++        if key not in seen:
++            seen.add(key)
++            unique.append(resolved)
++    return unique
++
++
+ def _get_extra_search_dirs(custom_bin_dir: Optional[Union[str, Path]] = None) -> List[Path]:
+-    """Формирует расширенный список каталогов поиска в Arduino15, PlatformIO и WinAVR."""
++    """Формирует дедуплицированный список каталогов поиска (Arduino15, PlatformIO, WinAVR)."""
+     extra_dirs: List[Path] = []
+ 
+-    # 1. Пользовательский путь имеет наивысший приоритет
+     if custom_bin_dir:
+-        p_custom = Path(custom_bin_dir)
+-        if p_custom.exists() and p_custom.is_dir():
+-            extra_dirs.append(p_custom.resolve())
++        extra_dirs.append(Path(custom_bin_dir).expanduser())
+ 
+-    # 2. Стандартные пути для Windows
+     if os.name == "nt":
+         local_appdata = os.environ.get("LOCALAPPDATA", "")
+         if local_appdata:
+             arduino_pkg = Path(local_appdata) / "Arduino15" / "packages"
+-            if arduino_pkg.exists():
+-                # Поиск avr-gcc в tools/avr-gcc/<version>/bin
+-                for p in arduino_pkg.glob("**/tools/avr-gcc/**/bin"):
+-                    extra_dirs.append(p)
+-                for p in arduino_pkg.glob("**/avr-gcc/**/bin"):
+-                    extra_dirs.append(p)
+-                for p in arduino_pkg.glob("**/tools/avrdude/**/bin"):
+-                    extra_dirs.append(p)
+-                for p in arduino_pkg.glob("**/avr/bin"):
+-                    extra_dirs.append(p)
++            if arduino_pkg.is_dir():
++                for pattern in (
++                    "*/tools/avr-gcc/*/bin",
++                    "*/tools/avrdude/*/bin",
++                    "*/avr/bin",
++                ):
++                    extra_dirs.extend(sorted(arduino_pkg.glob(pattern), reverse=True))
+ 
+         user_profile = os.environ.get("USERPROFILE", "")
+         if user_profile:
+             pio_pkg = Path(user_profile) / ".platformio" / "packages"
+-            if pio_pkg.exists():
+-                for p in pio_pkg.glob("**/toolchain-atmelavr/bin"):
+-                    extra_dirs.append(p)
+-                for p in pio_pkg.glob("**/tool-avrdude/bin"):
+-                    extra_dirs.append(p)
+-
+-        prog_files = os.environ.get("ProgramFiles(x86)", "C:\\Program Files (x86)")
+-        extra_dirs.append(Path("C:/WinAVR/bin"))
+-        extra_dirs.append(Path(prog_files) / "Arduino" / "hardware" / "tools" / "avr" / "bin")
+-        extra_dirs.append(Path("C:/Program Files/Arduino/hardware/tools/avr/bin"))
++            if pio_pkg.is_dir():
++                for pattern in ("toolchain-atmelavr*/bin", "tool-avrdude*/bin"):
++                    extra_dirs.extend(sorted(pio_pkg.glob(pattern), reverse=True))
++
++        prog_files_x86 = os.environ.get("ProgramFiles(x86)", "C:\\Program Files (x86)")
++        prog_files = os.environ.get("ProgramFiles", "C:\\Program Files")
++        extra_dirs.extend([
++            Path("C:/WinAVR/bin"),
++            Path(prog_files_x86) / "Arduino" / "hardware" / "tools" / "avr" / "bin",
++            Path(prog_files) / "Arduino" / "hardware" / "tools" / "avr" / "bin",
++        ])
+     else:
+-        # Linux / macOS
+         home = Path.home()
+-        arduino_pkg = home / ".arduino15" / "packages"
+-        if arduino_pkg.exists():
+-            for p in arduino_pkg.glob("**/tools/avr-gcc/**/bin"):
+-                extra_dirs.append(p)
+-            for p in arduino_pkg.glob("**/tools/avrdude/**/bin"):
+-                extra_dirs.append(p)
+-            for p in arduino_pkg.glob("**/avr/bin"):
+-                extra_dirs.append(p)
++        arduino_roots = [home / ".arduino15" / "packages"]
++        if sys.platform == "darwin":
++            arduino_roots.insert(0, home / "Library" / "Arduino15" / "packages")
++            extra_dirs.extend([Path("/opt/homebrew/bin"), Path("/usr/local/bin")])
++
++        for arduino_pkg in arduino_roots:
++            if arduino_pkg.is_dir():
++                for pattern in (
++                    "*/tools/avr-gcc/*/bin",
++                    "*/tools/avrdude/*/bin",
++                    "*/avr/bin",
++                ):
++                    extra_dirs.extend(sorted(arduino_pkg.glob(pattern), reverse=True))
+ 
+-    return extra_dirs
++        pio_pkg = home / ".platformio" / "packages"
++        if pio_pkg.is_dir():
++            for pattern in ("toolchain-atmelavr*/bin", "tool-avrdude*/bin"):
++                extra_dirs.extend(sorted(pio_pkg.glob(pattern), reverse=True))
++
++    return _dedupe_dirs(extra_dirs)
++
++
++def _binary_filename(tool_name: str) -> str:
++    if os.name == "nt" and not tool_name.lower().endswith(".exe"):
++        return f"{tool_name}.exe"
++    return tool_name
++
++
++def _resolve_custom_executable(
++    tool_name: str,
++    custom_path: Optional[Union[str, Path]],
++) -> Optional[Path]:
++    """Разрешает явный путь к бинарнику или каталогу, содержащему бинарник."""
++    if not custom_path:
++        return None
++    raw = str(custom_path).strip()
++    if not raw:
++        return None
++    p = Path(raw).expanduser()
++    if _is_executable_file(p):
++        return p.resolve()
++    if p.is_dir():
++        candidate = p / _binary_filename(tool_name)
++        if _is_executable_file(candidate):
++            return candidate.resolve()
++    return None
++
++
++def _find_tool_in_dirs(
++    tool_name: str,
++    custom_bin_dir: Optional[Union[str, Path]],
++    extra_dirs: List[Path],
++) -> Optional[Path]:
++    binary_name = _binary_filename(tool_name)
++
++    if custom_bin_dir:
++        c_path = Path(custom_bin_dir).expanduser() / binary_name
++        if _is_executable_file(c_path):
++            return c_path.resolve()
++
++    found = shutil.which(tool_name)
++    if found:
++        fp = Path(found)
++        if _is_executable_file(fp):
++            return fp.resolve()
++
++    for d in extra_dirs:
++        candidate = d / binary_name
++        if _is_executable_file(candidate):
++            return candidate.resolve()
++
++    return None
+ 
+ 
+ def find_tool(tool_name: str, custom_bin_dir: Optional[Union[str, Path]] = None) -> Optional[Path]:
+     """Ищет конкретную утилиту по имени (например, 'avr-gcc', 'avrdude')."""
+-    ext = ".exe" if os.name == "nt" else ""
+-    binary_name = f"{tool_name}{ext}" if not tool_name.endswith(ext) else tool_name
++    binary_name = _binary_filename(tool_name)
+ 
+-    # 1. Поиск в пользовательском каталоге
+     if custom_bin_dir:
+-        c_path = Path(custom_bin_dir) / binary_name
+-        if c_path.is_file():
++        c_path = Path(custom_bin_dir).expanduser() / binary_name
++        if _is_executable_file(c_path):
+             return c_path.resolve()
+ 
+-    # 2. Поиск в системном PATH
+     found = shutil.which(tool_name)
+     if found:
+-        return Path(found).resolve()
++        fp = Path(found)
++        if _is_executable_file(fp):
++            return fp.resolve()
+ 
+-    # 3. Поиск в расширенных путях Arduino15 / PlatformIO / WinAVR
+     for d in _get_extra_search_dirs(custom_bin_dir):
+         candidate = d / binary_name
+-        if candidate.is_file():
++        if _is_executable_file(candidate):
+             return candidate.resolve()
+ 
+     return None
+ 
+ 
+ class ToolchainFinder:
+-    """Инструмент поиска и валидации исполняемых файлов компиляторов и прошивальщиков."""
++    """Инструмент поиска и кэширования исполняемых файлов компиляторов и прошивальщиков."""
++
++    @classmethod
++    def clear_cache(cls) -> None:
++        """Сбрасывает кэш обнаруженных утилит."""
++        _TOOLS_CACHE.clear()
+ 
+     @classmethod
+     def find_tool(cls, tool_name: str, custom_bin_dir: Optional[Union[str, Path]] = None) -> Optional[Path]:
+         return find_tool(tool_name, custom_bin_dir)
+ 
+     @classmethod
+-    def find_all_tools(cls, custom_bin_dir: Optional[Union[str, Path]] = None) -> ToolchainPaths:
+-        """Ищет все доступные утилиты AVR в системе."""
++    def find_all_tools(
++        cls,
++        custom_bin_dir: Optional[Union[str, Path]] = None,
++        custom_avrdude_path: Optional[Union[str, Path]] = None,
++        custom_simavr_path: Optional[Union[str, Path]] = None,
++        force_refresh: bool = False,
++    ) -> ToolchainPaths:
++        """Ищет все доступные утилиты AVR в системе (с кэшированием и единым обходом каталогов)."""
++        cache_key = (
++            _normalize_opt_path(custom_bin_dir),
++            _normalize_opt_path(custom_avrdude_path),
++            _normalize_opt_path(custom_simavr_path),
++        )
++        if not force_refresh and cache_key in _TOOLS_CACHE:
++            cached = _TOOLS_CACHE[cache_key]
++            return ToolchainPaths(**vars(cached))
++
++        extra_dirs = _get_extra_search_dirs(custom_bin_dir)
+         paths = ToolchainPaths()
+-        paths.avr_gcc = find_tool("avr-gcc", custom_bin_dir)
+-        paths.avr_gpp = find_tool("avr-g++", custom_bin_dir)
+-        paths.avr_as = find_tool("avr-as", custom_bin_dir)
+-        paths.avr_objdump = find_tool("avr-objdump", custom_bin_dir)
+-        paths.avr_objcopy = find_tool("avr-objcopy", custom_bin_dir)
+-        paths.avr_ld = find_tool("avr-ld", custom_bin_dir)
+-        paths.avrdude = find_tool("avrdude", custom_bin_dir)
+-        paths.simavr = find_tool("simavr", custom_bin_dir)
+-
+-        # Автопоиск конфигурации avrdude.conf
++        paths.avr_gcc = _find_tool_in_dirs("avr-gcc", custom_bin_dir, extra_dirs)
++        paths.avr_gpp = _find_tool_in_dirs("avr-g++", custom_bin_dir, extra_dirs)
++        paths.avr_as = _find_tool_in_dirs("avr-as", custom_bin_dir, extra_dirs)
++        paths.avr_objdump = _find_tool_in_dirs("avr-objdump", custom_bin_dir, extra_dirs)
++        paths.avr_objcopy = _find_tool_in_dirs("avr-objcopy", custom_bin_dir, extra_dirs)
++        paths.avr_ld = _find_tool_in_dirs("avr-ld", custom_bin_dir, extra_dirs)
++
++        paths.avrdude = (
++            _resolve_custom_executable("avrdude", custom_avrdude_path)
++            or _find_tool_in_dirs("avrdude", custom_bin_dir, extra_dirs)
++        )
++        paths.simavr = (
++            _resolve_custom_executable("simavr", custom_simavr_path)
++            or _find_tool_in_dirs("simavr", custom_bin_dir, extra_dirs)
++        )
++
+         if paths.avrdude:
+             parent_dir = paths.avrdude.parent
+-            for candidate_conf in [
++            for candidate_conf in (
+                 parent_dir / "avrdude.conf",
+                 parent_dir / ".." / "etc" / "avrdude.conf",
+                 parent_dir / ".." / "avrdude.conf",
+                 Path("/etc/avrdude.conf"),
+                 Path("/usr/local/etc/avrdude.conf"),
+-            ]:
++                Path("/opt/homebrew/etc/avrdude.conf"),
++            ):
+                 if candidate_conf.is_file():
+                     paths.avrdude_conf = candidate_conf.resolve()
+                     break
+ 
++        _TOOLS_CACHE[cache_key] = ToolchainPaths(**vars(paths))
+         return paths
+ 
+ 
+-def check_avr_toolchain(custom_bin_dir: Optional[Union[str, Path]] = None) -> ToolchainPaths:
+-    return ToolchainFinder.find_all_tools(custom_bin_dir)
++def check_avr_toolchain(
++    custom_bin_dir: Optional[Union[str, Path]] = None,
++    custom_avrdude_path: Optional[Union[str, Path]] = None,
++    custom_simavr_path: Optional[Union[str, Path]] = None,
++    force_refresh: bool = False,
++) -> ToolchainPaths:
++    return ToolchainFinder.find_all_tools(
++        custom_bin_dir=custom_bin_dir,
++        custom_avrdude_path=custom_avrdude_path,
++        custom_simavr_path=custom_simavr_path,
++        force_refresh=force_refresh,
++    )
+ 
+ 
+-def find_avr_toolchain(custom_bin_dir: Optional[Union[str, Path]] = None) -> ToolchainPaths:
+-    return ToolchainFinder.find_all_tools(custom_bin_dir)
+\ No newline at end of file
++def find_avr_toolchain(
++    custom_bin_dir: Optional[Union[str, Path]] = None,
++    custom_avrdude_path: Optional[Union[str, Path]] = None,
++    custom_simavr_path: Optional[Union[str, Path]] = None,
++    force_refresh: bool = False,
++) -> ToolchainPaths:
++    return ToolchainFinder.find_all_tools(
++        custom_bin_dir=custom_bin_dir,
++        custom_avrdude_path=custom_avrdude_path,
++        custom_simavr_path=custom_simavr_path,
++        force_refresh=force_refresh,
++    )
+diff --git a/gui/highlighters.py b/gui/highlighters.py
+index b7015c1..1ef0b5d 100644
+--- a/gui/highlighters.py
++++ b/gui/highlighters.py
+@@ -2,49 +2,62 @@
+ import re
+ from PySide6.QtGui import QColor, QFont, QSyntaxHighlighter, QTextCharFormat
+ 
++from gui.theme_manager import get_editor_palette
++
+ 
+ class AsmHighlighter(QSyntaxHighlighter):
+-    def __init__(self, parent=None):
++    def __init__(self, parent=None, theme_name: str = "dark"):
+         super().__init__(parent)
++        self.rules: list[tuple[re.Pattern, QTextCharFormat]] = []
++        self.set_theme(theme_name)
++
++    def set_theme(self, theme_name: str = "dark") -> None:
++        pal = get_editor_palette(theme_name)
+         self.rules = []
+ 
+-        # Формат инструкций (оранжевый)
+         keyword_fmt = QTextCharFormat()
+-        keyword_fmt.setForeground(QColor("#E5C07B"))
+-        keyword_fmt.setFontWeight(QFont.Bold)
+-        keywords = [
+-            r"\b(jmp|rjmp|call|rcall|ret|reti|eor|clr|ldi|lds|sts|out|in|mov|add|sub|inc|dec|nop|brne|breq|brcs|brcc|brsh|brlo|brmi|brpl|sbi|cbi|sbrc|sbrs)\b"
+-        ]
+-        for kw in keywords:
+-            self.rules.append((re.compile(kw, re.IGNORECASE), keyword_fmt))
+-
+-        # Регистры (синий)
++        keyword_fmt.setForeground(QColor(pal["hl_mnemonic"]))
++        keyword_fmt.setFontWeight(QFont.Weight.Bold)
++        mnemonics = (
++            r"\b(jmp|rjmp|ijmp|eijmp|call|rcall|icall|eicall|ret|reti|"
++            r"eor|clr|ser|tst|and|andi|or|ori|com|neg|lsl|lsr|rol|ror|asr|swap|"
++            r"ldi|lds|sts|ld|ldd|st|std|lpm|elpm|spm|out|in|mov|movw|push|pop|"
++            r"add|adc|adiw|sub|subi|sbc|sbci|sbiw|inc|dec|mul|muls|mulsu|cp|cpc|cpi|"
++            r"nop|sleep|wdr|break|cli|sei|sec|clc|sen|cln|sez|clz|bst|bld|"
++            r"brne|breq|brcs|brcc|brsh|brlo|brmi|brpl|brge|brlt|brhs|brhc|"
++            r"brts|brtc|brvs|brvc|brie|brid|brbs|brbc|"
++            r"sbi|cbi|sbic|sbis|sbrc|sbrs|cpse)\b"
++        )
++        self.rules.append((re.compile(mnemonics, re.IGNORECASE), keyword_fmt))
++
+         reg_fmt = QTextCharFormat()
+-        reg_fmt.setForeground(QColor("#61AFEF"))
+-        self.rules.append((re.compile(r"\b(r[0-9]|r[12][0-9]|r3[01]|X|Y|Z|SP|SREG)\b", re.IGNORECASE), reg_fmt))
++        reg_fmt.setForeground(QColor(pal["hl_register"]))
++        self.rules.append(
++            (re.compile(r"\b(r3[01]|r[12][0-9]|r[0-9]|X|Y|Z|SP|SREG)\b", re.IGNORECASE), reg_fmt)
++        )
+ 
+-        # Метки (фиолетовый)
+         label_fmt = QTextCharFormat()
+-        label_fmt.setForeground(QColor("#C678DD"))
+-        label_fmt.setFontWeight(QFont.Bold)
+-        self.rules.append((re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*:"), label_fmt))
++        label_fmt.setForeground(QColor(pal["hl_label"]))
++        label_fmt.setFontWeight(QFont.Weight.Bold)
++        self.rules.append((re.compile(r"^[a-zA-Z_.][a-zA-Z0-9_.]*:"), label_fmt))
+ 
+-        # Числа (зеленый)
+         num_fmt = QTextCharFormat()
+-        num_fmt.setForeground(QColor("#98C379"))
+-        self.rules.append((re.compile(r"\b(0x[0-9a-fA-F]+|[0-9]+)\b"), num_fmt))
++        num_fmt.setForeground(QColor(pal["hl_number"]))
++        self.rules.append((re.compile(r"\b(0x[0-9a-fA-F]+|0b[01]+|[0-9]+)\b"), num_fmt))
+ 
+-        # Директивы (.section, .byte и т.д.)
+         dir_fmt = QTextCharFormat()
+-        dir_fmt.setForeground(QColor("#56B6C2"))
+-        self.rules.append((re.compile(r"\.[a-zA-Z_]+"), dir_fmt))
++        dir_fmt.setForeground(QColor(pal["hl_directive"]))
++        self.rules.append((re.compile(r"(?<!\w)\.[a-zA-Z_][a-zA-Z0-9_]*"), dir_fmt))
+ 
+-        # Комментарии (серый курсив)
++        # Комментарии всегда последними, чтобы перекрывать токены внутри них
+         self.comment_fmt = QTextCharFormat()
+-        self.comment_fmt.setForeground(QColor("#7F848E"))
++        self.comment_fmt.setForeground(QColor(pal["hl_comment"]))
+         self.comment_fmt.setFontItalic(True)
++        self.rules.append((re.compile(r"/\*.*?\*/"), self.comment_fmt))
+         self.rules.append((re.compile(r";[^\n]*"), self.comment_fmt))
+ 
++        self.rehighlight()
++
+     def highlightBlock(self, text: str):
+         for pattern, fmt in self.rules:
+             for match in pattern.finditer(text):
+@@ -53,44 +66,82 @@ class AsmHighlighter(QSyntaxHighlighter):
+ 
+ 
+ class CppHighlighter(QSyntaxHighlighter):
+-    def __init__(self, parent=None):
++    def __init__(self, parent=None, theme_name: str = "dark"):
+         super().__init__(parent)
++        self.rules: list[tuple[re.Pattern, QTextCharFormat]] = []
++        self.comment_fmt = QTextCharFormat()
++        self.warn_fmt = QTextCharFormat()
++        self._block_comment_start = re.compile(r"/\*")
++        self._block_comment_end = re.compile(r"\*/")
++        self._warn_pattern = re.compile(r"//\s*\[SECURITY/BUG WARNING\].*")
++        self.set_theme(theme_name)
++
++    def set_theme(self, theme_name: str = "dark") -> None:
++        pal = get_editor_palette(theme_name)
+         self.rules = []
+ 
+-        # Ключевые слова C++
+         keyword_fmt = QTextCharFormat()
+-        keyword_fmt.setForeground(QColor("#C678DD"))
+-        keyword_fmt.setFontWeight(QFont.Bold)
+-        keywords = [
+-            r"\b(int|void|char|uint8_t|uint16_t|uint32_t|bool|true|false|if|else|while|for|return|volatile|const|struct|class|public|private)\b"
+-        ]
+-        for kw in keywords:
+-            self.rules.append((re.compile(kw), keyword_fmt))
+-
+-        # Функции
++        keyword_fmt.setForeground(QColor(pal["hl_keyword"]))
++        keyword_fmt.setFontWeight(QFont.Weight.Bold)
++        keywords = (
++            r"\b(int|void|char|short|long|float|double|unsigned|signed|size_t|"
++            r"uint8_t|uint16_t|uint32_t|uint64_t|int8_t|int16_t|int32_t|int64_t|"
++            r"bool|true|false|nullptr|NULL|if|else|while|for|do|switch|case|default|"
++            r"break|continue|return|volatile|const|constexpr|static|extern|inline|"
++            r"struct|class|enum|union|typedef|sizeof|public|private|protected|ISR)\b"
++        )
++        self.rules.append((re.compile(keywords), keyword_fmt))
++
+         func_fmt = QTextCharFormat()
+-        func_fmt.setForeground(QColor("#61AFEF"))
++        func_fmt.setForeground(QColor(pal["hl_func"]))
+         self.rules.append((re.compile(r"\b[a-zA-Z_][a-zA-Z0-9_]*(?=\()"), func_fmt))
+ 
+-        # Препроцессор
++        num_fmt = QTextCharFormat()
++        num_fmt.setForeground(QColor(pal["hl_number"]))
++        self.rules.append((re.compile(r"\b(0x[0-9a-fA-F]+|0b[01]+|[0-9]+)[uUlL]*\b"), num_fmt))
++
+         prep_fmt = QTextCharFormat()
+-        prep_fmt.setForeground(QColor("#E5C07B"))
+-        self.rules.append((re.compile(r"#[a-zA-Z_]+[^\n]*"), prep_fmt))
++        prep_fmt.setForeground(QColor(pal["hl_preproc"]))
++        self.rules.append((re.compile(r"^\s*#[a-zA-Z_]+[^\n]*"), prep_fmt))
++
++        str_fmt = QTextCharFormat()
++        str_fmt.setForeground(QColor(pal["hl_string"]))
++        self.rules.append((re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''), str_fmt))
+ 
+-        # Предупреждения об уязвимостях (красный жирный)
+-        warn_fmt = QTextCharFormat()
+-        warn_fmt.setForeground(QColor("#E06C75"))
+-        warn_fmt.setFontWeight(QFont.Bold)
+-        self.rules.append((re.compile(r"//\s*\[SECURITY/BUG WARNING\].*"), warn_fmt))
++        self.comment_fmt = QTextCharFormat()
++        self.comment_fmt.setForeground(QColor(pal["hl_comment"]))
++        self.comment_fmt.setFontItalic(True)
++        # Обычные однострочные комментарии идут ДО предупреждений [SECURITY/BUG WARNING]
++        self.rules.append((re.compile(r"//[^\n]*"), self.comment_fmt))
+ 
+-        # Обычные комментарии
+-        comment_fmt = QTextCharFormat()
+-        comment_fmt.setForeground(QColor("#7F848E"))
+-        comment_fmt.setFontItalic(True)
+-        self.rules.append((re.compile(r"//[^\n]*"), comment_fmt))
++        self.warn_fmt = QTextCharFormat()
++        self.warn_fmt.setForeground(QColor(pal["hl_warning"]))
++        self.warn_fmt.setFontWeight(QFont.Weight.Bold)
++        self.rules.append((self._warn_pattern, self.warn_fmt))
++
++        self.rehighlight()
+ 
+     def highlightBlock(self, text: str):
+         for pattern, fmt in self.rules:
+             for match in pattern.finditer(text):
+                 start, end = match.span()
+-                self.setFormat(start, end - start, fmt)
+\ No newline at end of file
++                self.setFormat(start, end - start, fmt)
++
++        # Многострочные комментарии /* ... */
++        self.setCurrentBlockState(0)
++        start_idx = 0
++        if self.previousBlockState() != 1:
++            m_start = self._block_comment_start.search(text)
++            start_idx = m_start.start() if m_start else -1
++
++        while start_idx >= 0:
++            search_from = start_idx + 2 if self.previousBlockState() != 1 or start_idx > 0 else 0
++            m_end = self._block_comment_end.search(text, search_from)
++            if m_end is None:
++                self.setCurrentBlockState(1)
++                self.setFormat(start_idx, len(text) - start_idx, self.comment_fmt)
++                break
++            comment_len = m_end.end() - start_idx
++            self.setFormat(start_idx, comment_len, self.comment_fmt)
++            m_next = self._block_comment_start.search(text, start_idx + comment_len)
++            start_idx = m_next.start() if m_next else -1
+diff --git a/gui/main_window.py b/gui/main_window.py
+index a0aeb04..783c660 100644
+--- a/gui/main_window.py
++++ b/gui/main_window.py
+@@ -1,5 +1,7 @@
+ # gui/main_window.py
++import os
+ import sys
++import tempfile
+ from pathlib import Path
+ 
+ _curr = Path(__file__).resolve()
+@@ -23,15 +25,17 @@ from core.behavioral_verifier import BehavioralVerifier
+ from core.config_manager import config
+ from core.cpp_compiler import CppCompiler
+ from core.emulator.emulator_engine import EmulatorEngine
++from core.hardware_manager import HardwareManager
+ from core.i18n import tr
+ from core.project_manager import ProjectManager
+ from core.toolchain_finder import ToolchainFinder, ToolchainPaths
+ 
+ from gui.highlighters import AsmHighlighter, CppHighlighter
+ from gui.icons import create_app_icon
+-from gui.theme_manager import get_theme_stylesheet
++from gui.theme_manager import get_theme_stylesheet, normalize_theme_name
+ from gui.widgets.ai_dock import AIDockWidget
+ from gui.widgets.code_editor import CodeEditor
++from gui.widgets.dump_mcu_dialog import DumpMcuDialog
+ from gui.widgets.help_dialog import HelpDialog
+ from gui.widgets.serial_dock import SerialDockWidget
+ from gui.widgets.settings_dialog import SettingsDialog
+@@ -63,6 +67,17 @@ class PipelineWorker(QThread):
+                 )
+                 self.result_ready.emit({"type": "disasm_verify", "result": res})
+ 
++            elif self.action_name == "reasm_verify":
++                backend = self.kwargs["backend"]
++                res = backend.verify_asm_file(
++                    self.kwargs["orig_hex"],
++                    self.kwargs["asm_file"],
++                    self.kwargs["reasm_hex"],
++                    mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
++                    segments=self.kwargs.get("segments"),
++                )
++                self.result_ready.emit({"type": "reasm_verify", "result": res})
++
+             elif self.action_name == "ai_reconstruct":
+                 orchestrator = self.kwargs["orchestrator"]
+                 res = orchestrator.full_ai_pipeline(
+@@ -71,6 +86,15 @@ class PipelineWorker(QThread):
+                 )
+                 self.result_ready.emit({"type": "ai_reconstruct", "result": res})
+ 
++            elif self.action_name == "compile_cpp":
++                compiler = self.kwargs["compiler"]
++                res = compiler.compile_cpp(
++                    self.kwargs["cpp_code"],
++                    self.kwargs["output_hex"],
++                    mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
++                )
++                self.result_ready.emit({"type": "compile_cpp", "result": res})
++
+             elif self.action_name == "verify_io":
+                 verifier = self.kwargs["verifier"]
+                 res = verifier.verify_io_equivalence(
+@@ -80,6 +104,42 @@ class PipelineWorker(QThread):
+                 )
+                 self.result_ready.emit({"type": "verify_io", "result": res})
+ 
++            elif self.action_name == "dump_mcu":
++                hw: HardwareManager = self.kwargs["hardware"]
++                port = self.kwargs["port"]
++                mcu_type = self.kwargs["mcu_type"]
++                programmer = self.kwargs["programmer"]
++                baudrate = int(self.kwargs["baudrate"])
++                check_sec = bool(self.kwargs.get("check_security", False))
++                tmp_out = Path(self.kwargs["temp_output"])
++
++                security_res = None
++                if check_sec:
++                    security_res = hw.read_mcu_security_and_fuses(
++                        port=port,
++                        mcu_type=mcu_type,
++                        programmer=programmer,
++                        baudrate=baudrate,
++                        include_fuses=True,
++                    )
++
++                dump_res = hw.dump_flash(
++                    port=port,
++                    output_path=tmp_out,
++                    mcu_type=mcu_type,
++                    programmer=programmer,
++                    baudrate=baudrate,
++                )
++                self.result_ready.emit({
++                    "type": "dump_mcu",
++                    "result": {
++                        "dump": dump_res,
++                        "security": security_res,
++                        "temp_output": str(tmp_out),
++                        "mcu_type": mcu_type,
++                    },
++                })
++
+         except Exception as e:
+             self.error.emit(str(e))
+ 
+@@ -94,9 +154,7 @@ class MainWindow(QMainWindow):
+         ws = Path(workspace_dir) if workspace_dir is not None else (ROOT_DIR / "workspace")
+         self.pm = ProjectManager(workspace_dir=ws)
+ 
+-        self.toolchain = toolchain or ToolchainFinder.find_all_tools(
+-            config.get("custom_toolchain_dir") or None
+-        )
++        self.toolchain = toolchain or self._discover_toolchain()
+         self._init_services()
+ 
+         self.current_project_dir: Path | None = None
+@@ -109,11 +167,23 @@ class MainWindow(QMainWindow):
+         self._init_ui()
+         self.apply_theme()
+ 
++    @staticmethod
++    def _discover_toolchain(force_refresh: bool = False) -> ToolchainPaths:
++        return ToolchainFinder.find_all_tools(
++            custom_bin_dir=config.get("custom_toolchain_dir") or None,
++            custom_avrdude_path=config.get("custom_avrdude_path") or None,
++            custom_simavr_path=config.get("custom_simavr_path") or None,
++            force_refresh=force_refresh,
++        )
++
+     def _init_services(self) -> None:
+-        custom_dir = config.get("custom_toolchain_dir") or None
+         self.backend = AVRBackend(toolchain=self.toolchain)
+-        self.compiler = CppCompiler(custom_bin_dir=custom_dir)
++        self.compiler = CppCompiler(toolchain=self.toolchain)
+         self.verifier = BehavioralVerifier(EmulatorEngine(toolchain=self.toolchain))
++        self.hardware = HardwareManager(
++            avrdude_path=str(self.toolchain.avrdude) if self.toolchain.avrdude else "avrdude",
++            avrdude_conf=self.toolchain.avrdude_conf,
++        )
+         self.orchestrator = self._build_orchestrator()
+ 
+     @staticmethod
+@@ -132,55 +202,67 @@ class MainWindow(QMainWindow):
+     def _init_menu(self):
+         menu = self.menuBar()
+ 
+-        file_menu = menu.addMenu(tr("menu_file"))
+-        file_menu.addAction(tr("btn_new_project"), self.action_new_project)
+-        file_menu.addAction(tr("btn_open_project"), self.action_open_project)
+-        file_menu.addAction(tr("btn_open_hex"), self.action_open_hex)
+-        file_menu.addSeparator()
+-        file_menu.addAction("Выход / Exit", self.close)
++        self.file_menu = menu.addMenu(tr("menu_file"))
++        self.act_m_new = self.file_menu.addAction(tr("btn_new_project"), self.action_new_project)
++        self.act_m_open_proj = self.file_menu.addAction(tr("btn_open_project"), self.action_open_project)
++        self.act_m_open_hex = self.file_menu.addAction(tr("btn_open_hex"), self.action_open_hex)
++        self.act_m_dump = self.file_menu.addAction(tr("btn_dump_mcu"), self.action_dump_mcu)
++        self.file_menu.addSeparator()
++        self.act_m_exit = self.file_menu.addAction(tr("menu_exit"), self.close)
++
++        self.tools_menu = menu.addMenu(tr("menu_tools"))
++        self.act_m_disasm = self.tools_menu.addAction(tr("btn_disasm_verify"), self.action_disasm_verify)
++        self.act_m_reasm = self.tools_menu.addAction(tr("btn_reasm_verify"), self.action_reasm_verify)
++        self.act_m_ai = self.tools_menu.addAction(tr("btn_ai_reconstruct"), self.action_ai_reconstruct)
++        self.act_m_compile = self.tools_menu.addAction(tr("btn_compile_cpp"), self.action_compile_cpp)
++        self.act_m_verify_io = self.tools_menu.addAction(tr("btn_verify_io"), self.action_verify_io)
+ 
+-        tools_menu = menu.addMenu(tr("menu_tools"))
+         self._pipeline_actions.extend([
+-            tools_menu.addAction(tr("btn_disasm_verify"), self.action_disasm_verify),
+-            tools_menu.addAction(tr("btn_ai_reconstruct"), self.action_ai_reconstruct),
+-            tools_menu.addAction(tr("btn_compile_cpp"), self.action_compile_cpp),
+-            tools_menu.addAction(tr("btn_verify_io"), self.action_verify_io),
++            self.act_m_dump,
++            self.act_m_disasm,
++            self.act_m_reasm,
++            self.act_m_ai,
++            self.act_m_compile,
++            self.act_m_verify_io,
+         ])
+ 
+-        menu.addAction(tr("menu_settings"), self.open_settings)
+-        menu.addAction(tr("menu_help"), self.open_help)
++        self.act_m_settings = menu.addAction(tr("menu_settings"), self.open_settings)
++        self.act_m_help = menu.addAction(tr("menu_help"), self.open_help)
+ 
+     def _init_ui(self):
++        theme_name = normalize_theme_name(str(config.get("theme", "dark")))
+         splitter = QSplitter(Qt.Orientation.Horizontal)
+ 
+         asm_container = QWidget()
+         asm_lay = QVBoxLayout(asm_container)
+         asm_lay.setContentsMargins(0, 0, 0, 0)
+-        asm_lay.addWidget(QLabel(f"  {tr('tab_asm')}"))
+-        self.asm_editor = CodeEditor()
+-        self.asm_highlighter = AsmHighlighter(self.asm_editor.document())
++        self.lbl_tab_asm = QLabel(f"  {tr('tab_asm')}")
++        asm_lay.addWidget(self.lbl_tab_asm)
++        self.asm_editor = CodeEditor(theme_name=theme_name)
++        self.asm_highlighter = AsmHighlighter(self.asm_editor.document(), theme_name=theme_name)
+         asm_lay.addWidget(self.asm_editor)
+         splitter.addWidget(asm_container)
+ 
+         cpp_container = QWidget()
+         cpp_lay = QVBoxLayout(cpp_container)
+         cpp_lay.setContentsMargins(0, 0, 0, 0)
+-        cpp_lay.addWidget(QLabel(f"  {tr('tab_cpp')}"))
+-        self.cpp_editor = CodeEditor()
+-        self.cpp_highlighter = CppHighlighter(self.cpp_editor.document())
++        self.lbl_tab_cpp = QLabel(f"  {tr('tab_cpp')}")
++        cpp_lay.addWidget(self.lbl_tab_cpp)
++        self.cpp_editor = CodeEditor(theme_name=theme_name)
++        self.cpp_highlighter = CppHighlighter(self.cpp_editor.document(), theme_name=theme_name)
+         cpp_lay.addWidget(self.cpp_editor)
+         splitter.addWidget(cpp_container)
+ 
+         splitter.setSizes([650, 700])
+         self.setCentralWidget(splitter)
+ 
+-        self.dock_terminal = SerialDockWidget(self)
++        self.dock_terminal = SerialDockWidget(self, theme_name=theme_name)
+         self.dock_terminal.setWindowTitle(tr("dock_terminal"))
+         self.dock_terminal.setObjectName("dock_terminal")
+         self.serial_dock = self.dock_terminal
+         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.dock_terminal)
+ 
+-        self.ai_dock = AIDockWidget(self)
++        self.ai_dock = AIDockWidget(self, theme_name=theme_name)
+         self.dock_ai = QDockWidget(tr("dock_ai"), self)
+         self.dock_ai.setWidget(self.ai_dock)
+         self.dock_ai.setObjectName("dock_ai")
+@@ -189,44 +271,44 @@ class MainWindow(QMainWindow):
+         toolbar = QToolBar("Main Toolbar")
+         self.addToolBar(toolbar)
+ 
+-        toolbar.addAction(tr("btn_new_project"), self.action_new_project)
+-        toolbar.addAction(tr("btn_open_project"), self.action_open_project)
+-        toolbar.addAction(tr("btn_open_hex"), self.action_open_hex)
++        self.act_t_new = toolbar.addAction(tr("btn_new_project"), self.action_new_project)
++        self.act_t_open_proj = toolbar.addAction(tr("btn_open_project"), self.action_open_project)
++        self.act_t_open_hex = toolbar.addAction(tr("btn_open_hex"), self.action_open_hex)
++        self.act_t_dump = toolbar.addAction(tr("btn_dump_mcu"), self.action_dump_mcu)
+         toolbar.addSeparator()
++        self.act_t_disasm = toolbar.addAction(tr("btn_disasm_verify"), self.action_disasm_verify)
++        self.act_t_reasm = toolbar.addAction(tr("btn_reasm_verify"), self.action_reasm_verify)
++        self.act_t_ai = toolbar.addAction(tr("btn_ai_reconstruct"), self.action_ai_reconstruct)
++        self.act_t_compile = toolbar.addAction(tr("btn_compile_cpp"), self.action_compile_cpp)
++        self.act_t_verify_io = toolbar.addAction(tr("btn_verify_io"), self.action_verify_io)
+         self._pipeline_actions.extend([
+-            toolbar.addAction(tr("btn_disasm_verify"), self.action_disasm_verify),
+-            toolbar.addAction(tr("btn_ai_reconstruct"), self.action_ai_reconstruct),
+-            toolbar.addAction(tr("btn_compile_cpp"), self.action_compile_cpp),
+-            toolbar.addAction(tr("btn_verify_io"), self.action_verify_io),
++            self.act_t_dump,
++            self.act_t_disasm,
++            self.act_t_reasm,
++            self.act_t_ai,
++            self.act_t_compile,
++            self.act_t_verify_io,
+         ])
+         toolbar.addSeparator()
+-        toolbar.addAction(tr("btn_settings"), self.open_settings)
++        self.act_t_settings = toolbar.addAction(tr("btn_settings"), self.open_settings)
+ 
+         toolbar.addSeparator()
+ 
+         self.btn_toggle_terminal = QPushButton("⌨")
++        self.btn_toggle_terminal.setObjectName("dockToggleBtn")
+         self.btn_toggle_terminal.setToolTip(tr("dock_terminal"))
+         self.btn_toggle_terminal.setFixedSize(28, 28)
+         self.btn_toggle_terminal.setCheckable(True)
+         self.btn_toggle_terminal.setChecked(True)
+-        self.btn_toggle_terminal.setStyleSheet(
+-            "QPushButton { font-size: 16px; border: none; border-radius: 4px; }"
+-            "QPushButton:hover { background: #1E293B; }"
+-            "QPushButton:checked { background: #0284C7; color: white; }"
+-        )
+         self.btn_toggle_terminal.clicked.connect(self._toggle_terminal_dock)
+         toolbar.addWidget(self.btn_toggle_terminal)
+ 
+         self.btn_toggle_ai = QPushButton("🧠")
++        self.btn_toggle_ai.setObjectName("dockToggleBtn")
+         self.btn_toggle_ai.setToolTip(tr("dock_ai"))
+         self.btn_toggle_ai.setFixedSize(28, 28)
+         self.btn_toggle_ai.setCheckable(True)
+         self.btn_toggle_ai.setChecked(True)
+-        self.btn_toggle_ai.setStyleSheet(
+-            "QPushButton { font-size: 16px; border: none; border-radius: 4px; }"
+-            "QPushButton:hover { background: #1E293B; }"
+-            "QPushButton:checked { background: #0284C7; color: white; }"
+-        )
+         self.btn_toggle_ai.clicked.connect(self._toggle_ai_dock)
+         toolbar.addWidget(self.btn_toggle_ai)
+ 
+@@ -235,6 +317,48 @@ class MainWindow(QMainWindow):
+ 
+         self.statusBar().showMessage(tr("status_ready"))
+ 
++    def retranslate_ui(self) -> None:
++        """Обновляет все видимые тексты главного окна и доков без перезапуска."""
++        self.setWindowTitle(tr("app_title"))
++
++        self.file_menu.setTitle(tr("menu_file"))
++        self.act_m_new.setText(tr("btn_new_project"))
++        self.act_m_open_proj.setText(tr("btn_open_project"))
++        self.act_m_open_hex.setText(tr("btn_open_hex"))
++        self.act_m_dump.setText(tr("btn_dump_mcu"))
++        self.act_m_exit.setText(tr("menu_exit"))
++
++        self.tools_menu.setTitle(tr("menu_tools"))
++        self.act_m_disasm.setText(tr("btn_disasm_verify"))
++        self.act_m_reasm.setText(tr("btn_reasm_verify"))
++        self.act_m_ai.setText(tr("btn_ai_reconstruct"))
++        self.act_m_compile.setText(tr("btn_compile_cpp"))
++        self.act_m_verify_io.setText(tr("btn_verify_io"))
++
++        self.act_m_settings.setText(tr("menu_settings"))
++        self.act_m_help.setText(tr("menu_help"))
++
++        self.act_t_new.setText(tr("btn_new_project"))
++        self.act_t_open_proj.setText(tr("btn_open_project"))
++        self.act_t_open_hex.setText(tr("btn_open_hex"))
++        self.act_t_dump.setText(tr("btn_dump_mcu"))
++        self.act_t_disasm.setText(tr("btn_disasm_verify"))
++        self.act_t_reasm.setText(tr("btn_reasm_verify"))
++        self.act_t_ai.setText(tr("btn_ai_reconstruct"))
++        self.act_t_compile.setText(tr("btn_compile_cpp"))
++        self.act_t_verify_io.setText(tr("btn_verify_io"))
++        self.act_t_settings.setText(tr("btn_settings"))
++
++        self.lbl_tab_asm.setText(f"  {tr('tab_asm')}")
++        self.lbl_tab_cpp.setText(f"  {tr('tab_cpp')}")
++        self.dock_ai.setWindowTitle(tr("dock_ai"))
++        self.btn_toggle_terminal.setToolTip(tr("dock_terminal"))
++        self.btn_toggle_ai.setToolTip(tr("dock_ai"))
++
++        self.ai_dock.retranslate_ui()
++        self.dock_terminal.retranslate_ui()
++        self.statusBar().showMessage(tr("status_ready"))
++
+     def _set_pipeline_enabled(self, enabled: bool) -> None:
+         for act in self._pipeline_actions:
+             act.setEnabled(enabled)
+@@ -266,26 +390,44 @@ class MainWindow(QMainWindow):
+         self._set_pipeline_enabled(True)
+ 
+     def apply_theme(self):
+-        theme_name = str(config.get("theme", "dark"))
++        theme_name = normalize_theme_name(str(config.get("theme", "dark")))
+         self.setStyleSheet(get_theme_stylesheet(theme_name))
++        self.asm_editor.apply_theme(theme_name)
++        self.cpp_editor.apply_theme(theme_name)
++        self.asm_highlighter.set_theme(theme_name)
++        self.cpp_highlighter.set_theme(theme_name)
++        self.ai_dock.apply_theme(theme_name)
++        self.dock_terminal.apply_theme(theme_name)
+ 
+     def open_settings(self):
+         prev_lang = config.get("language")
+-        prev_tc_dir = config.get("custom_toolchain_dir")
++        prev_tc = (
++            config.get("custom_toolchain_dir"),
++            config.get("custom_avrdude_path"),
++            config.get("custom_simavr_path"),
++        )
+         dlg = SettingsDialog(self)
+         if dlg.exec():
+             self.apply_theme()
+-            new_tc_dir = config.get("custom_toolchain_dir")
+-            if new_tc_dir != prev_tc_dir:
+-                self.toolchain = ToolchainFinder.find_all_tools(new_tc_dir or None)
++            new_tc = (
++                config.get("custom_toolchain_dir"),
++                config.get("custom_avrdude_path"),
++                config.get("custom_simavr_path"),
++            )
++            if new_tc != prev_tc:
++                self.toolchain = self._discover_toolchain(force_refresh=True)
+                 self._init_services()
+             else:
+                 self.orchestrator = self._build_orchestrator()
+ 
+-            msg = "Настройки применены!"
++            if not self.current_project_dir:
++                self.current_mcu = str(config.get("default_mcu", "atmega328p"))
++            self.dock_terminal.set_default_baudrate(int(config.get("default_baudrate", 115200)))
++
+             if config.get("language") != prev_lang:
+-                msg += "\nДля полной смены языка интерфейса перезапустите приложение."
+-            QMessageBox.information(self, "OK", msg)
++                self.retranslate_ui()
++
++            QMessageBox.information(self, "OK", "Настройки применены!")
+ 
+     def open_help(self):
+         dlg = HelpDialog(self)
+@@ -296,7 +438,9 @@ class MainWindow(QMainWindow):
+         if not ok or not name.strip():
+             return
+         try:
+-            self.current_project_dir = self.pm.create_project(name, self.current_mcu)
++            mcu = str(config.get("default_mcu", "atmega328p"))
++            self.current_project_dir = self.pm.create_project(name, mcu)
++            self.current_mcu = mcu
+         except (ValueError, FileExistsError, OSError) as exc:
+             QMessageBox.warning(self, "Не удалось создать проект", str(exc))
+             return
+@@ -360,6 +504,50 @@ class MainWindow(QMainWindow):
+         self.statusBar().showMessage(f"Файл заблокирован: {saved_path.name}")
+         QMessageBox.information(self, "Backup OK", f"{tr('msg_backup_ok')}\n{sha256}")
+ 
++    def action_dump_mcu(self):
++        if not self.current_project_dir:
++            self.action_new_project()
++            if not self.current_project_dir:
++                return
++
++        if self.pm.get_original_firmware_path() is not None:
++            QMessageBox.warning(
++                self,
++                "Внимание",
++                "В этом проекте уже сохранён защищённый оригинал прошивки. "
++                "Создайте новый проект для чтения новой платы.",
++            )
++            return
++
++        if self.dock_terminal.serial_client.is_connected:
++            QMessageBox.warning(
++                self,
++                "Порт занят",
++                "Отключите Serial-терминал перед запуском avrdude, чтобы освободить COM-порт.",
++            )
++            return
++
++        dlg = DumpMcuDialog(
++            self,
++            default_mcu=self.current_mcu,
++            avrdude_found=self.toolchain.avrdude is not None,
++        )
++        if not dlg.exec():
++            return
++
++        params = dlg.get_params()
++        fd, raw_tmp = tempfile.mkstemp(prefix="mcu_dump_", suffix=".hex")
++        os.close(fd)
++        Path(raw_tmp).unlink(missing_ok=True)
++
++        self._start_worker(
++            "dump_mcu",
++            tr("status_dump_progress"),
++            hardware=self.hardware,
++            temp_output=raw_tmp,
++            **params,
++        )
++
+     def action_disasm_verify(self):
+         if not self.current_project_dir:
+             QMessageBox.warning(self, "Внимание", "Сначала создайте проект и откройте HEX/BIN файл.")
+@@ -384,6 +572,40 @@ class MainWindow(QMainWindow):
+             mcu_type=self.current_mcu,
+         )
+ 
++    def action_reasm_verify(self):
++        if not self.current_project_dir:
++            QMessageBox.warning(self, "Внимание", "Сначала создайте или откройте проект.")
++            return
++        orig_fw = self.pm.get_original_firmware_path()
++        if orig_fw is None:
++            QMessageBox.warning(self, "Внимание", "В проекте не найден оригинал прошивки.")
++            return
++        asm_text = self.asm_editor.toPlainText()
++        if not asm_text.strip():
++            QMessageBox.warning(self, "Внимание", "Редактор ASM пуст.")
++            return
++
++        try:
++            asm_file = self.pm.save_disasm(asm_text)
++        except Exception as exc:
++            QMessageBox.critical(self, "Ошибка сохранения", str(exc))
++            return
++
++        reasm_ext = orig_fw.suffix.lower() if orig_fw.suffix.lower() in (".hex", ".ihex", ".ihx", ".bin") else ".bin"
++        reasm_out = self.current_project_dir / "disasm" / f"reasm{reasm_ext}"
++        segments = self.disasm_meta.get("segments") if isinstance(self.disasm_meta, dict) else None
++
++        self._start_worker(
++            "reasm_verify",
++            tr("status_reasm_progress"),
++            backend=self.backend,
++            orig_hex=orig_fw,
++            asm_file=asm_file,
++            reasm_hex=reasm_out,
++            mcu_type=self.current_mcu,
++            segments=segments,
++        )
++
+     def action_ai_reconstruct(self):
+         if not self.disasm_meta:
+             QMessageBox.warning(self, "Внимание", "Сначала выполните дизассемблирование.")
+@@ -407,17 +629,19 @@ class MainWindow(QMainWindow):
+ 
+         try:
+             self.pm.save_reconstructed_cpp(code)
+-            out_hex = self.current_project_dir / "reconstructed_src" / "reconstructed.hex"
+-            res = self.compiler.compile_cpp(code, out_hex, self.current_mcu)
+         except Exception as exc:
+             QMessageBox.critical(self, "Build Error", str(exc))
+             return
+ 
+-        if res.get("success"):
+-            self.statusBar().showMessage("C++ успешно скомпилирован!")
+-            QMessageBox.information(self, "Build OK", "Реконструированный C++ успешно собран в .HEX!")
+-        else:
+-            QMessageBox.critical(self, "Build Error", f"Ошибка компиляции:\n{res.get('error')}")
++        out_hex = self.current_project_dir / "reconstructed_src" / "reconstructed.hex"
++        self._start_worker(
++            "compile_cpp",
++            tr("status_compile_progress"),
++            compiler=self.compiler,
++            cpp_code=code,
++            output_hex=out_hex,
++            mcu_type=self.current_mcu,
++        )
+ 
+     def action_verify_io(self):
+         if not self.current_project_dir:
+@@ -447,7 +671,7 @@ class MainWindow(QMainWindow):
+         w_type = data.get("type")
+         res = data.get("result") or {}
+ 
+-        if w_type == "disasm_verify":
++        if w_type in ("disasm_verify", "reasm_verify"):
+             disasm = res.get("disassembly")
+             if isinstance(disasm, dict) and "asm_text" in disasm:
+                 self.disasm_meta = disasm
+@@ -473,6 +697,56 @@ class MainWindow(QMainWindow):
+                 self.statusBar().showMessage("Ошибка дизассемблирования / сборки.")
+                 QMessageBox.critical(self, "Ошибка", str(res.get("error", "Неизвестная ошибка.")))
+ 
++        elif w_type == "compile_cpp":
++            if res.get("success"):
++                self.statusBar().showMessage("C++ успешно скомпилирован!")
++                QMessageBox.information(self, "Build OK", "Реконструированный C++ успешно собран в .HEX!")
++            else:
++                self.statusBar().showMessage("Ошибка компиляции C++.")
++                QMessageBox.critical(self, "Build Error", f"Ошибка компиляции:\n{res.get('error')}")
++
++        elif w_type == "dump_mcu":
++            tmp_path = Path(res["temp_output"]) if res.get("temp_output") else None
++            dump_res = res.get("dump") or {}
++            sec_res = res.get("security")
++            try:
++                if dump_res.get("success") and tmp_path and tmp_path.is_file():
++                    saved_path, sha256 = self.pm.save_original_firmware(tmp_path)
++                    self.current_mcu = str(res.get("mcu_type", self.current_mcu))
++                    self.disasm_meta = None
++                    lines = [f"{tr('msg_backup_ok')}\n{sha256}", f"Файл: {saved_path.name}"]
++                    if isinstance(sec_res, dict) and sec_res.get("success"):
++                        sinfo = sec_res.get("security_info") or {}
++                        lines.append(f"Lock-биты: {sinfo.get('raw_value')} — {sinfo.get('description')}")
++                        fuses = sec_res.get("fuses") or {}
++                        if fuses:
++                            fuse_str = ", ".join(f"{k}={v}" for k, v in fuses.items())
++                            lines.append(f"Fuse-биты: {fuse_str}")
++                        for w in sec_res.get("warnings") or []:
++                            lines.append(f"⚠ {w}")
++                    elif isinstance(sec_res, dict) and sec_res.get("error"):
++                        lines.append(f"⚠ Lock/Fuse: {sec_res['error']}")
++                    self.statusBar().showMessage(f"Дамп считан и заблокирован: {saved_path.name}")
++                    QMessageBox.information(self, "Dump OK", "\n\n".join(lines))
++                else:
++                    err = str(dump_res.get("error", "Не удалось считать Flash."))
++                    if isinstance(sec_res, dict) and sec_res.get("success"):
++                        sinfo = sec_res.get("security_info") or {}
++                        if sinfo.get("is_read_protected"):
++                            err += f"\n\nLock-биты: {sinfo.get('description')}"
++                        for w in sec_res.get("warnings") or []:
++                            err += f"\n⚠ {w}"
++                    self.statusBar().showMessage("Ошибка чтения прошивки с платы.")
++                    QMessageBox.critical(self, "Ошибка чтения МК", err)
++            except Exception as exc:
++                QMessageBox.critical(self, "Ошибка сохранения дампа", str(exc))
++            finally:
++                if tmp_path is not None:
++                    try:
++                        tmp_path.unlink(missing_ok=True)
++                    except OSError:
++                        pass
++
+         elif w_type == "ai_reconstruct":
+             annotated = res.get("annotated_functions") or []
+             if annotated and self.current_project_dir:
+diff --git a/gui/splash_screen.py b/gui/splash_screen.py
+index 36f03f9..b9633e1 100644
+--- a/gui/splash_screen.py
++++ b/gui/splash_screen.py
+@@ -87,7 +87,7 @@ class AppSplashScreen(QWidget):
+         layout.addWidget(self.lbl_title)
+ 
+         self.lbl_subtitle = QLabel(
+-            "Bit-Exact Disassembly • Cloud AI Synthesizer • Behavioral Equivalence",
++            "Bit-Exact Disassembly • Hybrid AI Synthesizer • Behavioral Equivalence",
+             self.container
+         )
+         self.lbl_subtitle.setStyleSheet("font-size: 12px; color: #94A3B8;")
+diff --git a/gui/theme_manager.py b/gui/theme_manager.py
+index 4e4333a..209783f 100644
+--- a/gui/theme_manager.py
++++ b/gui/theme_manager.py
+@@ -1,19 +1,366 @@
+ """
+ gui/theme_manager.py
+-Ultra Charcoal Dark and Deep Midnight Blue themes with global QSS.
++Global QSS themes and theme-aware editor/highlighter palettes.
+ """
+ 
+-from typing import List
+-
++from typing import Dict, List
+ 
+ THEMES = {
+     "dark": "Ultra Charcoal (Тёмная)",
+     "midnight_blue": "Midnight Blue (Глубокая синяя)",
+     "matrix": "Matrix Terminal (Зелёная)",
+-    "light": "Clean Light (Светлая)"
++    "light": "Clean Light (Светлая)",
++}
++
++_PALETTES: Dict[str, Dict[str, str]] = {
++    "dark": {
++        "bg": "#0F1115",
++        "bg_alt": "#0A0B0E",
++        "surface": "#14171E",
++        "surface_hover": "#1E232D",
++        "border": "#1E232B",
++        "border_strong": "#2A313D",
++        "text": "#E2E8F0",
++        "text_muted": "#94A3B8",
++        "accent": "#0EA5E9",
++        "accent_strong": "#0284C7",
++        "accent_text": "#38BDF8",
++        "editor_bg": "#11141B",
++        "editor_fg": "#D8DEE9",
++        "editor_sel": "#264F78",
++        "editor_line": "#1A202C",
++        "gutter_bg": "#0C0F14",
++        "gutter_fg": "#64748B",
++        "hl_keyword": "#C678DD",
++        "hl_mnemonic": "#E5C07B",
++        "hl_register": "#61AFEF",
++        "hl_func": "#61AFEF",
++        "hl_label": "#C678DD",
++        "hl_number": "#98C379",
++        "hl_string": "#98C379",
++        "hl_directive": "#56B6C2",
++        "hl_preproc": "#E5C07B",
++        "hl_comment": "#7F848E",
++        "hl_warning": "#F87171",
++        "term_rx": "#E2E8F0",
++        "term_tx": "#38BDF8",
++        "term_info": "#94A3B8",
++        "term_ok": "#4ADE80",
++        "term_err": "#F87171",
++        "bug_fg": "#FCA5A5",
++    },
++    "midnight_blue": {
++        "bg": "#0A101D",
++        "bg_alt": "#050811",
++        "surface": "#0E1626",
++        "surface_hover": "#172B4D",
++        "border": "#17253D",
++        "border_strong": "#1E3A5F",
++        "text": "#E2E8F0",
++        "text_muted": "#7DD3FC",
++        "accent": "#38BDF8",
++        "accent_strong": "#0284C7",
++        "accent_text": "#7DD3FC",
++        "editor_bg": "#070C17",
++        "editor_fg": "#E2E8F0",
++        "editor_sel": "#1D4ED8",
++        "editor_line": "#101B30",
++        "gutter_bg": "#050811",
++        "gutter_fg": "#64748B",
++        "hl_keyword": "#C084FC",
++        "hl_mnemonic": "#FBBF24",
++        "hl_register": "#60A5FA",
++        "hl_func": "#38BDF8",
++        "hl_label": "#E879F9",
++        "hl_number": "#34D399",
++        "hl_string": "#4ADE80",
++        "hl_directive": "#22D3EE",
++        "hl_preproc": "#FBBF24",
++        "hl_comment": "#64748B",
++        "hl_warning": "#F87171",
++        "term_rx": "#E2E8F0",
++        "term_tx": "#38BDF8",
++        "term_info": "#94A3B8",
++        "term_ok": "#34D399",
++        "term_err": "#FB7185",
++        "bug_fg": "#FDA4AF",
++    },
++    "matrix": {
++        "bg": "#070B08",
++        "bg_alt": "#040705",
++        "surface": "#0C150F",
++        "surface_hover": "#14301E",
++        "border": "#14301E",
++        "border_strong": "#166534",
++        "text": "#4ADE80",
++        "text_muted": "#22C55E",
++        "accent": "#22C55E",
++        "accent_strong": "#15803D",
++        "accent_text": "#86EFAC",
++        "editor_bg": "#040805",
++        "editor_fg": "#4ADE80",
++        "editor_sel": "#14532D",
++        "editor_line": "#0B1910",
++        "gutter_bg": "#030604",
++        "gutter_fg": "#15803D",
++        "hl_keyword": "#86EFAC",
++        "hl_mnemonic": "#BBF7D0",
++        "hl_register": "#34D399",
++        "hl_func": "#86EFAC",
++        "hl_label": "#4ADE80",
++        "hl_number": "#A3E635",
++        "hl_string": "#BEF264",
++        "hl_directive": "#2DD4BF",
++        "hl_preproc": "#A3E635",
++        "hl_comment": "#16A34A",
++        "hl_warning": "#F87171",
++        "term_rx": "#4ADE80",
++        "term_tx": "#BBF7D0",
++        "term_info": "#22C55E",
++        "term_ok": "#86EFAC",
++        "term_err": "#F87171",
++        "bug_fg": "#FCA5A5",
++    },
++    "light": {
++        "bg": "#F1F5F9",
++        "bg_alt": "#FFFFFF",
++        "surface": "#E2E8F0",
++        "surface_hover": "#CBD5E1",
++        "border": "#CBD5E1",
++        "border_strong": "#94A3B8",
++        "text": "#0F172A",
++        "text_muted": "#475569",
++        "accent": "#0284C7",
++        "accent_strong": "#0369A1",
++        "accent_text": "#0369A1",
++        "editor_bg": "#FFFFFF",
++        "editor_fg": "#0F172A",
++        "editor_sel": "#BAE6FD",
++        "editor_line": "#F1F5F9",
++        "gutter_bg": "#F8FAFC",
++        "gutter_fg": "#64748B",
++        "hl_keyword": "#7C3AED",
++        "hl_mnemonic": "#B45309",
++        "hl_register": "#0369A1",
++        "hl_func": "#1D4ED8",
++        "hl_label": "#9333EA",
++        "hl_number": "#15803D",
++        "hl_string": "#15803D",
++        "hl_directive": "#0F766E",
++        "hl_preproc": "#B45309",
++        "hl_comment": "#64748B",
++        "hl_warning": "#DC2626",
++        "term_rx": "#0F172A",
++        "term_tx": "#0369A1",
++        "term_info": "#475569",
++        "term_ok": "#15803D",
++        "term_err": "#DC2626",
++        "bug_fg": "#B91C1C",
++    },
+ }
+ 
+ 
++def normalize_theme_name(theme_name: str = "dark") -> str:
++    t = (theme_name or "dark").strip().lower()
++    if "midnight" in t or "blue" in t:
++        return "midnight_blue"
++    if "light" in t:
++        return "light"
++    if "matrix" in t:
++        return "matrix"
++    return "dark"
++
++
++def get_editor_palette(theme_name: str = "dark") -> Dict[str, str]:
++    """Возвращает словарь цветов для редакторов, подсветки синтаксиса и терминала."""
++    return dict(_PALETTES[normalize_theme_name(theme_name)])
++
++
++def _build_qss(p: Dict[str, str], font_family: str) -> str:
++    return f"""
++    QWidget {{
++        background-color: {p['bg']};
++        color: {p['text']};
++        font-family: {font_family};
++        font-size: 12px;
++        selection-background-color: {p['accent_strong']};
++        selection-color: #FFFFFF;
++    }}
++    QMainWindow, QDialog {{
++        background-color: {p['bg_alt']};
++    }}
++    QToolBar {{
++        background-color: {p['bg_alt']};
++        border-bottom: 1px solid {p['border']};
++        spacing: 4px;
++        padding: 3px 6px;
++    }}
++    QToolButton {{
++        background-color: transparent;
++        color: {p['text']};
++        border: 1px solid transparent;
++        border-radius: 4px;
++        padding: 4px 8px;
++    }}
++    QToolButton:hover {{
++        background-color: {p['surface_hover']};
++        border-color: {p['border_strong']};
++    }}
++    QToolButton:disabled {{
++        color: {p['text_muted']};
++    }}
++    QStatusBar {{
++        background-color: {p['bg_alt']};
++        color: {p['text_muted']};
++        border-top: 1px solid {p['border']};
++    }}
++    QDockWidget {{
++        color: {p['text_muted']};
++        font-weight: 600;
++    }}
++    QDockWidget::title {{
++        background: {p['surface']};
++        color: {p['text']};
++        padding: 6px 10px;
++        border-bottom: 1px solid {p['border']};
++    }}
++    QGroupBox {{
++        border: 1px solid {p['border']};
++        border-radius: 4px;
++        margin-top: 10px;
++        padding-top: 8px;
++        color: {p['text']};
++        font-weight: 600;
++    }}
++    QGroupBox::title {{
++        subcontrol-origin: margin;
++        left: 8px;
++        padding: 0 4px;
++    }}
++    QMenuBar {{
++        background-color: {p['bg_alt']};
++        color: {p['text']};
++        border-bottom: 1px solid {p['border']};
++    }}
++    QMenuBar::item:selected {{
++        background-color: {p['surface_hover']};
++        color: {p['accent_text']};
++    }}
++    QMenu {{
++        background-color: {p['surface']};
++        color: {p['text']};
++        border: 1px solid {p['border_strong']};
++    }}
++    QMenu::item:selected {{
++        background-color: {p['accent_strong']};
++        color: #FFFFFF;
++    }}
++    QTabWidget::pane {{
++        border: 1px solid {p['border']};
++        background-color: {p['bg']};
++    }}
++    QTabBar::tab {{
++        background-color: {p['bg_alt']};
++        color: {p['text_muted']};
++        padding: 7px 16px;
++        border: 1px solid {p['border']};
++        border-bottom: none;
++        margin-right: 2px;
++    }}
++    QTabBar::tab:selected {{
++        background-color: {p['surface']};
++        color: {p['accent_text']};
++        border-top: 2px solid {p['accent']};
++        font-weight: bold;
++    }}
++    QPushButton {{
++        background-color: {p['surface']};
++        color: {p['text']};
++        border: 1px solid {p['border_strong']};
++        border-radius: 4px;
++        padding: 5px 14px;
++        font-weight: 500;
++    }}
++    QPushButton:hover {{
++        background-color: {p['surface_hover']};
++        border-color: {p['accent']};
++        color: {p['accent_text']};
++    }}
++    QPushButton:pressed {{
++        background-color: {p['accent_strong']};
++        color: #FFFFFF;
++    }}
++    QPushButton#dockToggleBtn {{
++        background-color: transparent;
++        color: {p['text']};
++        font-size: 16px;
++        border: none;
++        border-radius: 4px;
++        padding: 0;
++    }}
++    QPushButton#dockToggleBtn:hover {{
++        background-color: {p['surface_hover']};
++    }}
++    QPushButton#dockToggleBtn:checked {{
++        background-color: {p['accent_strong']};
++        color: #FFFFFF;
++    }}
++    QComboBox {{
++        background-color: {p['editor_bg']};
++        color: {p['editor_fg']};
++        border: 1px solid {p['border_strong']};
++        border-radius: 4px;
++        padding: 4px 8px;
++    }}
++    QComboBox QAbstractItemView {{
++        background-color: {p['surface']};
++        color: {p['text']};
++        selection-background-color: {p['accent_strong']};
++        selection-color: #FFFFFF;
++    }}
++    QPlainTextEdit, QTextEdit, QTextBrowser, QLineEdit, QListWidget {{
++        background-color: {p['editor_bg']};
++        color: {p['editor_fg']};
++        border: 1px solid {p['border']};
++        border-radius: 4px;
++        font-family: 'Cascadia Code', 'Consolas', 'DejaVu Sans Mono', monospace;
++    }}
++    QTextBrowser {{
++        font-family: {font_family};
++        font-size: 13px;
++    }}
++    QPlainTextEdit:focus, QTextEdit:focus, QLineEdit:focus {{
++        border: 1px solid {p['accent']};
++    }}
++    QProgressBar {{
++        background-color: {p['editor_bg']};
++        border: 1px solid {p['border']};
++        border-radius: 4px;
++        text-align: center;
++        color: {p['text']};
++    }}
++    QProgressBar::chunk {{
++        background-color: {p['accent']};
++        border-radius: 3px;
++    }}
++    QCheckBox {{
++        spacing: 6px;
++        color: {p['text']};
++    }}
++    QScrollBar:vertical, QScrollBar:horizontal {{
++        background-color: {p['bg_alt']};
++        border: none;
++    }}
++    QScrollBar::handle:vertical, QScrollBar::handle:horizontal {{
++        background-color: {p['border_strong']};
++        border-radius: 3px;
++    }}
++    QScrollBar::handle:hover {{
++        background-color: {p['accent']};
++    }}
++    """
++
++
+ class ThemeManager:
+     @classmethod
+     def get_names(cls) -> List[str]:
+@@ -21,248 +368,14 @@ class ThemeManager:
+ 
+     @classmethod
+     def get_stylesheet(cls, theme_name: str = "dark") -> str:
+-        t = (theme_name or "dark").lower()
+-        if "midnight" in t or "blue" in t:
+-            return cls._midnight_blue_qss()
+-        elif "light" in t:
+-            return cls._light_qss()
+-        elif "matrix" in t:
+-            return cls._matrix_qss()
+-        else:
+-            return cls._ultra_charcoal_qss()
+-
+-    # -------------------------------------------------------------------------
+-    # 1. ULTRA CHARCOAL (Глубокая тёмная)
+-    # -------------------------------------------------------------------------
+-    @staticmethod
+-    def _ultra_charcoal_qss() -> str:
+-        return """
+-        QWidget {
+-            background-color: #0F1115;
+-            color: #E2E8F0;
+-            font-family: 'Segoe UI', 'Ubuntu', sans-serif;
+-            font-size: 12px;
+-            selection-background-color: #0284C7;
+-            selection-color: #FFFFFF;
+-        }
+-        QMainWindow, QDialog {
+-            background-color: #0A0B0E;
+-        }
+-        QDockWidget {
+-            color: #94A3B8;
+-            font-weight: 600;
+-        }
+-        QDockWidget::title {
+-            background: #14171E;
+-            padding: 6px 10px;
+-            border-bottom: 1px solid #1E232B;
+-        }
+-        QMenuBar {
+-            background-color: #0A0B0E;
+-            color: #CBD5E1;
+-            border-bottom: 1px solid #1E232B;
+-        }
+-        QMenuBar::item:selected {
+-            background-color: #1A1F29;
+-            color: #38BDF8;
+-        }
+-        QMenu {
+-            background-color: #14171E;
+-            color: #E2E8F0;
+-            border: 1px solid #232832;
+-        }
+-        QMenu::item:selected {
+-            background-color: #0284C7;
+-            color: #FFFFFF;
+-        }
+-        QTabWidget::pane {
+-            border: 1px solid #1E232B;
+-            background-color: #0F1115;
+-        }
+-        QTabBar::tab {
+-            background-color: #0A0B0E;
+-            color: #94A3B8;
+-            padding: 7px 16px;
+-            border: 1px solid #1E232B;
+-            border-bottom: none;
+-            margin-right: 2px;
+-        }
+-        QTabBar::tab:selected {
+-            background-color: #14171E;
+-            color: #38BDF8;
+-            border-top: 2px solid #0EA5E9;
+-            font-weight: bold;
+-        }
+-        QPushButton {
+-            background-color: #171A21;
+-            color: #F1F5F9;
+-            border: 1px solid #232832;
+-            border-radius: 4px;
+-            padding: 5px 14px;
+-            font-weight: 500;
+-        }
+-        QPushButton:hover {
+-            background-color: #1E232D;
+-            border-color: #0EA5E9;
+-            color: #38BDF8;
+-        }
+-        QPushButton:pressed {
+-            background-color: #0284C7;
+-            color: #FFFFFF;
+-        }
+-        QPlainTextEdit, QTextEdit, QLineEdit {
+-            background-color: #07080A;
+-            color: #F8FAFC;
+-            border: 1px solid #1E232B;
+-            border-radius: 4px;
+-            font-family: 'Cascadia Code', 'Consolas', monospace;
+-        }
+-        QPlainTextEdit:focus, QTextEdit:focus, QLineEdit:focus {
+-            border: 1px solid #0EA5E9;
+-        }
+-        QScrollBar:vertical, QScrollBar:horizontal {
+-            background-color: #07080A;
+-            border: none;
+-        }
+-        QScrollBar::handle:vertical, QScrollBar::handle:horizontal {
+-            background-color: #1E232B;
+-            border-radius: 3px;
+-        }
+-        QScrollBar::handle:hover {
+-            background-color: #0EA5E9;
+-        }
+-        """
+-
+-    # -------------------------------------------------------------------------
+-    # 2. MIDNIGHT BLUE (Глубокая синяя)
+-    # -------------------------------------------------------------------------
+-    @staticmethod
+-    def _midnight_blue_qss() -> str:
+-        return """
+-        QWidget {
+-            background-color: #0A101D;
+-            color: #E2E8F0;
+-            font-family: 'Segoe UI', 'Ubuntu', sans-serif;
+-            font-size: 12px;
+-            selection-background-color: #0284C7;
+-            selection-color: #FFFFFF;
+-        }
+-        QMainWindow, QDialog {
+-            background-color: #050811;
+-        }
+-        QDockWidget {
+-            color: #7DD3FC;
+-            font-weight: 600;
+-        }
+-        QDockWidget::title {
+-            background: #0E1626;
+-            padding: 6px 10px;
+-            border-bottom: 1px solid #17253D;
+-        }
+-        QMenuBar {
+-            background-color: #050811;
+-            color: #94A3B8;
+-            border-bottom: 1px solid #17253D;
+-        }
+-        QMenuBar::item:selected {
+-            background-color: #101E35;
+-            color: #38BDF8;
+-        }
+-        QMenu {
+-            background-color: #0E1626;
+-            color: #E2E8F0;
+-            border: 1px solid #17253D;
+-        }
+-        QMenu::item:selected {
+-            background-color: #0284C7;
+-            color: #FFFFFF;
+-        }
+-        QTabWidget::pane {
+-            border: 1px solid #17253D;
+-            background-color: #0A101D;
+-        }
+-        QTabBar::tab {
+-            background-color: #060B14;
+-            color: #64748B;
+-            padding: 7px 16px;
+-            border: 1px solid #17253D;
+-            border-bottom: none;
+-            margin-right: 2px;
+-        }
+-        QTabBar::tab:selected {
+-            background-color: #0E1626;
+-            color: #38BDF8;
+-            border-top: 2px solid #38BDF8;
+-            font-weight: bold;
+-        }
+-        QPushButton {
+-            background-color: #0F1C33;
+-            color: #F8FAFC;
+-            border: 1px solid #1A3157;
+-            border-radius: 4px;
+-            padding: 5px 14px;
+-        }
+-        QPushButton:hover {
+-            background-color: #172B4D;
+-            border-color: #38BDF8;
+-            color: #38BDF8;
+-        }
+-        QPushButton:pressed {
+-            background-color: #0284C7;
+-            color: #FFFFFF;
+-        }
+-        QPlainTextEdit, QTextEdit, QLineEdit {
+-            background-color: #050811;
+-            color: #F8FAFC;
+-            border: 1px solid #17253D;
+-            border-radius: 4px;
+-            font-family: 'Cascadia Code', 'Consolas', monospace;
+-        }
+-        QPlainTextEdit:focus, QTextEdit:focus, QLineEdit:focus {
+-            border: 1px solid #38BDF8;
+-        }
+-        QScrollBar:vertical, QScrollBar:horizontal {
+-            background-color: #050811;
+-        }
+-        QScrollBar::handle:vertical, QScrollBar::handle:horizontal {
+-            background-color: #17253D;
+-            border-radius: 3px;
+-        }
+-        QScrollBar::handle:hover {
+-            background-color: #38BDF8;
+-        }
+-        """
+-
+-    # -------------------------------------------------------------------------
+-    # 3. Clean Light & Matrix
+-    # -------------------------------------------------------------------------
+-    @staticmethod
+-    def _light_qss() -> str:
+-        return """
+-        QWidget { background-color: #F8FAFC; color: #0F172A; font-family: 'Segoe UI', sans-serif; font-size: 12px; }
+-        QMainWindow, QDialog { background-color: #FFFFFF; }
+-        QDockWidget::title { background: #E2E8F0; color: #0F172A; padding: 6px; border-bottom: 1px solid #CBD5E1; }
+-        QPushButton { background-color: #FFFFFF; color: #0F172A; border: 1px solid #CBD5E1; border-radius: 4px; padding: 5px 12px; }
+-        QPushButton:hover { background-color: #F1F5F9; border-color: #0284C7; color: #0284C7; }
+-        QPlainTextEdit, QTextEdit, QLineEdit { background-color: #FFFFFF; color: #0F172A; border: 1px solid #CBD5E1; }
+-        """
+-
+-    @staticmethod
+-    def _matrix_qss() -> str:
+-        return """
+-        QWidget { background-color: #0A0F0D; color: #22C55E; font-family: 'Consolas', monospace; font-size: 12px; }
+-        QMainWindow, QDialog { background-color: #050807; }
+-        QDockWidget::title { background: #0E1713; color: #4ADE80; border-bottom: 1px solid #142E20; }
+-        QPushButton { background-color: #0E1A14; color: #4ADE80; border: 1px solid #15803D; border-radius: 4px; padding: 5px 12px; }
+-        QPushButton:hover { background-color: #14532D; color: #86EFAC; }
+-        QPlainTextEdit, QTextEdit, QLineEdit { background-color: #050807; color: #4ADE80; border: 1px solid #15803D; }
+-        """
++        norm = normalize_theme_name(theme_name)
++        font_family = "'Consolas', monospace" if norm == "matrix" else "'Segoe UI', 'Ubuntu', sans-serif"
++        return _build_qss(_PALETTES[norm], font_family)
+ 
+ 
+-# Функция-алиас для прямой совместимости со всеми существующими импортами
+ def get_theme_stylesheet(theme_name: str = "dark") -> str:
+     return ThemeManager.get_stylesheet(theme_name)
+ 
+ 
+ def apply_theme(target, theme_name: str = "dark"):
+-    target.setStyleSheet(ThemeManager.get_stylesheet(theme_name))
+\ No newline at end of file
++    target.setStyleSheet(ThemeManager.get_stylesheet(theme_name))
+diff --git a/gui/widgets/ai_dock.py b/gui/widgets/ai_dock.py
+index 1014e3c..0d39c85 100644
+--- a/gui/widgets/ai_dock.py
++++ b/gui/widgets/ai_dock.py
+@@ -16,63 +16,79 @@ from PySide6.QtWidgets import (
+     QProgressBar, QTextEdit, QVBoxLayout, QWidget,
+ )
+ from core.i18n import tr
++from gui.theme_manager import get_editor_palette
+ 
+ 
+ class AIDockWidget(QWidget):
+-    def __init__(self, parent=None):
++    def __init__(self, parent=None, theme_name: str = "dark"):
+         super().__init__(parent)
++        self._pal = get_editor_palette(theme_name)
+         layout = QVBoxLayout(self)
+         layout.setContentsMargins(5, 5, 5, 5)
+ 
+         # 1. Верификация №1 (Ассемблер Бит-в-Бит)
+-        v1_group = QGroupBox(tr("v1_title"))
+-        v1_lay = QVBoxLayout(v1_group)
++        self.v1_group = QGroupBox(tr("v1_title"))
++        v1_lay = QVBoxLayout(self.v1_group)
+         self.v1_status = QLabel("Status: Not Verified")
+-        self.v1_status.setStyleSheet("font-weight: bold; color: #7F848E;")
++        self.v1_status.setStyleSheet(f"font-weight: bold; color: {self._pal['text_muted']};")
+         self.v1_sha = QLabel("Canonical SHA-256: ---")
+-        self.v1_sha.setStyleSheet("font-size: 10px; color: #5C6370;")
++        self.v1_sha.setStyleSheet(f"font-size: 10px; color: {self._pal['text_muted']};")
+         v1_lay.addWidget(self.v1_status)
+         v1_lay.addWidget(self.v1_sha)
+-        layout.addWidget(v1_group)
++        layout.addWidget(self.v1_group)
+ 
+         # 2. Верификация №2 (Поведение I/O Matching)
+-        v2_group = QGroupBox(tr("v2_title"))
+-        v2_lay = QVBoxLayout(v2_group)
++        self.v2_group = QGroupBox(tr("v2_title"))
++        v2_lay = QVBoxLayout(self.v2_group)
+         self.v2_status = QLabel("Status: Not Verified")
+-        self.v2_status.setStyleSheet("font-weight: bold; color: #7F848E;")
++        self.v2_status.setStyleSheet(f"font-weight: bold; color: {self._pal['text_muted']};")
+         self.v2_status.setWordWrap(True)
+         self.v2_bar = QProgressBar()
+         self.v2_bar.setRange(0, 100)
+         self.v2_bar.setValue(0)
+         v2_lay.addWidget(self.v2_status)
+         v2_lay.addWidget(self.v2_bar)
+-        layout.addWidget(v2_group)
++        layout.addWidget(self.v2_group)
+ 
+         # 3. Список найденных багов и уязвимостей
+-        bugs_group = QGroupBox(tr("bugs_title"))
+-        bugs_lay = QVBoxLayout(bugs_group)
++        self.bugs_group = QGroupBox(tr("bugs_title"))
++        bugs_lay = QVBoxLayout(self.bugs_group)
+         self.bugs_list = QListWidget()
+-        self.bugs_list.setStyleSheet("background-color: #1E2227; color: #E06C75;")
+         bugs_lay.addWidget(self.bugs_list)
+-        layout.addWidget(bugs_group)
++        layout.addWidget(self.bugs_group)
+ 
+         # 4. Лог AI рассуждений и сводка аннотаций (строго plain text!)
+-        notes_group = QGroupBox(tr("notes_title"))
+-        notes_lay = QVBoxLayout(notes_group)
++        self.notes_group = QGroupBox(tr("notes_title"))
++        notes_lay = QVBoxLayout(self.notes_group)
+         self.ai_notes = QTextEdit()
+         self.ai_notes.setReadOnly(True)
+-        self.ai_notes.setStyleSheet("background-color: #1E2227; color: #ABB2BF;")
+         notes_lay.addWidget(self.ai_notes)
+-        layout.addWidget(notes_group)
++        layout.addWidget(self.notes_group)
++
++        self.apply_theme(theme_name)
++
++    def apply_theme(self, theme_name: str = "dark") -> None:
++        self._pal = get_editor_palette(theme_name)
++        self.bugs_list.setStyleSheet(
++            f"QListWidget {{ background-color: {self._pal['editor_bg']}; color: {self._pal['bug_fg']}; }}"
++        )
++        self.ai_notes.setStyleSheet("")
++        self.v1_sha.setStyleSheet(f"font-size: 10px; color: {self._pal['text_muted']};")
++
++    def retranslate_ui(self) -> None:
++        self.v1_group.setTitle(tr("v1_title"))
++        self.v2_group.setTitle(tr("v2_title"))
++        self.bugs_group.setTitle(tr("bugs_title"))
++        self.notes_group.setTitle(tr("notes_title"))
+ 
+     def set_v1_status(self, is_exact: bool, match_pct: float, sha256_val: str):
+         pct = max(0.0, min(100.0, float(match_pct)))
+         if is_exact:
+             self.v1_status.setText(f"Status: EXACT MATCH ({pct:.2f}%)")
+-            self.v1_status.setStyleSheet("font-weight: bold; color: #98C379;")
++            self.v1_status.setStyleSheet(f"font-weight: bold; color: {self._pal['term_ok']};")
+         else:
+             self.v1_status.setText(f"Status: MISMATCH ({pct:.2f}%)")
+-            self.v1_status.setStyleSheet("font-weight: bold; color: #E06C75;")
++            self.v1_status.setStyleSheet(f"font-weight: bold; color: {self._pal['term_err']};")
+         sha_str = str(sha256_val or "")
+         self.v1_sha.setText(f"SHA-256: {sha_str[:16]}..." if sha_str else "SHA-256: ---")
+ 
+@@ -89,16 +105,16 @@ class AIDockWidget(QWidget):
+         self.v2_bar.setValue(int(pct))
+         if is_mock:
+             self.v2_status.setText("Status: NOT VERIFIED (simavr не установлен)")
+-            self.v2_status.setStyleSheet("font-weight: bold; color: #7F848E;")
++            self.v2_status.setStyleSheet(f"font-weight: bold; color: {self._pal['text_muted']};")
+         elif is_match:
+             self.v2_status.setText("Status: 100% I/O EQUIVALENCE")
+-            self.v2_status.setStyleSheet("font-weight: bold; color: #98C379;")
++            self.v2_status.setStyleSheet(f"font-weight: bold; color: {self._pal['term_ok']};")
+         elif inconclusive:
+             self.v2_status.setText("Status: INCONCLUSIVE (нет данных I/O)")
+-            self.v2_status.setStyleSheet("font-weight: bold; color: #E5C07B;")
++            self.v2_status.setStyleSheet(f"font-weight: bold; color: {self._pal['hl_mnemonic']};")
+         else:
+             self.v2_status.setText(f"Status: DIFF DETECTED ({pct:.1f}%)")
+-            self.v2_status.setStyleSheet("font-weight: bold; color: #E06C75;")
++            self.v2_status.setStyleSheet(f"font-weight: bold; color: {self._pal['term_err']};")
+         self.v2_status.setToolTip(str(reason or ""))
+ 
+     def set_bugs(self, bugs: list[Any]):
+diff --git a/gui/widgets/code_editor.py b/gui/widgets/code_editor.py
+index b802a61..bc79c69 100644
+--- a/gui/widgets/code_editor.py
++++ b/gui/widgets/code_editor.py
+@@ -4,6 +4,8 @@ from PySide6.QtCore import QRect, QSize, Qt
+ from PySide6.QtGui import QColor, QFont, QPainter, QTextFormat
+ from PySide6.QtWidgets import QPlainTextEdit, QTextEdit, QWidget
+ 
++from gui.theme_manager import get_editor_palette
++
+ 
+ class LineNumberArea(QWidget):
+     def __init__(self, editor):
+@@ -18,13 +20,16 @@ class LineNumberArea(QWidget):
+ 
+ 
+ class CodeEditor(QPlainTextEdit):
+-    def __init__(self, parent=None):
++    def __init__(self, parent=None, theme_name: str = "dark"):
+         super().__init__(parent)
+         self.line_number_area = LineNumberArea(self)
++        self._line_color = QColor("#1A202C")
++        self._gutter_bg = QColor("#0C0F14")
++        self._gutter_fg = QColor("#64748B")
+ 
+         font_family = "Consolas" if sys.platform == "win32" else "Monospace"
+         font = QFont(font_family, 10)
+-        font.setStyleHint(QFont.Monospace)
++        font.setStyleHint(QFont.StyleHint.Monospace)
+         self.setFont(font)
+ 
+         self.blockCountChanged.connect(self.update_line_number_area_width)
+@@ -32,17 +37,24 @@ class CodeEditor(QPlainTextEdit):
+         self.cursorPositionChanged.connect(self.highlight_current_line)
+ 
+         self.update_line_number_area_width(0)
++        self.apply_theme(theme_name)
++
++    def apply_theme(self, theme_name: str = "dark") -> None:
++        """Обновляет цвета редактора, подсветки текущей строки и поля номеров строк."""
++        pal = get_editor_palette(theme_name)
++        self._line_color = QColor(pal["editor_line"])
++        self._gutter_bg = QColor(pal["gutter_bg"])
++        self._gutter_fg = QColor(pal["gutter_fg"])
++        self.setStyleSheet(
++            f"QPlainTextEdit {{"
++            f" background-color: {pal['editor_bg']};"
++            f" color: {pal['editor_fg']};"
++            f" border: 1px solid {pal['border']};"
++            f" selection-background-color: {pal['editor_sel']};"
++            f"}}"
++        )
+         self.highlight_current_line()
+-
+-        # Стиль темного редактора
+-        self.setStyleSheet("""
+-            QPlainTextEdit {
+-                background-color: #21252B;
+-                color: #ABB2BF;
+-                border: 1px solid #181A1F;
+-                selection-background-color: #3E4451;
+-            }
+-        """)
++        self.line_number_area.update()
+ 
+     def line_number_area_width(self):
+         digits = 1
+@@ -50,8 +62,7 @@ class CodeEditor(QPlainTextEdit):
+         while m >= 10:
+             m //= 10
+             digits += 1
+-        space = 15 + self.fontMetrics().horizontalAdvance('9') * digits
+-        return space
++        return 15 + self.fontMetrics().horizontalAdvance("9") * digits
+ 
+     def update_line_number_area_width(self, _):
+         self.setViewportMargins(self.line_number_area_width(), 0, 0, 0)
+@@ -67,16 +78,16 @@ class CodeEditor(QPlainTextEdit):
+     def resizeEvent(self, event):
+         super().resizeEvent(event)
+         cr = self.contentsRect()
+-        self.line_number_area.setGeometry(QRect(cr.left(), cr.top(), self.line_number_area_width(), cr.height()))
++        self.line_number_area.setGeometry(
++            QRect(cr.left(), cr.top(), self.line_number_area_width(), cr.height())
++        )
+ 
+     def highlight_current_line(self):
+         extra_selections = []
+         if not self.isReadOnly():
+-            # В PySide6 ExtraSelection берется из QTextEdit
+             selection = QTextEdit.ExtraSelection()
+-            line_color = QColor("#2C313A")
+-            selection.format.setBackground(line_color)
+-            selection.format.setProperty(QTextFormat.FullWidthSelection, True)
++            selection.format.setBackground(self._line_color)
++            selection.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
+             selection.cursor = self.textCursor()
+             selection.cursor.clearSelection()
+             extra_selections.append(selection)
+@@ -84,7 +95,7 @@ class CodeEditor(QPlainTextEdit):
+ 
+     def lineNumberAreaPaintEvent(self, event):
+         painter = QPainter(self.line_number_area)
+-        painter.fillRect(event.rect(), QColor("#1E2227"))
++        painter.fillRect(event.rect(), self._gutter_bg)
+ 
+         block = self.firstVisibleBlock()
+         block_number = block.blockNumber()
+@@ -93,14 +104,17 @@ class CodeEditor(QPlainTextEdit):
+ 
+         while block.isValid() and top <= event.rect().bottom():
+             if block.isVisible() and bottom >= event.rect().top():
+-                number = str(block_number + 1)
+-                painter.setPen(QColor("#5C6370"))
++                painter.setPen(self._gutter_fg)
+                 painter.drawText(
+-                    0, int(top), self.line_number_area.width() - 5, self.fontMetrics().height(),
+-                    Qt.AlignRight, number
++                    0,
++                    int(top),
++                    self.line_number_area.width() - 5,
++                    self.fontMetrics().height(),
++                    Qt.AlignmentFlag.AlignRight,
++                    str(block_number + 1),
+                 )
+ 
+             block = block.next()
+             top = bottom
+             bottom = top + self.blockBoundingRect(block).height()
+-            block_number += 1
+\ No newline at end of file
++            block_number += 1
+diff --git a/gui/widgets/dump_mcu_dialog.py b/gui/widgets/dump_mcu_dialog.py
+new file mode 100644
+index 0000000..11c59f8
+--- /dev/null
++++ b/gui/widgets/dump_mcu_dialog.py
+@@ -0,0 +1,164 @@
++"""Диалог параметров чтения прошивки с микроконтроллера через avrdude."""
++
++from __future__ import annotations
++
++from PySide6.QtWidgets import (
++    QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout,
++    QLabel, QMessageBox, QPushButton, QVBoxLayout,
++)
++
++from core.config_manager import config
++from core.hardware_manager import HardwareManager
++from core.i18n import tr
++from core.mcu_profiles import MCU_PROFILES
++
++PROGRAMMERS = [
++    ("arduino", "arduino (Arduino / Optiboot bootloader)"),
++    ("usbasp", "usbasp (USBasp ISP)"),
++    ("avrispmkII", "avrispmkII (AVRISP mkII)"),
++    ("stk500v1", "stk500v1 (Arduino as ISP / STK500v1)"),
++    ("stk500v2", "stk500v2 (STK500v2)"),
++    ("wiring", "wiring (Mega2560 bootloader)"),
++    ("atmelice_isp", "atmelice_isp (Atmel-ICE ISP)"),
++]
++
++BAUDRATES = ["9600", "19200", "38400", "57600", "115200", "230400"]
++
++
++class DumpMcuDialog(QDialog):
++    """Выбор порта, МК, программатора и скорости для дампа Flash."""
++
++    def __init__(self, parent=None, default_mcu: str | None = None, avrdude_found: bool = True):
++        super().__init__(parent)
++        self.setWindowTitle(tr("dump_dialog_title"))
++        self.resize(480, 290)
++
++        root_lay = QVBoxLayout(self)
++
++        if not avrdude_found:
++            warn = QLabel(
++                "⚠ Утилита avrdude не обнаружена. Укажите путь к ней в «Настройки → Тулчейн»."
++            )
++            warn.setWordWrap(True)
++            warn.setStyleSheet("color: #F87171; font-weight: 600;")
++            root_lay.addWidget(warn)
++
++        form = QFormLayout()
++
++        port_row = QHBoxLayout()
++        self.port_combo = QComboBox()
++        self.port_combo.setEditable(True)
++        self.port_combo.setMinimumWidth(200)
++        btn_refresh = QPushButton("⟳")
++        btn_refresh.setMaximumWidth(32)
++        btn_refresh.setToolTip("Обновить список портов")
++        btn_refresh.clicked.connect(self.refresh_ports)
++        port_row.addWidget(self.port_combo, 1)
++        port_row.addWidget(btn_refresh)
++        form.addRow("Port:", port_row)
++
++        self.mcu_combo = QComboBox()
++        for key, prof in MCU_PROFILES.items():
++            self.mcu_combo.addItem(f"{prof.get('name', key)} [{key}]", key)
++        target = default_mcu or str(config.get("default_mcu", "atmega328p"))
++        mcu_idx = self.mcu_combo.findData(target)
++        if mcu_idx >= 0:
++            self.mcu_combo.setCurrentIndex(mcu_idx)
++        form.addRow("MCU:", self.mcu_combo)
++
++        self.prog_combo = QComboBox()
++        for code, label in PROGRAMMERS:
++            self.prog_combo.addItem(label, code)
++        self.prog_combo.currentIndexChanged.connect(self._update_hint)
++        form.addRow("Programmer:", self.prog_combo)
++
++        self.baud_combo = QComboBox()
++        for b in BAUDRATES:
++            self.baud_combo.addItem(b)
++        default_baud = str(config.get("default_baudrate", 115200))
++        if self.baud_combo.findText(default_baud) < 0:
++            self.baud_combo.addItem(default_baud)
++        self.baud_combo.setCurrentText(default_baud)
++        form.addRow("Baudrate:", self.baud_combo)
++
++        self.check_security_chk = QCheckBox(tr("dump_check_security"))
++        self.check_security_chk.setChecked(True)
++        form.addRow("", self.check_security_chk)
++
++        root_lay.addLayout(form)
++
++        self.hint_label = QLabel()
++        self.hint_label.setWordWrap(True)
++        self.hint_label.setStyleSheet("font-size: 11px; color: #94A3B8;")
++        root_lay.addWidget(self.hint_label)
++        self._update_hint()
++
++        root_lay.addStretch()
++
++        btns = QHBoxLayout()
++        btns.addStretch()
++        self.btn_start = QPushButton(tr("dump_start"))
++        self.btn_start.setEnabled(avrdude_found)
++        self.btn_start.clicked.connect(self._on_accept)
++        btn_cancel = QPushButton(tr("btn_cancel"))
++        btn_cancel.clicked.connect(self.reject)
++        btns.addWidget(self.btn_start)
++        btns.addWidget(btn_cancel)
++        root_lay.addLayout(btns)
++
++        self.refresh_ports()
++
++    def _update_hint(self) -> None:
++        prog = self.prog_combo.currentData()
++        if prog == "arduino":
++            self.hint_label.setText(
++                "Примечание: бутлоадер Arduino (Optiboot) часто возвращает 0x00 вместо "
++                "реальных Lock/Fuse-битов. Для точной проверки защиты используйте ISP (usbasp / stk500v1)."
++            )
++        else:
++            self.hint_label.setText(
++                "Режим ISP позволяет достоверно считать Lock/Fuse-биты и полный образ Flash."
++            )
++
++    def refresh_ports(self) -> None:
++        current = self.selected_port()
++        self.port_combo.clear()
++        for info in HardwareManager.list_serial_ports():
++            dev = info["port"]
++            desc = info.get("description") or ""
++            tag = " ★" if info.get("is_arduino") else ""
++            label = f"{dev} — {desc}{tag}" if desc and desc != dev else f"{dev}{tag}"
++            self.port_combo.addItem(label, dev)
++        if current:
++            idx = self.port_combo.findData(current)
++            if idx >= 0:
++                self.port_combo.setCurrentIndex(idx)
++            else:
++                self.port_combo.setEditText(current)
++
++    def selected_port(self) -> str:
++        idx = self.port_combo.currentIndex()
++        data = self.port_combo.itemData(idx) if idx >= 0 else None
++        text = self.port_combo.currentText().strip()
++        if data and (text == self.port_combo.itemText(idx)):
++            return str(data)
++        return text
++
++    def get_params(self) -> dict:
++        return {
++            "port": self.selected_port(),
++            "mcu_type": str(self.mcu_combo.currentData()),
++            "programmer": str(self.prog_combo.currentData()),
++            "baudrate": int(self.baud_combo.currentText()),
++            "check_security": self.check_security_chk.isChecked(),
++        }
++
++    def _on_accept(self) -> None:
++        port = self.selected_port()
++        prog = str(self.prog_combo.currentData())
++        if not port and prog != "usbasp":
++            QMessageBox.warning(self, "Внимание", "Выберите или введите COM/USB-порт.")
++            return
++        if not port and prog == "usbasp":
++            self.port_combo.setEditText("usb")
++        self.accept()
+diff --git a/gui/widgets/help_dialog.py b/gui/widgets/help_dialog.py
+index f7c43b2..b983908 100644
+--- a/gui/widgets/help_dialog.py
++++ b/gui/widgets/help_dialog.py
+@@ -4,30 +4,31 @@ from PySide6.QtWidgets import QDialog, QTextBrowser, QVBoxLayout
+ 
+ HELP_HTML = """
+ <h2>Руководство пользователя MCU Reconstruction IDE</h2>
+-<p>Данный комплекс предназначен для полного цикла реверс-инжиниринга прошивок микроконтроллеров с верификацией на двух уровнях.</p>
++<p>Комплекс для реверс-инжиниринга прошивок микроконтроллеров с верификацией на двух уровнях.</p>
+ 
+ <h3>Пошаговый алгоритм работы:</h3>
+ <ol>
+-  <li><b>Создание проекта:</b> Нажмите <code>Новый проект</code>, введите имя. Исходные файлы будут сохраняться в защищенной структуре.</li>
+-  <li><b>Импорт прошивки:</b> Нажмите <code>Открыть .HEX / .BIN</code> или используйте чтение с платы. Исходник автоматически блокируется флагом <i>Read-Only</i> и для него вычисляется хэш <i>SHA-256</i>.</li>
+-  <li><b>Дизассемблирование и Верификация #1:</b> Нажмите <code>Дизассемблировать (Бит-в-бит)</code>. Программа создаст собираемый листинг GNU ASM и автоматически пересоберет его, гарантируя <b>100% совпадение каждого бита</b>.</li>
+-  <li><b>AI-Реконструкция:</b> Нажмите <code>Запустить AI-реконструкцию</code>. Модель выполнит анализ функций снизу вверх, проставит комментарии, обнаружит баги (гонки прерываний, переполнения) и сгенерирует эквивалентный C/C++ код.</li>
+-  <li><b>Компиляция C++:</b> Нажмите <code>Скомпилировать C++</code> для локальной сборки сгенерированного исходника в машинный код.</li>
+-  <li><b>Верификация #2 (Вход/Выход):</b> Нажмите <code>Верификация Вход/Выход</code>. Эмулятор прогонит оригинал и C++ версию через тестовые сценарии стимулов и сравнит их реакцию.</li>
++  <li><b>Создание или открытие проекта:</b> Нажмите <code>Новый проект</code> (или <code>Открыть проект</code>). Запуск IDE выполняется через <code>python main.py</code>.</li>
++  <li><b>Импорт прошивки:</b> Нажмите <code>Открыть .HEX / .BIN</code> или <code>Считать с платы</code> (через <code>avrdude</code>). Оригинал сохраняется в <code>backup/</code> с флагом <i>Read-Only</i> и контрольной суммой <i>SHA-256</i>.</li>
++  <li><b>Дизассемблирование и Верификация #1:</b> Нажмите <code>Дизассемблировать (Бит-в-бит)</code>. Создаётся пересобираемый листинг GNU ASM (включая многосегментные Intel HEX) и выполняется побитовая сверка. После правок ASM нажмите <code>Пересобрать ASM</code>.</li>
++  <li><b>AI-Реконструкция:</b> Нажмите <code>Запустить AI-реконструкцию</code>. Внутренний AI-агент анализирует функции снизу вверх, предлагает имена, переменные, предупреждения о багах и синтезирует C/C++ код. Результаты сохраняются в <code>disasm/ai_annotations.json</code> и <code>reconstructed_src/reconstructed.cpp</code>.</li>
++  <li><b>Компиляция C++:</b> Нажмите <code>Скомпилировать C++</code> (выполняется в фоне через <code>avr-g++</code> / <code>avr-gcc</code> с базовой проверкой директив <code>#include</code> / <code>.incbin</code>).</li>
++  <li><b>Верификация #2 (Вход/Выход):</b> Нажмите <code>Верификация Вход/Выход</code>. Требуется установленный <code>simavr</code> — без него верификация честно помечается как недоступная.</li>
+ </ol>
+ 
+ <hr>
+-<h2>Руководство для разработчиков (Как расширять архитектуру)</h2>
+-<p>Архитектура построена на паттерне модульных HAL-плагинов:</p>
++<h2>Подключение локальных и облачных моделей</h2>
+ <ul>
+-  <li><b>Добавление нового МК (например, STM32 / ARM):</b>
+-    <ol>
+-      <li>Создайте профиль в <code>core/mcu_profiles.py</code> с таблицей векторов и размерами памяти.</li>
+-      <li>Создайте <code>core/backends/arm_backend.py</code>, унаследовав от <code>BaseBackend</code>.</li>
+-      <li>Реализуйте методы <code>disassemble()</code> и <code>assemble()</code> с вызовом <code>arm-none-eabi-objdump</code> и <code>arm-none-eabi-as</code>.</li>
+-    </ol>
+-  </li>
+-  <li><b>Подключение локальных AI (Ollama):</b> В окне Настроек укажите провайдер <code>ollama</code>, модель <code>codellama</code> и адрес <code>http://localhost:11434</code>.</li>
++  <li><b>Приватность:</b> В <code>Настройки → AI &amp; LLM</code> доступен флаг <b>Только локально</b>, жёстко блокирующий отправку данных на внешние URL.</li>
++  <li><b>Ollama:</b> выберите провайдер <code>ollama</code>, укажите имя модели (например, <code>qwen2.5-coder</code> — префикс <code>ollama/</code> добавляется автоматически) и адрес <code>http://localhost:11434</code>.</li>
++  <li><b>Пути к утилитам:</b> в <code>Настройки → Тулчейн</code> можно задать каталог AVR binutils/GCC, а также прямые пути к <code>avrdude</code> и <code>simavr</code>.</li>
++</ul>
++
++<hr>
++<h2>Расширение архитектуры</h2>
++<ul>
++  <li>Добавьте профиль МК в <code>core/mcu_profiles.py</code>.</li>
++  <li>Реализуйте бэкенд в <code>core/backends/</code>, унаследовав от <code>BaseBackend</code> (<code>check_tools</code>, <code>disassemble</code>, <code>assemble</code>, <code>round_trip_verify</code>).</li>
+ </ul>
+ """
+ 
+@@ -36,11 +37,9 @@ class HelpDialog(QDialog):
+     def __init__(self, parent=None):
+         super().__init__(parent)
+         self.setWindowTitle("Справка и Документация разработчика")
+-        self.resize(750, 550)
++        self.resize(750, 560)
+ 
+         lay = QVBoxLayout(self)
+-        browser = QTextBrowser()
++        browser = QTextBrowser(self)
+         browser.setHtml(HELP_HTML)
+-        browser.setStyleSheet("background-color: #1E2227; color: #ABB2BF; font-size: 13px;")
+         lay.addWidget(browser)
+-        
+\ No newline at end of file
+diff --git a/gui/widgets/serial_dock.py b/gui/widgets/serial_dock.py
+index b40ca9d..9553258 100644
+--- a/gui/widgets/serial_dock.py
++++ b/gui/widgets/serial_dock.py
+@@ -20,19 +20,27 @@ from PySide6.QtWidgets import (
+     QLabel, QLineEdit, QPushButton, QTextEdit, QVBoxLayout, QWidget,
+ )
+ 
++from core.config_manager import config
+ from core.i18n import tr
+ from core.terminal.serial_client import SerialClient, SerialConfig
++from gui.theme_manager import get_editor_palette
++
++
++STANDARD_BAUDRATES = [
++    "9600", "19200", "38400", "57600", "115200", "230400", "500000", "1000000",
++]
+ 
+ 
+ class SerialDockWidget(QDockWidget):
+     """Панель терминала UART/Serial с поддержкой HEX и ASCII."""
+ 
+-    def __init__(self, parent=None):
++    def __init__(self, parent=None, theme_name: str = "dark"):
+         super().__init__(tr("serial_terminal_title"), parent)
+         self.setObjectName("SerialDockWidget")
+         self.setAllowedAreas(
+             Qt.DockWidgetArea.BottomDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea
+         )
++        self._pal = get_editor_palette(theme_name)
+ 
+         self.serial_client = SerialClient(self)
+         self.serial_client.data_received.connect(self._on_data_received)
+@@ -40,6 +48,7 @@ class SerialDockWidget(QDockWidget):
+         self.serial_client.connection_changed.connect(self._on_connection_changed)
+ 
+         self._setup_ui()
++        self.apply_theme(theme_name)
+         self.refresh_ports()
+ 
+     def _setup_ui(self):
+@@ -60,9 +69,12 @@ class SerialDockWidget(QDockWidget):
+         self.refresh_btn.clicked.connect(self.refresh_ports)
+ 
+         self.baud_combo = QComboBox()
+-        for baud in ["9600", "19200", "38400", "57600", "115200", "230400", "500000", "1000000"]:
++        for baud in STANDARD_BAUDRATES:
+             self.baud_combo.addItem(baud)
+-        self.baud_combo.setCurrentText("115200")
++        default_baud = str(config.get("default_baudrate", 115200))
++        if self.baud_combo.findText(default_baud) < 0:
++            self.baud_combo.addItem(default_baud)
++        self.baud_combo.setCurrentText(default_baud)
+ 
+         self.connect_btn = QPushButton(tr("btn_connect"))
+         self.connect_btn.clicked.connect(self.toggle_connection)
+@@ -109,6 +121,30 @@ class SerialDockWidget(QDockWidget):
+         layout.addLayout(bottom_bar)
+         self.setWidget(container)
+ 
++    def apply_theme(self, theme_name: str = "dark") -> None:
++        self._pal = get_editor_palette(theme_name)
++        self.terminal_view.setStyleSheet(
++            f"QTextEdit {{ background-color: {self._pal['editor_bg']}; color: {self._pal['term_rx']}; }}"
++        )
++
++    def retranslate_ui(self) -> None:
++        self.setWindowTitle(tr("dock_terminal"))
++        self.connect_btn.setText(
++            tr("btn_disconnect") if self.serial_client.is_connected else tr("btn_connect")
++        )
++        self.hex_view_chk.setText(tr("chk_hex_view"))
++        self.autoscroll_chk.setText(tr("chk_autoscroll"))
++        self.clear_btn.setText(tr("btn_clear"))
++        self.send_btn.setText(tr("btn_send"))
++
++    def set_default_baudrate(self, baudrate: int) -> None:
++        if self.serial_client.is_connected:
++            return
++        text = str(baudrate)
++        if self.baud_combo.findText(text) < 0:
++            self.baud_combo.addItem(text)
++        self.baud_combo.setCurrentText(text)
++
+     def refresh_ports(self):
+         """Сканирование доступных COM-портов в системе."""
+         current = self.port_combo.currentText()
+@@ -124,19 +160,19 @@ class SerialDockWidget(QDockWidget):
+         """Подключение / отключение от выбранного порта."""
+         if self.serial_client.is_connected:
+             self.serial_client.close_port()
+-            self._append_log("[INFO] Disconnected.\n", color="#888888")
++            self._append_log("[INFO] Disconnected.\n", color=self._pal["term_info"])
+         else:
+             port = self.port_combo.currentText()
+             if not port:
+-                self._append_log("[ERROR] No port selected.\n", color="#FF5555")
++                self._append_log("[ERROR] No port selected.\n", color=self._pal["term_err"])
+                 return
+             baud = int(self.baud_combo.currentText())
+             cfg = SerialConfig(port=port, baudrate=baud)
+             success, err = self.serial_client.open_port(cfg)
+             if success:
+-                self._append_log(f"[INFO] Connected to {port} @ {baud} bps\n", color="#55FF55")
++                self._append_log(f"[INFO] Connected to {port} @ {baud} bps\n", color=self._pal["term_ok"])
+             else:
+-                self._append_log(f"[ERROR] Failed to connect: {err}\n", color="#FF5555")
++                self._append_log(f"[ERROR] Failed to connect: {err}\n", color=self._pal["term_err"])
+ 
+     def send_data(self):
+         """Отправка данных (ASCII строка или HEX массив)."""
+@@ -149,15 +185,15 @@ class SerialDockWidget(QDockWidget):
+                 clean_hex = text.replace("0x", "").replace("0X", "").replace(" ", "").replace(",", "")
+                 payload = bytes.fromhex(clean_hex)
+             except ValueError:
+-                self._append_log("[ERROR] Некорректный HEX формат!\n", color="#FF5555")
++                self._append_log("[ERROR] Некорректный HEX формат!\n", color=self._pal["term_err"])
+                 return
+             if not self.serial_client.send_bytes(payload):
+                 return
+-            self._append_log(f"[TX HEX] {payload.hex(' ').upper()}\n", color="#81D4FA")
++            self._append_log(f"[TX HEX] {payload.hex(' ').upper()}\n", color=self._pal["term_tx"])
+         else:
+             if not self.serial_client.send_text(text):
+                 return
+-            self._append_log(f"[TX] {text}\n", color="#81D4FA")
++            self._append_log(f"[TX] {text}\n", color=self._pal["term_tx"])
+ 
+         self.send_input.clear()
+ 
+@@ -178,20 +214,20 @@ class SerialDockWidget(QDockWidget):
+     def _on_data_received(self, data: bytes):
+         if self.hex_view_chk.isChecked():
+             hex_str = data.hex(" ").upper()
+-            self._append_log(f"{hex_str} ", color="#E0E0E0")
++            self._append_log(f"{hex_str} ", color=self._pal["term_rx"])
+         else:
+             text = data.decode("utf-8", errors="replace")
+-            self._append_log(text, color="#E0E0E0")
++            self._append_log(text, color=self._pal["term_rx"])
+ 
+     @Slot(str)
+     def _on_error(self, err_msg: str):
+-        self._append_log(f"\n[SERIAL ERROR] {err_msg}\n", color="#FF5252")
++        self._append_log(f"\n[SERIAL ERROR] {err_msg}\n", color=self._pal["term_err"])
+ 
+-    def _append_log(self, text: str, color: str = "#E0E0E0"):
++    def _append_log(self, text: str, color: str | None = None):
+         cursor = self.terminal_view.textCursor()
+         cursor.movePosition(QTextCursor.MoveOperation.End)
+         self.terminal_view.setTextCursor(cursor)
+-        self.terminal_view.setTextColor(QColor(color))
++        self.terminal_view.setTextColor(QColor(color or self._pal["term_rx"]))
+         self.terminal_view.insertPlainText(text)
+ 
+         if self.autoscroll_chk.isChecked():
+diff --git a/gui/widgets/settings_dialog.py b/gui/widgets/settings_dialog.py
+index 0c3441e..a18eb63 100644
+--- a/gui/widgets/settings_dialog.py
++++ b/gui/widgets/settings_dialog.py
+@@ -16,14 +16,17 @@ from PySide6.QtWidgets import (
+     QVBoxLayout, QWidget,
+ )
+ from core.config_manager import config
+-from gui.theme_manager import THEMES
++from core.mcu_profiles import MCU_PROFILES
++from gui.theme_manager import THEMES, normalize_theme_name
++
++BAUDRATES = [9600, 19200, 38400, 57600, 115200, 230400, 500000, 1000000]
+ 
+ 
+ class SettingsDialog(QDialog):
+     def __init__(self, parent=None):
+         super().__init__(parent)
+         self.setWindowTitle("Настройки / Settings")
+-        self.resize(620, 460)
++        self.resize(640, 480)
+ 
+         main_lay = QVBoxLayout(self)
+         tabs = QTabWidget()
+@@ -77,7 +80,43 @@ class SettingsDialog(QDialog):
+         h1.addWidget(btn_browse_tc)
+         tools_lay.addRow("AVR Binutils / GCC bin:", h1)
+ 
+-        tabs.addTab(tools_tab, "Тулчейн (Compilers)")
++        self.avrdude_path = QLineEdit(str(config.get("custom_avrdude_path", "")))
++        self.avrdude_path.setPlaceholderText("Автопоиск, если пусто")
++        btn_browse_avrdude = QPushButton("Обзор...")
++        btn_browse_avrdude.clicked.connect(lambda: self._browse_file(self.avrdude_path, "avrdude"))
++        h2 = QHBoxLayout()
++        h2.addWidget(self.avrdude_path)
++        h2.addWidget(btn_browse_avrdude)
++        tools_lay.addRow("Путь к avrdude:", h2)
++
++        self.simavr_path = QLineEdit(str(config.get("custom_simavr_path", "")))
++        self.simavr_path.setPlaceholderText("Автопоиск, если пусто")
++        btn_browse_simavr = QPushButton("Обзор...")
++        btn_browse_simavr.clicked.connect(lambda: self._browse_file(self.simavr_path, "simavr"))
++        h3 = QHBoxLayout()
++        h3.addWidget(self.simavr_path)
++        h3.addWidget(btn_browse_simavr)
++        tools_lay.addRow("Путь к simavr:", h3)
++
++        self.mcu_combo = QComboBox()
++        for key, prof in MCU_PROFILES.items():
++            self.mcu_combo.addItem(f"{prof.get('name', key)} [{key}]", key)
++        mcu_idx = self.mcu_combo.findData(config.get("default_mcu", "atmega328p"))
++        self.mcu_combo.setCurrentIndex(mcu_idx if mcu_idx >= 0 else 0)
++        tools_lay.addRow("MCU по умолчанию:", self.mcu_combo)
++
++        self.baud_combo = QComboBox()
++        for b in BAUDRATES:
++            self.baud_combo.addItem(str(b), b)
++        saved_baud = int(config.get("default_baudrate", 115200))
++        baud_idx = self.baud_combo.findData(saved_baud)
++        if baud_idx < 0:
++            self.baud_combo.addItem(str(saved_baud), saved_baud)
++            baud_idx = self.baud_combo.count() - 1
++        self.baud_combo.setCurrentIndex(baud_idx)
++        tools_lay.addRow("Baudrate по умолчанию:", self.baud_combo)
++
++        tabs.addTab(tools_tab, "Тулчейн и железо")
+ 
+         # Вкладка 3: Интерфейс и язык
+         ui_tab = QWidget()
+@@ -93,9 +132,7 @@ class SettingsDialog(QDialog):
+         self.theme_combo = QComboBox()
+         for theme_key, theme_label in THEMES.items():
+             self.theme_combo.addItem(theme_label, theme_key)
+-        saved_theme = str(config.get("theme", "dark"))
+-        if saved_theme == "one_dark":
+-            saved_theme = "dark"
++        saved_theme = normalize_theme_name(str(config.get("theme", "dark")))
+         theme_idx = self.theme_combo.findData(saved_theme)
+         self.theme_combo.setCurrentIndex(theme_idx if theme_idx >= 0 else 0)
+         ui_lay.addRow("Тема оформления:", self.theme_combo)
+@@ -119,6 +156,12 @@ class SettingsDialog(QDialog):
+         if d:
+             line_edit.setText(d)
+ 
++    def _browse_file(self, line_edit: QLineEdit, tool_label: str):
++        file_filter = "Executable (*.exe);;All (*.*)" if sys.platform == "win32" else "All (*)"
++        f, _ = QFileDialog.getOpenFileName(self, f"Выберите исполняемый файл {tool_label}", "", file_filter)
++        if f:
++            line_edit.setText(f)
++
+     def save_and_close(self):
+         ok = config.update({
+             "local_only": self.local_only_chk.isChecked(),
+@@ -129,6 +172,10 @@ class SettingsDialog(QDialog):
+             "deepseek_api_key": self.deepseek_key.text().strip(),
+             "custom_api_base": self.api_base_input.text().strip(),
+             "custom_toolchain_dir": self.toolchain_dir.text().strip(),
++            "custom_avrdude_path": self.avrdude_path.text().strip(),
++            "custom_simavr_path": self.simavr_path.text().strip(),
++            "default_mcu": self.mcu_combo.currentData(),
++            "default_baudrate": int(self.baud_combo.currentData()),
+             "language": self.lang_combo.currentData(),
+             "theme": self.theme_combo.currentData(),
+         })
+diff --git a/main.py b/main.py
+index e09e3e4..de84d16 100644
+--- a/main.py
++++ b/main.py
+@@ -25,7 +25,11 @@ def main():
+ 
+     splash.set_progress(45, "Проверка AVR toolchain...")
+     from core.toolchain_finder import check_avr_toolchain
+-    toolchain = check_avr_toolchain(config.get("custom_toolchain_dir") or None)
++    toolchain = check_avr_toolchain(
++        custom_bin_dir=config.get("custom_toolchain_dir") or None,
++        custom_avrdude_path=config.get("custom_avrdude_path") or None,
++        custom_simavr_path=config.get("custom_simavr_path") or None,
++    )
+ 
+     splash.set_progress(75, "Построение интерфейса...")
+     from gui.main_window import MainWindow
+diff --git a/tests/test_p1_avr_and_gui.py b/tests/test_p1_avr_and_gui.py
+new file mode 100644
+index 0000000..a163a77
+--- /dev/null
++++ b/tests/test_p1_avr_and_gui.py
+@@ -0,0 +1,421 @@
++"""Unit- и offscreen-GUI тесты для этапа 2 (P1: надёжный AVR-пайплайн и GUI)."""
++
++from __future__ import annotations
++
++import os
++import stat
++import subprocess
++import sys
++from pathlib import Path
++from unittest.mock import patch
++
++import pytest
++from intelhex import IntelHex
++
++ROOT_DIR = Path(__file__).resolve().parent.parent
++if str(ROOT_DIR) not in sys.path:
++    sys.path.insert(0, str(ROOT_DIR))
++
++from core.backends.avr_backend import AVRBackend
++from core.cpp_compiler import CppCompiler
++from core.hardware_manager import HardwareManager
++from core.mcu_profiles import get_mcu_profile, parse_avr_lock_bits
++from core.toolchain_finder import ToolchainFinder, ToolchainPaths
++
++
++# ---------------------------------------------------------------------------
++# ToolchainFinder: кэширование, custom_avrdude_path / custom_simavr_path, os.X_OK
++# ---------------------------------------------------------------------------
++
++def test_toolchain_finder_cache_and_custom_overrides(tmp_path: Path):
++    ToolchainFinder.clear_cache()
++
++    fake_avrdude = tmp_path / "my_avrdude"
++    fake_avrdude.write_text("#!/bin/sh\n")
++    fake_avrdude.chmod(fake_avrdude.stat().st_mode | stat.S_IXUSR)
++
++    fake_simavr = tmp_path / "my_simavr"
++    fake_simavr.write_text("#!/bin/sh\n")
++    fake_simavr.chmod(fake_simavr.stat().st_mode | stat.S_IXUSR)
++
++    non_exec = tmp_path / "not_exec_avrdude"
++    non_exec.write_text("plain text")
++    non_exec.chmod(0o644)
++
++    with patch("core.toolchain_finder._get_extra_search_dirs", return_value=[tmp_path]) as mock_dirs:
++        t1 = ToolchainFinder.find_all_tools(
++            custom_avrdude_path=fake_avrdude,
++            custom_simavr_path=fake_simavr,
++        )
++        t2 = ToolchainFinder.find_all_tools(
++            custom_avrdude_path=str(fake_avrdude),
++            custom_simavr_path=str(fake_simavr),
++        )
++        assert mock_dirs.call_count == 1
++        assert t1 == t2
++        assert t1 is not t2  # кэш отдаёт защитную копию
++        assert t1.avrdude == fake_avrdude.resolve()
++        assert t1.simavr == fake_simavr.resolve()
++
++        t3 = ToolchainFinder.find_all_tools(
++            custom_avrdude_path=fake_avrdude,
++            custom_simavr_path=fake_simavr,
++            force_refresh=True,
++        )
++        assert mock_dirs.call_count == 2
++        assert t3 == t1
++
++        if os.name != "nt":
++            # На POSIX файл без +x игнорируется как явный override
++            with patch("core.toolchain_finder.shutil.which", return_value=None):
++                t4 = ToolchainFinder.find_all_tools(
++                    custom_avrdude_path=non_exec,
++                    force_refresh=True,
++                )
++                assert t4.avrdude is None
++
++    ToolchainFinder.clear_cache()
++
++
++# ---------------------------------------------------------------------------
++# MCU profiles: lock bits (reserved 0x01, BLB0/BLB1) & atmega328p metadata
++# ---------------------------------------------------------------------------
++
++def test_parse_avr_lock_bits_reserved_and_blb():
++    prof = get_mcu_profile("atmega328p")
++    assert prof["f_cpu"] == 16_000_000
++    assert prof["sram_size"] == 2048
++    assert prof["has_efuse"] is True
++
++    unlocked = parse_avr_lock_bits(0xFF)
++    assert unlocked["mode"] == 1
++    assert unlocked["is_read_protected"] is False
++    assert unlocked["is_reserved"] is False
++    assert unlocked["blb0_mode"] == 1
++    assert unlocked["blb1_mode"] == 1
++
++    # LB2:LB1 = 0b01 -> зарезервировано (не должно выдавать Mode 2/3)
++    reserved = parse_avr_lock_bits(0xFD)
++    assert reserved["is_reserved"] is True
++    assert reserved["mode"] is None
++
++    # Mode 2 (LB=0b10), BLB0=0b00 (Mode 3), BLB1=0b10 (Mode 2) -> 0b11_10_00_10 = 0xE2
++    mixed = parse_avr_lock_bits(0xE2)
++    assert mixed["mode"] == 2
++    assert mixed["is_read_protected"] is False
++    assert mixed["blb0_mode"] == 3
++    assert mixed["blb1_mode"] == 2
++
++    # Mode 3 (LB=0b00) -> read protected
++    locked = parse_avr_lock_bits(0xFC)
++    assert locked["mode"] == 3
++    assert locked["is_read_protected"] is True
++
++
++# ---------------------------------------------------------------------------
++# HardwareManager: fuses + Optiboot 0x00 warning + invalid dump cleanup
++# ---------------------------------------------------------------------------
++
++def test_hardware_manager_fuses_and_optiboot_warning(tmp_path: Path):
++    fake_avrdude = tmp_path / "avrdude"
++    fake_avrdude.write_text("#!/bin/sh\n")
++    fake_avrdude.chmod(0o755)
++    hw = HardwareManager(avrdude_path=str(fake_avrdude))
++
++    def fake_run(cmd, **_kwargs):
++        # avrdude вызывается с -U lock:r:<path>:h / lfuse / hfuse / efuse
++        for i, arg in enumerate(cmd):
++            if arg == "-U" and i + 1 < len(cmd):
++                spec = cmd[i + 1]
++                mem, _, rest = spec.partition(":")
++                if rest.startswith("r:"):
++                    out_file = rest[2:].rsplit(":", 1)[0]
++                    val = {"lock": "0x00\n", "lfuse": "0xff\n", "hfuse": "0xde\n", "efuse": "0xfd\n"}[mem]
++                    Path(out_file).write_text(val, encoding="utf-8")
++        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
++
++    with patch("core.hardware_manager.subprocess.run", side_effect=fake_run):
++        res = hw.read_mcu_security_and_fuses(
++            port="COM3",
++            mcu_type="atmega328p",
++            programmer="arduino",
++            include_fuses=True,
++        )
++
++    assert res["success"] is True
++    assert res["fuses"] == {"lfuse": "0xFF", "hfuse": "0xDE", "efuse": "0xFD"}
++    assert any("Optiboot" in w or "0x00" in w for w in res.get("warnings", []))
++
++
++def test_hardware_manager_dump_flash_removes_invalid_file(tmp_path: Path):
++    fake_avrdude = tmp_path / "avrdude"
++    fake_avrdude.write_text("#!/bin/sh\n")
++    fake_avrdude.chmod(0o755)
++    hw = HardwareManager(avrdude_path=str(fake_avrdude))
++
++    bad_dump = tmp_path / "corrupt.hex"
++
++    def fake_run(cmd, **_kwargs):
++        bad_dump.write_text("NOT_A_VALID_INTEL_HEX")
++        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
++
++    with patch("core.hardware_manager.subprocess.run", side_effect=fake_run):
++        res = hw.dump_flash(port="COM3", output_path=bad_dump)
++
++    assert res["success"] is False
++    assert not bad_dump.exists()
++
++
++# ---------------------------------------------------------------------------
++# CppCompiler: reuse provided ToolchainPaths without rescanning
++# ---------------------------------------------------------------------------
++
++def test_cpp_compiler_uses_passed_toolchain(tmp_path: Path):
++    tc = ToolchainPaths(
++        avr_gpp=tmp_path / "avr-g++",
++        avr_gcc=tmp_path / "avr-gcc",
++        avr_objcopy=tmp_path / "avr-objcopy",
++    )
++    with patch("core.cpp_compiler.find_tool") as mock_find:
++        comp = CppCompiler(toolchain=tc)
++        assert mock_find.call_count == 0
++        assert comp.gpp_path == tc.avr_gpp
++        assert comp.gcc_path == tc.avr_gcc
++        assert comp.objcopy_path == tc.avr_objcopy
++
++
++# ---------------------------------------------------------------------------
++# AVRBackend: multi-segment Intel HEX & @section metadata + verify_asm_file
++# ---------------------------------------------------------------------------
++
++def _make_fake_toolchain(tmp_path: Path) -> ToolchainPaths:
++    names = ("avr-as", "avr-objdump", "avr-objcopy", "avr-gcc", "avr-ld")
++    paths = {}
++    for n in names:
++        p = tmp_path / n
++        p.write_text("")
++        paths[n.replace("-", "_")] = p
++    return ToolchainPaths(**paths)
++
++
++def test_avr_backend_multi_segment_hex_and_reasm(tmp_path: Path):
++    # Два раздельных сегмента: приложение (0x0000..0x0004) и бутлоадер (0x7E00..0x7E04)
++    ih = IntelHex()
++    ih.puts(0x0000, bytes([0x00, 0x00, 0x08, 0x95]))  # nop; ret
++    ih.puts(0x7E00, bytes([0x00, 0x00, 0x08, 0x95]))  # nop; ret
++    hex_path = tmp_path / "app_and_boot.hex"
++    ih.write_hex_file(str(hex_path))
++
++    tc = _make_fake_toolchain(tmp_path)
++    backend = AVRBackend(toolchain=tc)
++
++    objdump_calls: list[list[str]] = []
++
++    def fake_run(cmd, **_kwargs):
++        exe = Path(cmd[0]).name
++        if exe == "avr-objdump":
++            objdump_calls.append(cmd)
++            if "--adjust-vma=0x0" in cmd:
++                out = "   0:\t00 00       \tnop\n   2:\t08 95       \tret\n"
++            elif "--adjust-vma=0x7e00" in cmd:
++                out = "7e00:\t00 00       \tnop\n7e02:\t08 95       \tret\n"
++            else:
++                raise AssertionError(f"Unexpected VMA in {cmd}")
++            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
++        if exe == "avr-objcopy":
++            out_file = Path(cmd[-1])
++            ih.write_hex_file(str(out_file))
++            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
++        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
++
++    asm_out = tmp_path / "firmware.asm"
++    with patch("core.backends.avr_backend.subprocess.run", side_effect=fake_run):
++        disasm = backend.disassemble(hex_path, output_asm=asm_out)
++
++    assert len(objdump_calls) == 2
++    asm_text = disasm["asm_text"]
++    assert "; @section .seg_0 0x0000" in asm_text
++    assert "; @section .seg_1 0x7E00" in asm_text
++    assert '.section .seg_0,"ax",@progbits' in asm_text
++    assert '.section .seg_1,"ax",@progbits' in asm_text
++    assert disasm["segments"] == [
++        {"name": ".seg_0", "start": 0x0000, "end": 0x0004},
++        {"name": ".seg_1", "start": 0x7E00, "end": 0x7E04},
++    ]
++
++    # Теперь пересобираем ТОЛЬКО по файлу .asm (segments=None) — должны считаться @section!
++    captured_cmds: list[list[str]] = []
++
++    def fake_run_asm(cmd, **_kwargs):
++        captured_cmds.append(cmd)
++        if Path(cmd[0]).name == "avr-objcopy":
++            ih.write_hex_file(str(cmd[-1]))
++        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
++
++    reasm_hex = tmp_path / "reasm.hex"
++    with patch("core.backends.avr_backend.subprocess.run", side_effect=fake_run_asm):
++        vres = backend.verify_asm_file(hex_path, asm_out, reasm_hex, segments=None)
++
++    assert vres["success"] is True
++    assert vres["is_verified"] is True
++    ld_cmd = captured_cmds[1]
++    copy_cmd = captured_cmds[2]
++    assert "-Wl,--section-start=.seg_0=0x0" in ld_cmd
++    assert "-Wl,--section-start=.seg_1=0x7e00" in ld_cmd
++    assert ".seg_0" in copy_cmd and ".seg_1" in copy_cmd
++
++    # Инъекция опасного имени секции через segments отклоняется
++    bad = backend.assemble(asm_out, reasm_hex, segments=[{"name": ".seg_0,--script=evil", "start": 0}])
++    assert bad["success"] is False
++
++
++# ---------------------------------------------------------------------------
++# Offscreen GUI: themes, highlighters, DumpMcuDialog, SettingsDialog, live i18n
++# ---------------------------------------------------------------------------
++
++def test_gui_themes_highlighters_and_live_i18n(tmp_path: Path):
++    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
++    from PySide6.QtGui import QColor, QTextDocument
++    from PySide6.QtWidgets import QApplication
++
++    from core.config_manager import config
++    from gui.highlighters import CppHighlighter
++    from gui.main_window import MainWindow
++    from gui.theme_manager import THEMES, get_editor_palette, get_theme_stylesheet
++    from gui.widgets.dump_mcu_dialog import DumpMcuDialog
++    from gui.widgets.settings_dialog import SettingsDialog
++
++    app = QApplication.instance() or QApplication([])
++
++    # Все 4 темы генерируют полные QSS и валидные палитры
++    for name in THEMES:
++        qss = get_theme_stylesheet(name)
++        assert "QToolBar" in qss
++        assert "QPushButton#dockToggleBtn" in qss
++        pal = get_editor_palette(name)
++        assert pal["editor_bg"].startswith("#")
++
++    # CppHighlighter: предупреждение [SECURITY/BUG WARNING] НЕ перекрывается обычным //
++    doc = QTextDocument()
++    doc.setPlainText(
++        "/* multiline\n"
++        "   comment */\n"
++        "// normal comment\n"
++        "// [SECURITY/BUG WARNING] race condition\n"
++        'const char* s = "hello";\n'
++    )
++    hl = CppHighlighter(doc, theme_name="light")
++    app.processEvents()
++    light_pal = get_editor_palette("light")
++    warn_block = doc.findBlockByNumber(3)
++    ranges = warn_block.layout().formats()
++    assert any(r.format.foreground().color() == QColor(light_pal["hl_warning"]) for r in ranges)
++    # Вторая строка многострочного комментария помечена как комментарий
++    ml_block = doc.findBlockByNumber(1)
++    assert any(r.format.foreground().color() == QColor(light_pal["hl_comment"]) for r in ml_block.layout().formats())
++    # Строка переключения темы не падает
++    hl.set_theme("matrix")
++
++    # Сохраняем текущие настройки config в памяти и изолируем запись во временный файл
++    orig_path = config.config_path
++    orig_data = dict(config.settings)
++    try:
++        config.config_path = tmp_path / "settings.json"
++        config.update({"language": "ru", "theme": "dark", "default_baudrate": 57600})
++
++        win = MainWindow(toolchain=ToolchainPaths(), workspace_dir=tmp_path / "ws")
++        assert win.dock_terminal.baud_combo.currentText() == "57600"
++        assert "Дизассемблировать" in win.act_t_disasm.text()
++        assert win.act_t_reasm is not None
++        assert win.btn_toggle_terminal.objectName() == "dockToggleBtn"
++
++        # Переключение на светлую тему и английский язык на лету
++        config.update({"language": "en", "theme": "light"})
++        win.apply_theme()
++        win.retranslate_ui()
++        assert "Disasm" in win.act_t_disasm.text()
++        assert "Reassemble" in win.act_t_reasm.text()
++        assert win.ai_dock.v1_group.title() == "Verification #1: Bit-Exact ASM"
++        assert "#FFFFFF" in win.asm_editor.styleSheet()
++
++        # SettingsDialog загружает и сохраняет новые поля
++        sd = SettingsDialog(win)
++        sd.avrdude_path.setText("/custom/avrdude")
++        sd.simavr_path.setText("/custom/simavr")
++        idx_baud = sd.baud_combo.findData(230400)
++        assert idx_baud >= 0
++        sd.baud_combo.setCurrentIndex(idx_baud)
++        sd.save_and_close()
++        assert config.get("custom_avrdude_path") == "/custom/avrdude"
++        assert config.get("custom_simavr_path") == "/custom/simavr"
++        assert config.get("default_baudrate") == 230400
++
++        # DumpMcuDialog корректно собирает параметры и блокирует Start без avrdude
++        with patch.object(HardwareManager, "list_serial_ports", return_value=[
++            {"port": "COM7", "description": "Arduino Uno", "is_arduino": True}
++        ]):
++            dd = DumpMcuDialog(win, avrdude_found=False)
++            assert dd.btn_start.isEnabled() is False
++            params = dd.get_params()
++            assert params["port"] == "COM7"
++            assert params["mcu_type"] == "atmega328p"
++            assert params["check_security"] is True
++            dd.close()
++
++        # Асинхронный compile_cpp: запускается в PipelineWorker и обновляет статус
++        win.pm.create_project("async_test", "atmega328p")
++        win.current_project_dir = win.pm.current_project_dir
++        win.cpp_editor.setPlainText("int main(void) { return 0; }")
++        with patch.object(win.compiler, "compile_cpp", return_value={"success": True, "error": ""}), \
++             patch("gui.main_window.QMessageBox.information") as mock_info:
++            win.action_compile_cpp()
++            assert win.worker is not None
++            assert win.worker.wait(5000)
++            app.processEvents()
++            assert mock_info.call_count == 1
++        assert (win.current_project_dir / "reconstructed_src" / "reconstructed.cpp").is_file()
++
++        # _on_worker_finished для dump_mcu сохраняет дамп, показывает отчёт и удаляет временный файл
++        ih = IntelHex()
++        ih.puts(0x0000, bytes([0x00, 0x00, 0x08, 0x95]))
++        tmp_dump = tmp_path / "raw_dump.hex"
++        ih.write_hex_file(str(tmp_dump))
++        with patch("gui.main_window.QMessageBox.information") as mock_dump_info:
++            win._on_worker_finished({
++                "type": "dump_mcu",
++                "result": {
++                    "dump": {"success": True, "file_path": tmp_dump},
++                    "security": {
++                        "success": True,
++                        "security_info": {"raw_value": "0x00", "description": "Mode 3"},
++                        "fuses": {"lfuse": "0xFF"},
++                        "warnings": ["Optiboot warning"],
++                    },
++                    "temp_output": str(tmp_dump),
++                    "mcu_type": "atmega328p",
++                },
++            })
++            assert mock_dump_info.call_count == 1
++        assert not tmp_dump.exists()
++        assert win.pm.get_original_firmware_path() is not None
++
++        # action_reasm_verify сохраняет отредактированный ASM и запускает verify_asm_file
++        win.asm_editor.setPlainText(".section .text\n    nop\n")
++        fake_vres = {
++            "success": True,
++            "is_verified": True,
++            "verification": {"is_exact_match": True, "match_percent_bits": 100.0, "sha256_original": "abcd" * 16},
++        }
++        with patch.object(win.backend, "verify_asm_file", return_value=fake_vres) as mock_verify:
++            win.action_reasm_verify()
++            assert win.worker is not None
++            assert win.worker.wait(5000)
++            app.processEvents()
++            assert mock_verify.call_count == 1
++        assert "nop" in (win.current_project_dir / "disasm" / "firmware.asm").read_text(encoding="utf-8")
++
++        win.close()
++        app.processEvents()
++    finally:
++        config.config_path = orig_path
++        config.settings = orig_data
+-- 
+2.47.3
+

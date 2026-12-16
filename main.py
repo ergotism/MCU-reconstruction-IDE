@@ -25,7 +25,11 @@ def main():
 
     splash.set_progress(45, "Проверка AVR toolchain...")
     from core.toolchain_finder import check_avr_toolchain
-    toolchain = check_avr_toolchain(config.get("custom_toolchain_dir") or None)
+    toolchain = check_avr_toolchain(
+        custom_bin_dir=config.get("custom_toolchain_dir") or None,
+        custom_avrdude_path=config.get("custom_avrdude_path") or None,
+        custom_simavr_path=config.get("custom_simavr_path") or None,
+    )
 
     splash.set_progress(75, "Построение интерфейса...")
     from gui.main_window import MainWindow

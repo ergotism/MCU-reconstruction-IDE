@@ -42,6 +42,6 @@
 ## 4. Запуск тестов
 
 ```bash
-QT_QPA_PLATFORM=offscreen pytest -v tests/
-QT_QPA_PLATFORM=offscreen python3 tests/test_full_audit.py
+QT_QPA_PLATFORM=offscreen python -m unittest tests/test_p0_security_and_contracts.py -v
+QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -p "test_stage*.py" -v
 ```

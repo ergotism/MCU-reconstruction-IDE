@@ -20,19 +20,27 @@ from PySide6.QtWidgets import (
     QLabel, QLineEdit, QPushButton, QTextEdit, QVBoxLayout, QWidget,
 )
 
+from core.config_manager import config
 from core.i18n import tr
 from core.terminal.serial_client import SerialClient, SerialConfig
+from gui.theme_manager import get_editor_palette
+
+
+STANDARD_BAUDRATES = [
+    "9600", "19200", "38400", "57600", "115200", "230400", "500000", "1000000",
+]
 
 
 class SerialDockWidget(QDockWidget):
     """Панель терминала UART/Serial с поддержкой HEX и ASCII."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, theme_name: str = "dark"):
         super().__init__(tr("serial_terminal_title"), parent)
         self.setObjectName("SerialDockWidget")
         self.setAllowedAreas(
             Qt.DockWidgetArea.BottomDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea
         )
+        self._pal = get_editor_palette(theme_name)
 
         self.serial_client = SerialClient(self)
         self.serial_client.data_received.connect(self._on_data_received)
@@ -40,6 +48,7 @@ class SerialDockWidget(QDockWidget):
         self.serial_client.connection_changed.connect(self._on_connection_changed)
 
         self._setup_ui()
+        self.apply_theme(theme_name)
         self.refresh_ports()
 
     def _setup_ui(self):
@@ -60,9 +69,12 @@ class SerialDockWidget(QDockWidget):
         self.refresh_btn.clicked.connect(self.refresh_ports)
 
         self.baud_combo = QComboBox()
-        for baud in ["9600", "19200", "38400", "57600", "115200", "230400", "500000", "1000000"]:
+        for baud in STANDARD_BAUDRATES:
             self.baud_combo.addItem(baud)
-        self.baud_combo.setCurrentText("115200")
+        default_baud = str(config.get("default_baudrate", 115200))
+        if self.baud_combo.findText(default_baud) < 0:
+            self.baud_combo.addItem(default_baud)
+        self.baud_combo.setCurrentText(default_baud)
 
         self.connect_btn = QPushButton(tr("btn_connect"))
         self.connect_btn.clicked.connect(self.toggle_connection)
@@ -109,6 +121,30 @@ class SerialDockWidget(QDockWidget):
         layout.addLayout(bottom_bar)
         self.setWidget(container)
 
+    def apply_theme(self, theme_name: str = "dark") -> None:
+        self._pal = get_editor_palette(theme_name)
+        self.terminal_view.setStyleSheet(
+            f"QTextEdit {{ background-color: {self._pal['editor_bg']}; color: {self._pal['term_rx']}; }}"
+        )
+
+    def retranslate_ui(self) -> None:
+        self.setWindowTitle(tr("dock_terminal"))
+        self.connect_btn.setText(
+            tr("btn_disconnect") if self.serial_client.is_connected else tr("btn_connect")
+        )
+        self.hex_view_chk.setText(tr("chk_hex_view"))
+        self.autoscroll_chk.setText(tr("chk_autoscroll"))
+        self.clear_btn.setText(tr("btn_clear"))
+        self.send_btn.setText(tr("btn_send"))
+
+    def set_default_baudrate(self, baudrate: int) -> None:
+        if self.serial_client.is_connected:
+            return
+        text = str(baudrate)
+        if self.baud_combo.findText(text) < 0:
+            self.baud_combo.addItem(text)
+        self.baud_combo.setCurrentText(text)
+
     def refresh_ports(self):
         """Сканирование доступных COM-портов в системе."""
         current = self.port_combo.currentText()
@@ -124,19 +160,19 @@ class SerialDockWidget(QDockWidget):
         """Подключение / отключение от выбранного порта."""
         if self.serial_client.is_connected:
             self.serial_client.close_port()
-            self._append_log("[INFO] Disconnected.\n", color="#888888")
+            self._append_log("[INFO] Disconnected.\n", color=self._pal["term_info"])
         else:
             port = self.port_combo.currentText()
             if not port:
-                self._append_log("[ERROR] No port selected.\n", color="#FF5555")
+                self._append_log("[ERROR] No port selected.\n", color=self._pal["term_err"])
                 return
             baud = int(self.baud_combo.currentText())
             cfg = SerialConfig(port=port, baudrate=baud)
             success, err = self.serial_client.open_port(cfg)
             if success:
-                self._append_log(f"[INFO] Connected to {port} @ {baud} bps\n", color="#55FF55")
+                self._append_log(f"[INFO] Connected to {port} @ {baud} bps\n", color=self._pal["term_ok"])
             else:
-                self._append_log(f"[ERROR] Failed to connect: {err}\n", color="#FF5555")
+                self._append_log(f"[ERROR] Failed to connect: {err}\n", color=self._pal["term_err"])
 
     def send_data(self):
         """Отправка данных (ASCII строка или HEX массив)."""
@@ -149,15 +185,15 @@ class SerialDockWidget(QDockWidget):
                 clean_hex = text.replace("0x", "").replace("0X", "").replace(" ", "").replace(",", "")
                 payload = bytes.fromhex(clean_hex)
             except ValueError:
-                self._append_log("[ERROR] Некорректный HEX формат!\n", color="#FF5555")
+                self._append_log("[ERROR] Некорректный HEX формат!\n", color=self._pal["term_err"])
                 return
             if not self.serial_client.send_bytes(payload):
                 return
-            self._append_log(f"[TX HEX] {payload.hex(' ').upper()}\n", color="#81D4FA")
+            self._append_log(f"[TX HEX] {payload.hex(' ').upper()}\n", color=self._pal["term_tx"])
         else:
             if not self.serial_client.send_text(text):
                 return
-            self._append_log(f"[TX] {text}\n", color="#81D4FA")
+            self._append_log(f"[TX] {text}\n", color=self._pal["term_tx"])
 
         self.send_input.clear()
 
@@ -178,20 +214,20 @@ class SerialDockWidget(QDockWidget):
     def _on_data_received(self, data: bytes):
         if self.hex_view_chk.isChecked():
             hex_str = data.hex(" ").upper()
-            self._append_log(f"{hex_str} ", color="#E0E0E0")
+            self._append_log(f"{hex_str} ", color=self._pal["term_rx"])
         else:
             text = data.decode("utf-8", errors="replace")
-            self._append_log(text, color="#E0E0E0")
+            self._append_log(text, color=self._pal["term_rx"])
 
     @Slot(str)
     def _on_error(self, err_msg: str):
-        self._append_log(f"\n[SERIAL ERROR] {err_msg}\n", color="#FF5252")
+        self._append_log(f"\n[SERIAL ERROR] {err_msg}\n", color=self._pal["term_err"])
 
-    def _append_log(self, text: str, color: str = "#E0E0E0"):
+    def _append_log(self, text: str, color: str | None = None):
         cursor = self.terminal_view.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         self.terminal_view.setTextCursor(cursor)
-        self.terminal_view.setTextColor(QColor(color))
+        self.terminal_view.setTextColor(QColor(color or self._pal["term_rx"]))
         self.terminal_view.insertPlainText(text)
 
         if self.autoscroll_chk.isChecked():

@@ -88,10 +88,11 @@ class HardwareManager:
         mcu_type: str = "atmega328p",
         programmer: str = "arduino",
         baudrate: int = 115200,
+        include_fuses: bool = False,
     ) -> dict:
         """
-        Считывает Lock-биты без чтения всей памяти.
-        Примечание: через бутлоадер Arduino (Optiboot) реальные lock-биты могут не читаться
+        Считывает Lock-биты (и опционально Fuse-биты lfuse/hfuse/efuse) без чтения Flash.
+        Примечание: через бутлоадер Arduino (Optiboot) реальные lock/fuse-биты могут не читаться
         (возвращается 0x00) — для точной проверки нужен ISP-программатор.
         """
         profile = MCU_PROFILES.get(mcu_type)
@@ -99,14 +100,26 @@ class HardwareManager:
             raise ValueError(f"Неизвестный тип MCU: {mcu_type}")
 
         part = profile["avrdude_part"]
+        warnings: list[str] = []
 
         with tempfile.TemporaryDirectory() as tmp_dir:
-            lock_file = _validate_avrdude_file_path(Path(tmp_dir) / "lock.hex")
+            tmp_p = Path(tmp_dir)
+            lock_file = _validate_avrdude_file_path(tmp_p / "lock.hex")
             try:
                 cmd = self._base_cmd(part, programmer, port, baudrate)
             except ValueError as exc:
                 return {"success": False, "error": str(exc)}
             cmd.extend(["-U", f"lock:r:{lock_file}:h"])
+
+            fuse_files: dict[str, Path] = {}
+            if include_fuses:
+                fuse_names = ["lfuse", "hfuse"]
+                if profile.get("has_efuse", False):
+                    fuse_names.append("efuse")
+                for fname in fuse_names:
+                    fpath = _validate_avrdude_file_path(tmp_p / f"{fname}.hex")
+                    fuse_files[fname] = fpath
+                    cmd.extend(["-U", f"{fname}:r:{fpath}:h"])
 
             try:
                 result = subprocess.run(
@@ -135,7 +148,25 @@ class HardwareManager:
                 raw_hex = lock_file.read_text(encoding="utf-8").strip()
                 lock_val = int(raw_hex, 16)
                 security_info = profile["lock_bit_parser"](lock_val)
-                return {"success": True, "security_info": security_info}
+
+                fuses: dict[str, str] = {}
+                for fname, fpath in fuse_files.items():
+                    if fpath.is_file():
+                        f_val = int(fpath.read_text(encoding="utf-8").strip(), 16)
+                        fuses[fname] = f"0x{f_val:02X}"
+
+                if programmer.strip().lower() == "arduino" and lock_val == 0:
+                    warnings.append(
+                        "Бутлоадер Arduino (Optiboot) часто возвращает 0x00 вместо реальных "
+                        "lock/fuse-битов. Для точной проверки защиты используйте ISP-программатор."
+                    )
+
+                out: dict = {"success": True, "security_info": security_info}
+                if include_fuses:
+                    out["fuses"] = fuses
+                if warnings:
+                    out["warnings"] = warnings
+                return out
             except Exception as e:
                 return {"success": False, "error": f"Не удалось распарсить lock-бит: {e}"}
 
@@ -184,6 +215,10 @@ class HardwareManager:
 
         dump_validity = self._validate_dump(safe_out)
         if not dump_validity["is_valid"]:
+            try:
+                safe_out.unlink(missing_ok=True)
+            except OSError:
+                pass
             return {
                 "success": False,
                 "error": f"Дамп признан невалидным: {dump_validity['reason']}",

@@ -16,14 +16,17 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 from core.config_manager import config
-from gui.theme_manager import THEMES
+from core.mcu_profiles import MCU_PROFILES
+from gui.theme_manager import THEMES, normalize_theme_name
+
+BAUDRATES = [9600, 19200, 38400, 57600, 115200, 230400, 500000, 1000000]
 
 
 class SettingsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Настройки / Settings")
-        self.resize(620, 460)
+        self.resize(640, 480)
 
         main_lay = QVBoxLayout(self)
         tabs = QTabWidget()
@@ -77,7 +80,43 @@ class SettingsDialog(QDialog):
         h1.addWidget(btn_browse_tc)
         tools_lay.addRow("AVR Binutils / GCC bin:", h1)
 
-        tabs.addTab(tools_tab, "Тулчейн (Compilers)")
+        self.avrdude_path = QLineEdit(str(config.get("custom_avrdude_path", "")))
+        self.avrdude_path.setPlaceholderText("Автопоиск, если пусто")
+        btn_browse_avrdude = QPushButton("Обзор...")
+        btn_browse_avrdude.clicked.connect(lambda: self._browse_file(self.avrdude_path, "avrdude"))
+        h2 = QHBoxLayout()
+        h2.addWidget(self.avrdude_path)
+        h2.addWidget(btn_browse_avrdude)
+        tools_lay.addRow("Путь к avrdude:", h2)
+
+        self.simavr_path = QLineEdit(str(config.get("custom_simavr_path", "")))
+        self.simavr_path.setPlaceholderText("Автопоиск, если пусто")
+        btn_browse_simavr = QPushButton("Обзор...")
+        btn_browse_simavr.clicked.connect(lambda: self._browse_file(self.simavr_path, "simavr"))
+        h3 = QHBoxLayout()
+        h3.addWidget(self.simavr_path)
+        h3.addWidget(btn_browse_simavr)
+        tools_lay.addRow("Путь к simavr:", h3)
+
+        self.mcu_combo = QComboBox()
+        for key, prof in MCU_PROFILES.items():
+            self.mcu_combo.addItem(f"{prof.get('name', key)} [{key}]", key)
+        mcu_idx = self.mcu_combo.findData(config.get("default_mcu", "atmega328p"))
+        self.mcu_combo.setCurrentIndex(mcu_idx if mcu_idx >= 0 else 0)
+        tools_lay.addRow("MCU по умолчанию:", self.mcu_combo)
+
+        self.baud_combo = QComboBox()
+        for b in BAUDRATES:
+            self.baud_combo.addItem(str(b), b)
+        saved_baud = int(config.get("default_baudrate", 115200))
+        baud_idx = self.baud_combo.findData(saved_baud)
+        if baud_idx < 0:
+            self.baud_combo.addItem(str(saved_baud), saved_baud)
+            baud_idx = self.baud_combo.count() - 1
+        self.baud_combo.setCurrentIndex(baud_idx)
+        tools_lay.addRow("Baudrate по умолчанию:", self.baud_combo)
+
+        tabs.addTab(tools_tab, "Тулчейн и железо")
 
         # Вкладка 3: Интерфейс и язык
         ui_tab = QWidget()
@@ -93,9 +132,7 @@ class SettingsDialog(QDialog):
         self.theme_combo = QComboBox()
         for theme_key, theme_label in THEMES.items():
             self.theme_combo.addItem(theme_label, theme_key)
-        saved_theme = str(config.get("theme", "dark"))
-        if saved_theme == "one_dark":
-            saved_theme = "dark"
+        saved_theme = normalize_theme_name(str(config.get("theme", "dark")))
         theme_idx = self.theme_combo.findData(saved_theme)
         self.theme_combo.setCurrentIndex(theme_idx if theme_idx >= 0 else 0)
         ui_lay.addRow("Тема оформления:", self.theme_combo)
@@ -119,6 +156,12 @@ class SettingsDialog(QDialog):
         if d:
             line_edit.setText(d)
 
+    def _browse_file(self, line_edit: QLineEdit, tool_label: str):
+        file_filter = "Executable (*.exe);;All (*.*)" if sys.platform == "win32" else "All (*)"
+        f, _ = QFileDialog.getOpenFileName(self, f"Выберите исполняемый файл {tool_label}", "", file_filter)
+        if f:
+            line_edit.setText(f)
+
     def save_and_close(self):
         ok = config.update({
             "local_only": self.local_only_chk.isChecked(),
@@ -129,6 +172,10 @@ class SettingsDialog(QDialog):
             "deepseek_api_key": self.deepseek_key.text().strip(),
             "custom_api_base": self.api_base_input.text().strip(),
             "custom_toolchain_dir": self.toolchain_dir.text().strip(),
+            "custom_avrdude_path": self.avrdude_path.text().strip(),
+            "custom_simavr_path": self.simavr_path.text().strip(),
+            "default_mcu": self.mcu_combo.currentData(),
+            "default_baudrate": int(self.baud_combo.currentData()),
             "language": self.lang_combo.currentData(),
             "theme": self.theme_combo.currentData(),
         })

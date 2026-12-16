@@ -32,8 +32,8 @@ from core.hex_utils import (
     DEFAULT_MAX_FILE_BYTES,
     DEFAULT_MAX_SPAN_BYTES,
     check_file_size,
-    hex_to_flat_bytes,
     is_hex_path,
+    load_intel_hex,
 )
 from core.mcu_profiles import MCU_PROFILES
 from core.toolchain_finder import ToolchainFinder, ToolchainPaths
@@ -45,6 +45,8 @@ _ELIDED_ZEROS_PATTERN = re.compile(r"^\s*\.\.\.\s*$")
 _HEX_ADDR_PATTERN = re.compile(r"0x([0-9a-fA-F]+)")
 _REL_OFFSET_PATTERN = re.compile(r"\.\s*([+-]\s*\d+)")
 _DANGEROUS_ASM_DIRECTIVE_PATTERN = re.compile(r"(?im)^\s*\.(?:incbin|include)\b")
+_SECTION_META_PATTERN = re.compile(r"^\s*;\s*@section\s+(\.[A-Za-z0-9_]+)\s+(0x[0-9a-fA-F]+|\d+)\s*$")
+_SAFE_SECTION_NAME_PATTERN = re.compile(r"^\.[A-Za-z0-9_]+$")
 
 _UNCONDITIONAL_CF = frozenset({"jmp", "call", "rjmp", "rcall"})
 _SUBPROCESS_TIMEOUT_SEC = 60
@@ -102,6 +104,19 @@ def _check_asm_safety(asm_text: str) -> Optional[str]:
     return None
 
 
+def _extract_segments_from_asm(asm_text: str) -> List[Dict[str, Any]]:
+    """Извлекает карту сегментов из служебных комментариев '; @section .name 0xADDR'."""
+    result: List[Dict[str, Any]] = []
+    for line in asm_text.splitlines():
+        m = _SECTION_META_PATTERN.match(line)
+        if m:
+            sec_name = m.group(1)
+            sec_addr = int(m.group(2), 0)
+            if _SAFE_SECTION_NAME_PATTERN.match(sec_name) and sec_addr >= 0:
+                result.append({"name": sec_name, "start": sec_addr})
+    return result
+
+
 class AVRBackend(BaseBackend):
     """Бэкенд дизассемблирования и сборки прошивок для микроконтроллеров AVR."""
 
@@ -143,27 +158,73 @@ class AVRBackend(BaseBackend):
             missing.append("avr-gcc (или avr-ld)")
         return (len(missing) == 0), missing
 
-    def _prepare_binary(
+    def _prepare_segment_binaries(
         self,
         firmware_path: Path,
         temp_dir: Path,
         max_span_bytes: int = DEFAULT_MAX_SPAN_BYTES,
-    ) -> Tuple[Path, int, List[Dict[str, int]]]:
-        """Подготавливает плоский бинарник для avr-objdump, безопасно проверяя лимиты."""
+    ) -> Tuple[List[Tuple[str, int, int, Path]], int, List[Dict[str, Any]]]:
+        """
+        Подготавливает один или несколько бинарных файлов сегментов для avr-objdump.
+        Для многосегментного Intel HEX (например, приложение + бутлоадер) каждый сегмент
+        выносится в отдельную секцию .seg_N, чтобы не заполнять разрывы лишними 0xFF.
+        """
         if is_hex_path(firmware_path):
-            flat, base_addr, seg_tuples = hex_to_flat_bytes(
+            ih, seg_tuples = load_intel_hex(
                 firmware_path,
                 max_file_bytes=DEFAULT_MAX_FILE_BYTES,
                 max_span_bytes=max_span_bytes,
             )
-            bin_path = temp_dir / f"{firmware_path.stem}_converted.bin"
-            bin_path.write_bytes(flat)
-            segments = [{"start": s, "end": e} for s, e in seg_tuples]
-            return bin_path, base_addr, segments
+            if not seg_tuples:
+                return [], 0, []
+
+            prepared: List[Tuple[str, int, int, Path]] = []
+            segments: List[Dict[str, Any]] = []
+            single = len(seg_tuples) == 1
+            for idx, (start, end) in enumerate(seg_tuples):
+                sec_name = ".text" if single else f".seg_{idx}"
+                seg_bytes = bytes(ih.tobinstr(start=start, end=end - 1))
+                seg_file = temp_dir / (
+                    f"{firmware_path.stem}_converted.bin" if single else f"seg_{idx}.bin"
+                )
+                seg_file.write_bytes(seg_bytes)
+                prepared.append((sec_name, start, end, seg_file))
+                segments.append({"name": sec_name, "start": start, "end": end})
+            return prepared, seg_tuples[0][0], segments
 
         size = check_file_size(firmware_path, max_file_bytes=max_span_bytes)
-        segments = [{"start": 0, "end": size}] if size > 0 else []
-        return firmware_path, 0, segments
+        if size == 0:
+            return [], 0, []
+        return [(".text", 0, size, firmware_path)], 0, [{"name": ".text", "start": 0, "end": size}]
+
+    def _run_objdump(self, avr_arch: str, base_addr: int, bin_file: Path) -> str:
+        cmd = [
+            str(self.tools.avr_objdump),
+            "-m", avr_arch,
+            "-D",
+            "-z",  # не сворачивать нулевые блоки в '...'
+            "-b", "binary",
+            f"--adjust-vma=0x{base_addr:x}",
+            str(bin_file),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                creationflags=_win_creation_flags(),
+                timeout=_SUBPROCESS_TIMEOUT_SEC,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"avr-objdump превысил таймаут ({_SUBPROCESS_TIMEOUT_SEC} с)."
+            ) from exc
+
+        if proc.returncode != 0:
+            raise RuntimeError(f"avr-objdump вернул ошибку: {proc.stderr.strip()}")
+        return proc.stdout
 
     def disassemble(
         self,
@@ -188,46 +249,29 @@ class AVRBackend(BaseBackend):
 
         with tempfile.TemporaryDirectory(prefix="mcu_disasm_") as tmp:
             tmp_path = Path(tmp)
-            bin_file, base_addr, segments = self._prepare_binary(
+            prepared, base_addr, segments = self._prepare_segment_binaries(
                 p, tmp_path, max_span_bytes=max_span_bytes
             )
-
-            if not segments:
+            if not prepared:
                 raise ValueError(f"Файл прошивки пуст: {p}")
 
-            cmd = [
-                str(self.tools.avr_objdump),
-                "-m", avr_arch,
-                "-D",
-                "-z",  # не сворачивать нулевые блоки в '...'
-                "-b", "binary",
-                f"--adjust-vma=0x{base_addr:x}",
-                str(bin_file),
-            ]
+            section_dumps: List[Tuple[str, int, str]] = []
+            for sec_name, start, _end, bin_file in prepared:
+                stdout = self._run_objdump(avr_arch, start, bin_file)
+                section_dumps.append((sec_name, start, stdout))
 
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    errors="replace",
-                    creationflags=_win_creation_flags(),
-                    timeout=_SUBPROCESS_TIMEOUT_SEC,
+            if len(section_dumps) == 1 and section_dumps[0][0] == ".text" and section_dumps[0][1] == 0:
+                parsed = self.parse_objdump_to_asm(
+                    objdump_text=section_dumps[0][2],
+                    mcu_type=mcu_type,
+                    source_name=p.name,
                 )
-            except subprocess.TimeoutExpired as exc:
-                raise RuntimeError(
-                    f"avr-objdump превысил таймаут ({_SUBPROCESS_TIMEOUT_SEC} с)."
-                ) from exc
-
-            if proc.returncode != 0:
-                raise RuntimeError(f"avr-objdump вернул ошибку: {proc.stderr.strip()}")
-
-            parsed = self.parse_objdump_to_asm(
-                objdump_text=proc.stdout,
-                mcu_type=mcu_type,
-                source_name=p.name,
-            )
+            else:
+                parsed = self._parse_section_dumps(
+                    section_dumps=section_dumps,
+                    mcu_type=mcu_type,
+                    source_name=p.name,
+                )
 
         parsed["base_addr"] = base_addr
         parsed["segments"] = segments
@@ -256,6 +300,19 @@ class AVRBackend(BaseBackend):
         source_name: str = "",
     ) -> dict[str, Any]:
         """Двухпроходный парсинг вывода avr-objdump в собираемый GNU ASM + метаданные."""
+        return self._parse_section_dumps(
+            section_dumps=[(".text", 0, objdump_text)],
+            mcu_type=mcu_type,
+            source_name=source_name,
+        )
+
+    def _parse_section_dumps(
+        self,
+        section_dumps: List[Tuple[str, int, str]],
+        mcu_type: str = "atmega328p",
+        source_name: str = "",
+    ) -> dict[str, Any]:
+        """Парсит один или несколько сегментов objdump с общим пространством меток."""
         profile = self._get_profile(mcu_type)
         vectors_cfg: Dict[int, str] = dict(profile.get("vectors", {}))
         gcc_mcu = str(profile.get("gcc_mcu", mcu_type))
@@ -263,35 +320,38 @@ class AVRBackend(BaseBackend):
 
         # (addr, raw_bytes_list, mnem, ops, comment, is_raw_data)
         instructions: List[Tuple[int, List[str], str, str, str, bool]] = []
+        insn_section: Dict[int, str] = {}
         known_addrs: set[int] = set()
         raw_data_words = 0
 
-        for line in objdump_text.splitlines():
-            if _ELIDED_ZEROS_PATTERN.match(line):
-                raise ValueError(
-                    "Обнаружена строка '...' (свёрнутые нулевые байты) в выводе objdump. "
-                    "Передайте флаг -z в avr-objdump, чтобы сохранить побитовую точность."
-                )
-            m = _INST_PATTERN.match(line)
-            if not m:
-                continue
+        for sec_name, _sec_start, objdump_text in section_dumps:
+            for line in objdump_text.splitlines():
+                if _ELIDED_ZEROS_PATTERN.match(line):
+                    raise ValueError(
+                        "Обнаружена строка '...' (свёрнутые нулевые байты) в выводе objdump. "
+                        "Передайте флаг -z в avr-objdump, чтобы сохранить побитовую точность."
+                    )
+                m = _INST_PATTERN.match(line)
+                if not m:
+                    continue
 
-            addr = int(m.group(1), 16)
-            byte_tokens = [b.lower() for b in m.group(2).split()]
-            mnem = m.group(3).lower()
-            ops_raw = (m.group(4) or "").strip()
+                addr = int(m.group(1), 16)
+                byte_tokens = [b.lower() for b in m.group(2).split()]
+                mnem = m.group(3).lower()
+                ops_raw = (m.group(4) or "").strip()
 
-            ops = ops_raw
-            comment = ""
-            if ";" in ops_raw:
-                ops, comment = (part.strip() for part in ops_raw.split(";", 1))
+                ops = ops_raw
+                comment = ""
+                if ";" in ops_raw:
+                    ops, comment = (part.strip() for part in ops_raw.split(";", 1))
 
-            is_raw_data = mnem.startswith(".") or mnem == "unknown"
-            if is_raw_data:
-                raw_data_words += 1
+                is_raw_data = mnem.startswith(".") or mnem == "unknown"
+                if is_raw_data:
+                    raw_data_words += 1
 
-            instructions.append((addr, byte_tokens, mnem, ops, comment, is_raw_data))
-            known_addrs.add(addr)
+                instructions.append((addr, byte_tokens, mnem, ops, comment, is_raw_data))
+                insn_section[addr] = sec_name
+                known_addrs.add(addr)
 
         # Определяем реальную границу таблицы векторов по цели вектора RESET (на 0x0000),
         # чтобы в коротких bare-metal прошивках (где код начинается раньше 0x0068)
@@ -412,21 +472,36 @@ class AVRBackend(BaseBackend):
         vtable: Dict[int, str] = dict(sorted(active_vectors.items()))
 
         # Второй проход: генерация чистого GNU ASM
+        is_multi = len(section_dumps) > 1 or (section_dumps and (section_dumps[0][0] != ".text" or section_dumps[0][1] != 0))
+        first_sec_name = section_dumps[0][0] if section_dumps else ".text"
         asm_out: List[str] = [
             "; ==========================================================================",
             "; RECONSTRUCTED GNU ASSEMBLY DUMP (MCU RECONSTRUCTION IDE)",
             f"; Source: {source_name or 'memory'}",
             f"; Target: {gcc_mcu.upper()} ({avr_arch})",
             "; ==========================================================================",
-            '.section .text,"ax",@progbits',
-            ".global __vectors",
         ]
+        if is_multi:
+            for sec_name, sec_start, _dump in section_dumps:
+                asm_out.append(f"; @section {sec_name} 0x{sec_start:04X}")
+
+        asm_out.extend([
+            f'.section {first_sec_name},"ax",@progbits',
+            ".global __vectors",
+        ])
         if "reset_handler" in used_names:
             asm_out.append(".global reset_handler")
         asm_out.append("")
         asm_out.append("__vectors:")
 
+        current_sec = first_sec_name
         for addr, byte_tokens, mnem, ops, comment, is_raw_data in instructions:
+            sec = insn_section.get(addr, first_sec_name)
+            if sec != current_sec:
+                asm_out.append("")
+                asm_out.append(f'.section {sec},"ax",@progbits')
+                current_sec = sec
+
             if addr in labels:
                 asm_out.append(f"\n{labels[addr]}:")
 
@@ -500,11 +575,12 @@ class AVRBackend(BaseBackend):
                 "error": "Ни avr-gcc, ни avr-ld не найдены в тулчейне.",
             }
 
+        try:
+            asm_text = asm_p.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return {"success": False, "output_path": None, "error": f"Ошибка чтения ASM: {exc}"}
+
         if not allow_includes:
-            try:
-                asm_text = asm_p.read_text(encoding="utf-8", errors="replace")
-            except OSError as exc:
-                return {"success": False, "output_path": None, "error": f"Ошибка чтения ASM: {exc}"}
             safety_err = _check_asm_safety(asm_text)
             if safety_err:
                 return {"success": False, "output_path": None, "error": safety_err}
@@ -514,11 +590,22 @@ class AVRBackend(BaseBackend):
         gcc_mcu = str(profile.get("gcc_mcu", mcu_type))
         ld_emul = str(profile.get("ld_emulation", avr_arch))
 
-        text_base = 0
-        if segments:
-            first = segments[0]
-            if isinstance(first, dict) and "start" in first:
-                text_base = int(first["start"])
+        eff_segments = list(segments) if segments else _extract_segments_from_asm(asm_text)
+        normalized_segments: List[Tuple[str, int]] = []
+        for idx, seg in enumerate(eff_segments):
+            if not isinstance(seg, dict) or "start" not in seg:
+                continue
+            sec_name = str(seg.get("name") or (".text" if len(eff_segments) == 1 else f".seg_{idx}"))
+            if not _SAFE_SECTION_NAME_PATTERN.match(sec_name):
+                return {
+                    "success": False,
+                    "output_path": None,
+                    "error": f"Недопустимое имя секции: {sec_name!r}",
+                }
+            normalized_segments.append((sec_name, int(seg["start"])))
+
+        if not normalized_segments:
+            normalized_segments = [(".text", 0)]
 
         flags = _win_creation_flags()
 
@@ -549,23 +636,23 @@ class AVRBackend(BaseBackend):
             if p_as.returncode != 0:
                 return {"success": False, "output_path": None, "error": f"Ошибка avr-as:\n{p_as.stderr}"}
 
+            is_single_text = len(normalized_segments) == 1 and normalized_segments[0][0] == ".text"
             if self.tools.avr_gcc:
-                cmd_ld = [
-                    str(self.tools.avr_gcc),
-                    f"-mmcu={gcc_mcu}",
-                    "-nostdlib",
-                    f"-Wl,-Ttext=0x{text_base:x}",
-                    "-o", str(elf_file),
-                    str(obj_file),
-                ]
+                cmd_ld = [str(self.tools.avr_gcc), f"-mmcu={gcc_mcu}", "-nostdlib"]
+                if is_single_text:
+                    cmd_ld.append(f"-Wl,-Ttext=0x{normalized_segments[0][1]:x}")
+                else:
+                    for sec_name, sec_start in normalized_segments:
+                        cmd_ld.append(f"-Wl,--section-start={sec_name}=0x{sec_start:x}")
+                cmd_ld.extend(["-o", str(elf_file), str(obj_file)])
             else:
-                cmd_ld = [
-                    str(self.tools.avr_ld),
-                    "-m", ld_emul,
-                    f"-Ttext=0x{text_base:x}",
-                    "-o", str(elf_file),
-                    str(obj_file),
-                ]
+                cmd_ld = [str(self.tools.avr_ld), "-m", ld_emul]
+                if is_single_text:
+                    cmd_ld.append(f"-Ttext=0x{normalized_segments[0][1]:x}")
+                else:
+                    for sec_name, sec_start in normalized_segments:
+                        cmd_ld.append(f"--section-start={sec_name}=0x{sec_start:x}")
+                cmd_ld.extend(["-o", str(elf_file), str(obj_file)])
 
             try:
                 p_ld = subprocess.run(
@@ -585,14 +672,13 @@ class AVRBackend(BaseBackend):
 
             out_format = "ihex" if is_hex_path(out_p) else "binary"
             out_p.parent.mkdir(parents=True, exist_ok=True)
-            cmd_copy = [
-                str(self.tools.avr_objcopy),
-                "-O", out_format,
-                "-j", ".text",
-                "-j", ".data",
-                str(elf_file),
-                str(out_p),
-            ]
+            cmd_copy = [str(self.tools.avr_objcopy), "-O", out_format]
+            if is_single_text:
+                cmd_copy.extend(["-j", ".text", "-j", ".data"])
+            else:
+                for sec_name, _sec_start in normalized_segments:
+                    cmd_copy.extend(["-j", sec_name])
+            cmd_copy.extend([str(elf_file), str(out_p)])
             try:
                 p_copy = subprocess.run(
                     cmd_copy,
@@ -681,6 +767,44 @@ class AVRBackend(BaseBackend):
             "success": True,
             "is_verified": bool(verification["is_exact_match"]),
             "disassembly": disasm,
+            "assembly": asm_res,
+            "verification": verification,
+        }
+
+    def verify_asm_file(
+        self,
+        original_firmware: Union[str, Path],
+        asm_file: Union[str, Path],
+        reassembled_output: Union[str, Path],
+        mcu_type: str = "atmega328p",
+        segments: Optional[List[dict]] = None,
+    ) -> dict[str, Any]:
+        """Пересобирает существующий (отредактированный) .asm и сверяет с оригиналом."""
+        asm_res = self.assemble(
+            asm_file,
+            reassembled_output,
+            mcu_type=mcu_type,
+            segments=segments,
+        )
+        if not asm_res["success"]:
+            return {
+                "success": False,
+                "is_verified": False,
+                "stage": "assemble",
+                "error": asm_res.get("error", "Ошибка сборки ASM."),
+            }
+        try:
+            verification = BinaryVerifier.compare_files(original_firmware, reassembled_output)
+        except Exception as exc:
+            return {
+                "success": False,
+                "is_verified": False,
+                "stage": "verify",
+                "error": f"Ошибка побитовой верификации: {exc}",
+            }
+        return {
+            "success": True,
+            "is_verified": bool(verification["is_exact_match"]),
             "assembly": asm_res,
             "verification": verification,
         }

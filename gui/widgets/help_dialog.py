@@ -4,30 +4,31 @@ from PySide6.QtWidgets import QDialog, QTextBrowser, QVBoxLayout
 
 HELP_HTML = """
 <h2>Руководство пользователя MCU Reconstruction IDE</h2>
-<p>Данный комплекс предназначен для полного цикла реверс-инжиниринга прошивок микроконтроллеров с верификацией на двух уровнях.</p>
+<p>Комплекс для реверс-инжиниринга прошивок микроконтроллеров с верификацией на двух уровнях.</p>
 
 <h3>Пошаговый алгоритм работы:</h3>
 <ol>
-  <li><b>Создание проекта:</b> Нажмите <code>Новый проект</code>, введите имя. Исходные файлы будут сохраняться в защищенной структуре.</li>
-  <li><b>Импорт прошивки:</b> Нажмите <code>Открыть .HEX / .BIN</code> или используйте чтение с платы. Исходник автоматически блокируется флагом <i>Read-Only</i> и для него вычисляется хэш <i>SHA-256</i>.</li>
-  <li><b>Дизассемблирование и Верификация #1:</b> Нажмите <code>Дизассемблировать (Бит-в-бит)</code>. Программа создаст собираемый листинг GNU ASM и автоматически пересоберет его, гарантируя <b>100% совпадение каждого бита</b>.</li>
-  <li><b>AI-Реконструкция:</b> Нажмите <code>Запустить AI-реконструкцию</code>. Модель выполнит анализ функций снизу вверх, проставит комментарии, обнаружит баги (гонки прерываний, переполнения) и сгенерирует эквивалентный C/C++ код.</li>
-  <li><b>Компиляция C++:</b> Нажмите <code>Скомпилировать C++</code> для локальной сборки сгенерированного исходника в машинный код.</li>
-  <li><b>Верификация #2 (Вход/Выход):</b> Нажмите <code>Верификация Вход/Выход</code>. Эмулятор прогонит оригинал и C++ версию через тестовые сценарии стимулов и сравнит их реакцию.</li>
+  <li><b>Создание или открытие проекта:</b> Нажмите <code>Новый проект</code> (или <code>Открыть проект</code>). Запуск IDE выполняется через <code>python main.py</code>.</li>
+  <li><b>Импорт прошивки:</b> Нажмите <code>Открыть .HEX / .BIN</code> или <code>Считать с платы</code> (через <code>avrdude</code>). Оригинал сохраняется в <code>backup/</code> с флагом <i>Read-Only</i> и контрольной суммой <i>SHA-256</i>.</li>
+  <li><b>Дизассемблирование и Верификация #1:</b> Нажмите <code>Дизассемблировать (Бит-в-бит)</code>. Создаётся пересобираемый листинг GNU ASM (включая многосегментные Intel HEX) и выполняется побитовая сверка. После правок ASM нажмите <code>Пересобрать ASM</code>.</li>
+  <li><b>AI-Реконструкция:</b> Нажмите <code>Запустить AI-реконструкцию</code>. Внутренний AI-агент анализирует функции снизу вверх, предлагает имена, переменные, предупреждения о багах и синтезирует C/C++ код. Результаты сохраняются в <code>disasm/ai_annotations.json</code> и <code>reconstructed_src/reconstructed.cpp</code>.</li>
+  <li><b>Компиляция C++:</b> Нажмите <code>Скомпилировать C++</code> (выполняется в фоне через <code>avr-g++</code> / <code>avr-gcc</code> с базовой проверкой директив <code>#include</code> / <code>.incbin</code>).</li>
+  <li><b>Верификация #2 (Вход/Выход):</b> Нажмите <code>Верификация Вход/Выход</code>. Требуется установленный <code>simavr</code> — без него верификация честно помечается как недоступная.</li>
 </ol>
 
 <hr>
-<h2>Руководство для разработчиков (Как расширять архитектуру)</h2>
-<p>Архитектура построена на паттерне модульных HAL-плагинов:</p>
+<h2>Подключение локальных и облачных моделей</h2>
 <ul>
-  <li><b>Добавление нового МК (например, STM32 / ARM):</b>
-    <ol>
-      <li>Создайте профиль в <code>core/mcu_profiles.py</code> с таблицей векторов и размерами памяти.</li>
-      <li>Создайте <code>core/backends/arm_backend.py</code>, унаследовав от <code>BaseBackend</code>.</li>
-      <li>Реализуйте методы <code>disassemble()</code> и <code>assemble()</code> с вызовом <code>arm-none-eabi-objdump</code> и <code>arm-none-eabi-as</code>.</li>
-    </ol>
-  </li>
-  <li><b>Подключение локальных AI (Ollama):</b> В окне Настроек укажите провайдер <code>ollama</code>, модель <code>codellama</code> и адрес <code>http://localhost:11434</code>.</li>
+  <li><b>Приватность:</b> В <code>Настройки → AI &amp; LLM</code> доступен флаг <b>Только локально</b>, жёстко блокирующий отправку данных на внешние URL.</li>
+  <li><b>Ollama:</b> выберите провайдер <code>ollama</code>, укажите имя модели (например, <code>qwen2.5-coder</code> — префикс <code>ollama/</code> добавляется автоматически) и адрес <code>http://localhost:11434</code>.</li>
+  <li><b>Пути к утилитам:</b> в <code>Настройки → Тулчейн</code> можно задать каталог AVR binutils/GCC, а также прямые пути к <code>avrdude</code> и <code>simavr</code>.</li>
+</ul>
+
+<hr>
+<h2>Расширение архитектуры</h2>
+<ul>
+  <li>Добавьте профиль МК в <code>core/mcu_profiles.py</code>.</li>
+  <li>Реализуйте бэкенд в <code>core/backends/</code>, унаследовав от <code>BaseBackend</code> (<code>check_tools</code>, <code>disassemble</code>, <code>assemble</code>, <code>round_trip_verify</code>).</li>
 </ul>
 """
 
@@ -36,11 +37,9 @@ class HelpDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Справка и Документация разработчика")
-        self.resize(750, 550)
+        self.resize(750, 560)
 
         lay = QVBoxLayout(self)
-        browser = QTextBrowser()
+        browser = QTextBrowser(self)
         browser.setHtml(HELP_HTML)
-        browser.setStyleSheet("background-color: #1E2227; color: #ABB2BF; font-size: 13px;")
         lay.addWidget(browser)
-        
