@@ -1,15 +1,44 @@
 # core/mcu_profiles.py
 """
-Профили микроконтроллеров и автомобильных/промышленных ЭБУ.
+Профили микроконтроллеров, пресеты классических плат Arduino (AVR) и
+автомобильных/промышленных ЭБУ, а также единый диапазон скоростей UART (baudrate).
+
 Сохраняет полную обратную совместимость ключей для ATmega328P и добавляет
 метаданные для многоархитектурных бэкендов (ARM Cortex-M, RISC-V, TriCore, PowerPC).
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-ATMEGA328P_VECTORS = {
+MIN_BAUDRATE: int = 300
+MAX_BAUDRATE: int = 1_000_000
+
+# Единый список стандартных скоростей от 300 до 1 000 000 бод
+# (включает 31250 для MIDI, 74880 для загрузчиков ESP, 250000 для Marlin/RAMPS)
+STANDARD_BAUDRATES: Tuple[int, ...] = (
+    300,
+    600,
+    1200,
+    2400,
+    4800,
+    9600,
+    14400,
+    19200,
+    28800,
+    31250,
+    38400,
+    57600,
+    74880,
+    115200,
+    230400,
+    250000,
+    460800,
+    500000,
+    1000000,
+)
+
+ATMEGA328P_VECTORS: Dict[int, str] = {
     0x0000: "RESET",
     0x0004: "INT0",
     0x0008: "INT1",
@@ -38,7 +67,95 @@ ATMEGA328P_VECTORS = {
     0x0064: "SPM_READY",
 }
 
-ATMEGA2560_VECTORS = {
+ATMEGA168P_VECTORS: Dict[int, str] = dict(ATMEGA328P_VECTORS)
+
+ATMEGA328PB_VECTORS: Dict[int, str] = {
+    **ATMEGA328P_VECTORS,
+    0x0068: "PCINT3",
+    0x006C: "USART1_RX",
+    0x0070: "USART1_UDRE",
+    0x0074: "USART1_TX",
+    0x0078: "USART0_START",
+    0x007C: "TIMER3_CAPT",
+    0x0080: "TIMER3_COMPA",
+    0x0084: "TIMER3_COMPB",
+    0x0088: "TIMER3_OVF",
+    0x008C: "CFD",
+    0x0090: "PTC_EOC",
+    0x0094: "PTC_WCOMP",
+    0x0098: "SPI1_STC",
+    0x009C: "TWI1",
+    0x00A0: "TIMER4_CAPT",
+    0x00A4: "TIMER4_COMPA",
+    0x00A8: "TIMER4_COMPB",
+    0x00AC: "TIMER4_OVF",
+    0x00B0: "USART1_START",
+}
+
+ATMEGA8_VECTORS: Dict[int, str] = {
+    0x0000: "RESET",
+    0x0002: "INT0",
+    0x0004: "INT1",
+    0x0006: "TIMER2_COMP",
+    0x0008: "TIMER2_OVF",
+    0x000A: "TIMER1_CAPT",
+    0x000C: "TIMER1_COMPA",
+    0x000E: "TIMER1_COMPB",
+    0x0010: "TIMER1_OVF",
+    0x0012: "TIMER0_OVF",
+    0x0014: "SPI_STC",
+    0x0016: "USART_RXC",
+    0x0018: "USART_UDRE",
+    0x001A: "USART_TXC",
+    0x001C: "ADC",
+    0x001E: "EE_RDY",
+    0x0020: "ANA_COMP",
+    0x0022: "TWI",
+    0x0024: "SPM_RDY",
+}
+
+ATMEGA32U4_VECTORS: Dict[int, str] = {
+    0x0000: "RESET",
+    0x0004: "INT0",
+    0x0008: "INT1",
+    0x000C: "INT2",
+    0x0010: "INT3",
+    0x001C: "INT6",
+    0x0024: "PCINT0",
+    0x0028: "USB_GEN",
+    0x002C: "USB_COM",
+    0x0030: "WDT",
+    0x0040: "TIMER1_CAPT",
+    0x0044: "TIMER1_COMPA",
+    0x0048: "TIMER1_COMPB",
+    0x004C: "TIMER1_COMPC",
+    0x0050: "TIMER1_OVF",
+    0x0054: "TIMER0_COMPA",
+    0x0058: "TIMER0_COMPB",
+    0x005C: "TIMER0_OVF",
+    0x0060: "SPI_STC",
+    0x0064: "USART1_RX",
+    0x0068: "USART1_UDRE",
+    0x006C: "USART1_TX",
+    0x0070: "ANALOG_COMP",
+    0x0074: "ADC",
+    0x0078: "EE_READY",
+    0x007C: "TIMER3_CAPT",
+    0x0080: "TIMER3_COMPA",
+    0x0084: "TIMER3_COMPB",
+    0x0088: "TIMER3_COMPC",
+    0x008C: "TIMER3_OVF",
+    0x0090: "TWI",
+    0x0094: "SPM_READY",
+    0x0098: "TIMER4_COMPA",
+    0x009C: "TIMER4_COMPB",
+    0x00A0: "TIMER4_COMPD",
+    0x00A4: "TIMER4_OVF",
+    0x00A8: "TIMER4_FPF",
+}
+
+# Полная таблица из 57 векторов ATmega2560 / ATmega1280 (datasheet, Table 14-1)
+ATMEGA2560_VECTORS: Dict[int, str] = {
     0x0000: "RESET",
     0x0004: "INT0",
     0x0008: "INT1",
@@ -53,19 +170,98 @@ ATMEGA2560_VECTORS = {
     0x002C: "PCINT2",
     0x0030: "WDT",
     0x0034: "TIMER2_COMPA",
+    0x0038: "TIMER2_COMPB",
     0x003C: "TIMER2_OVF",
+    0x0040: "TIMER1_CAPT",
     0x0044: "TIMER1_COMPA",
+    0x0048: "TIMER1_COMPB",
+    0x004C: "TIMER1_COMPC",
     0x0050: "TIMER1_OVF",
     0x0054: "TIMER0_COMPA",
+    0x0058: "TIMER0_COMPB",
     0x005C: "TIMER0_OVF",
     0x0060: "SPI_STC",
     0x0064: "USART0_RX",
+    0x0068: "USART0_UDRE",
     0x006C: "USART0_TX",
+    0x0070: "ANALOG_COMP",
     0x0074: "ADC",
+    0x0078: "EE_READY",
+    0x007C: "TIMER3_CAPT",
+    0x0080: "TIMER3_COMPA",
+    0x0084: "TIMER3_COMPB",
+    0x0088: "TIMER3_COMPC",
+    0x008C: "TIMER3_OVF",
+    0x0090: "USART1_RX",
+    0x0094: "USART1_UDRE",
+    0x0098: "USART1_TX",
     0x009C: "TWI",
+    0x00A0: "SPM_READY",
+    0x00A4: "TIMER4_CAPT",
+    0x00A8: "TIMER4_COMPA",
+    0x00AC: "TIMER4_COMPB",
+    0x00B0: "TIMER4_COMPC",
+    0x00B4: "TIMER4_OVF",
+    0x00B8: "TIMER5_CAPT",
+    0x00BC: "TIMER5_COMPA",
+    0x00C0: "TIMER5_COMPB",
+    0x00C4: "TIMER5_COMPC",
+    0x00C8: "TIMER5_OVF",
+    0x00CC: "USART2_RX",
+    0x00D0: "USART2_UDRE",
+    0x00D4: "USART2_TX",
+    0x00D8: "USART3_RX",
+    0x00DC: "USART3_UDRE",
+    0x00E0: "USART3_TX",
 }
 
-ATTINY85_VECTORS = {
+ATMEGA1280_VECTORS: Dict[int, str] = dict(ATMEGA2560_VECTORS)
+
+# ATmega4809 (megaAVR-0, datasheet Table 8-1, 40 векторов)
+ATMEGA4809_VECTORS: Dict[int, str] = {
+    0x0000: "RESET",
+    0x0004: "CRCSCAN_NMI",
+    0x0008: "BOD_VLM",
+    0x000C: "RTC_CNT",
+    0x0010: "RTC_PIT",
+    0x0014: "CCL_CCL",
+    0x0018: "PORTA_PORT",
+    0x001C: "TCA0_OVF",
+    0x0020: "TCA0_HUNF",
+    0x0024: "TCA0_CMP0",
+    0x0028: "TCA0_CMP1",
+    0x002C: "TCA0_CMP2",
+    0x0030: "TCB0_INT",
+    0x0034: "TCB1_INT",
+    0x0038: "TWI0_TWIS",
+    0x003C: "TWI0_TWIM",
+    0x0040: "SPI0_INT",
+    0x0044: "USART0_RXC",
+    0x0048: "USART0_DRE",
+    0x004C: "USART0_TXC",
+    0x0050: "PORTD_PORT",
+    0x0054: "AC0_AC",
+    0x0058: "ADC0_RESRDY",
+    0x005C: "ADC0_WCOMP",
+    0x0060: "PORTC_PORT",
+    0x0064: "TCB2_INT",
+    0x0068: "USART1_RXC",
+    0x006C: "USART1_DRE",
+    0x0070: "USART1_TXC",
+    0x0074: "PORTF_PORT",
+    0x0078: "NVMCTRL_EE",
+    0x007C: "USART2_RXC",
+    0x0080: "USART2_DRE",
+    0x0084: "USART2_TXC",
+    0x0088: "PORTB_PORT",
+    0x008C: "PORTE_PORT",
+    0x0090: "TCB3_INT",
+    0x0094: "USART3_RXC",
+    0x0098: "USART3_DRE",
+    0x009C: "USART3_TXC",
+}
+
+ATTINY85_VECTORS: Dict[int, str] = {
     0x0000: "RESET",
     0x0002: "INT0",
     0x0004: "PCINT0",
@@ -83,7 +279,7 @@ ATTINY85_VECTORS = {
     0x001C: "USI_OVF",
 }
 
-CORTEX_M_CORE_VECTORS = {
+CORTEX_M_CORE_VECTORS: Dict[int, str] = {
     0x00: "Initial_SP",
     0x04: "Reset_Handler",
     0x08: "NMI_Handler",
@@ -107,7 +303,7 @@ _BLB_MODE_MAP = {
 
 def parse_avr_lock_bits(lock_byte: int) -> dict:
     """
-    Декодирует байт Lock-битов AVR (ATmega328P datasheet, разд. 27.1):
+    Декодирует байт Lock-битов классических AVR (ATmega328P datasheet, разд. 27.1):
     - биты 1:0 (LB2:LB1): общая защита Flash/EEPROM (0b01 — зарезервировано);
     - биты 3:2 (BLB02:BLB01): защита секции приложения;
     - биты 5:4 (BLB12:BLB11): защита секции бутлоадера.
@@ -151,6 +347,27 @@ def parse_avr_lock_bits(lock_byte: int) -> dict:
     }
 
 
+def parse_updi_lock_bits(lock_byte: int) -> dict:
+    """
+    Декодирует LOCKBIT для megaAVR-0 (ATmega4809 и др.):
+    0xC5 (0b11000101) — ключ «разблокировано» (RWLOCK); любое другое значение — LOCKED.
+    """
+    byte_val = int(lock_byte) & 0xFF
+    unlocked = byte_val == 0xC5
+    return {
+        "raw_value": hex(byte_val),
+        "mode": 1 if unlocked else 3,
+        "is_reserved": False,
+        "is_read_protected": not unlocked,
+        "is_write_protected": not unlocked,
+        "description": (
+            "No Protection (UPDI unlocked, LOCKBIT=0xC5)"
+            if unlocked
+            else "UPDI LOCKED (Flash/EEPROM read/write disabled until chip erase)"
+        ),
+    }
+
+
 MCU_PROFILES: Dict[str, Dict[str, Any]] = {
     "atmega328p": {
         "name": "ATmega328P (Arduino Uno / Nano / Pro Mini)",
@@ -168,7 +385,11 @@ MCU_PROFILES: Dict[str, Dict[str, Any]] = {
         "flash_size": 32 * 1024,
         "sram_size": 2048,
         "eeprom_size": 1024,
+        "bootloader_size": 512,
         "has_efuse": True,
+        "fuse_names": ["lfuse", "hfuse", "efuse"],
+        "default_programmer": "arduino",
+        "default_baudrate": 115200,
         "signature": [0x1E, 0x95, 0x0F],
         "vectors": ATMEGA328P_VECTORS,
         "lock_bit_parser": parse_avr_lock_bits,
@@ -179,6 +400,139 @@ MCU_PROFILES: Dict[str, Dict[str, Any]] = {
         "memory_map": [
             {"name": "flash", "start": 0x0000, "end": 0x8000, "kind": "flash"},
             {"name": "sram", "start": 0x0100, "end": 0x0900, "kind": "ram"},
+        ],
+    },
+    "atmega328pb": {
+        "name": "ATmega328PB (Nano/Uno клоны, 2×UART/SPI/TWI)",
+        "category": "avr",
+        "architecture": "avr",
+        "avr_arch": "avr5",
+        "ld_emulation": "avr5",
+        "gcc_mcu": "atmega328pb",
+        "avrdude_part": "m328pb",
+        "endianness": "little",
+        "word_size": 8,
+        "address_bits": 16,
+        "default_base_addr": 0x0000,
+        "f_cpu": 16_000_000,
+        "flash_size": 32 * 1024,
+        "sram_size": 2048,
+        "eeprom_size": 1024,
+        "bootloader_size": 512,
+        "has_efuse": True,
+        "fuse_names": ["lfuse", "hfuse", "efuse"],
+        "default_programmer": "arduino",
+        "default_baudrate": 115200,
+        "signature": [0x1E, 0x95, 0x16],
+        "vectors": ATMEGA328PB_VECTORS,
+        "lock_bit_parser": parse_avr_lock_bits,
+        "preferred_backends": ["avr", "capstone", "rizin", "ghidra"],
+        "supports_round_trip": True,
+        "rizin_arch": ("avr", 16),
+        "ghidra_lang": "avr8:LE:16:atmega256",
+        "memory_map": [
+            {"name": "flash", "start": 0x0000, "end": 0x8000, "kind": "flash"},
+            {"name": "sram", "start": 0x0100, "end": 0x0900, "kind": "ram"},
+        ],
+    },
+    "atmega168p": {
+        "name": "ATmega168P (Nano / Pro Mini / Diecimila)",
+        "category": "avr",
+        "architecture": "avr",
+        "avr_arch": "avr5",
+        "ld_emulation": "avr5",
+        "gcc_mcu": "atmega168p",
+        "avrdude_part": "m168p",
+        "endianness": "little",
+        "word_size": 8,
+        "address_bits": 16,
+        "default_base_addr": 0x0000,
+        "f_cpu": 16_000_000,
+        "flash_size": 16 * 1024,
+        "sram_size": 1024,
+        "eeprom_size": 512,
+        "bootloader_size": 2048,
+        "has_efuse": True,
+        "fuse_names": ["lfuse", "hfuse", "efuse"],
+        "default_programmer": "arduino",
+        "default_baudrate": 19200,
+        "signature": [0x1E, 0x94, 0x0B],
+        "vectors": ATMEGA168P_VECTORS,
+        "lock_bit_parser": parse_avr_lock_bits,
+        "preferred_backends": ["avr", "capstone", "rizin"],
+        "supports_round_trip": True,
+        "rizin_arch": ("avr", 16),
+        "ghidra_lang": "avr8:LE:16:default",
+        "memory_map": [
+            {"name": "flash", "start": 0x0000, "end": 0x4000, "kind": "flash"},
+            {"name": "sram", "start": 0x0100, "end": 0x0500, "kind": "ram"},
+        ],
+    },
+    "atmega8": {
+        "name": "ATmega8 (Arduino NG / старые платы)",
+        "category": "avr",
+        "architecture": "avr",
+        "avr_arch": "avr4",
+        "ld_emulation": "avr4",
+        "gcc_mcu": "atmega8",
+        "avrdude_part": "m8",
+        "endianness": "little",
+        "word_size": 8,
+        "address_bits": 16,
+        "default_base_addr": 0x0000,
+        "f_cpu": 16_000_000,
+        "flash_size": 8 * 1024,
+        "sram_size": 1024,
+        "eeprom_size": 512,
+        "bootloader_size": 1024,
+        "has_efuse": False,
+        "fuse_names": ["lfuse", "hfuse"],
+        "default_programmer": "arduino",
+        "default_baudrate": 19200,
+        "signature": [0x1E, 0x93, 0x07],
+        "vectors": ATMEGA8_VECTORS,
+        "lock_bit_parser": parse_avr_lock_bits,
+        "preferred_backends": ["avr", "capstone", "rizin"],
+        "supports_round_trip": True,
+        "rizin_arch": ("avr", 16),
+        "ghidra_lang": "avr8:LE:16:default",
+        "memory_map": [
+            {"name": "flash", "start": 0x0000, "end": 0x2000, "kind": "flash"},
+            {"name": "sram", "start": 0x0060, "end": 0x0460, "kind": "ram"},
+        ],
+    },
+    "atmega32u4": {
+        "name": "ATmega32U4 (Leonardo / Micro / Pro Micro / Esplora)",
+        "category": "avr",
+        "architecture": "avr",
+        "avr_arch": "avr5",
+        "ld_emulation": "avr5",
+        "gcc_mcu": "atmega32u4",
+        "avrdude_part": "m32u4",
+        "endianness": "little",
+        "word_size": 8,
+        "address_bits": 16,
+        "default_base_addr": 0x0000,
+        "f_cpu": 16_000_000,
+        "flash_size": 32 * 1024,
+        "sram_size": 2560,
+        "eeprom_size": 1024,
+        "bootloader_size": 4096,
+        "has_efuse": True,
+        "fuse_names": ["lfuse", "hfuse", "efuse"],
+        "touch_1200_bps": True,
+        "default_programmer": "avr109",
+        "default_baudrate": 57600,
+        "signature": [0x1E, 0x95, 0x87],
+        "vectors": ATMEGA32U4_VECTORS,
+        "lock_bit_parser": parse_avr_lock_bits,
+        "preferred_backends": ["avr", "capstone", "rizin", "ghidra"],
+        "supports_round_trip": True,
+        "rizin_arch": ("avr", 16),
+        "ghidra_lang": "avr8:LE:16:default",
+        "memory_map": [
+            {"name": "flash", "start": 0x0000, "end": 0x8000, "kind": "flash"},
+            {"name": "sram", "start": 0x0100, "end": 0x0B00, "kind": "ram"},
         ],
     },
     "atmega2560": {
@@ -197,7 +551,11 @@ MCU_PROFILES: Dict[str, Dict[str, Any]] = {
         "flash_size": 256 * 1024,
         "sram_size": 8192,
         "eeprom_size": 4096,
+        "bootloader_size": 8192,
         "has_efuse": True,
+        "fuse_names": ["lfuse", "hfuse", "efuse"],
+        "default_programmer": "wiring",
+        "default_baudrate": 115200,
         "signature": [0x1E, 0x98, 0x01],
         "vectors": ATMEGA2560_VECTORS,
         "lock_bit_parser": parse_avr_lock_bits,
@@ -210,8 +568,75 @@ MCU_PROFILES: Dict[str, Dict[str, Any]] = {
             {"name": "sram", "start": 0x0200, "end": 0x2200, "kind": "ram"},
         ],
     },
+    "atmega1280": {
+        "name": "ATmega1280 (Arduino Mega 1280)",
+        "category": "avr",
+        "architecture": "avr",
+        "avr_arch": "avr51",
+        "ld_emulation": "avr51",
+        "gcc_mcu": "atmega1280",
+        "avrdude_part": "m1280",
+        "endianness": "little",
+        "word_size": 8,
+        "address_bits": 24,
+        "default_base_addr": 0x0000,
+        "f_cpu": 16_000_000,
+        "flash_size": 128 * 1024,
+        "sram_size": 8192,
+        "eeprom_size": 4096,
+        "bootloader_size": 4096,
+        "has_efuse": True,
+        "fuse_names": ["lfuse", "hfuse", "efuse"],
+        "default_programmer": "arduino",
+        "default_baudrate": 57600,
+        "signature": [0x1E, 0x97, 0x03],
+        "vectors": ATMEGA1280_VECTORS,
+        "lock_bit_parser": parse_avr_lock_bits,
+        "preferred_backends": ["avr", "capstone", "rizin", "ghidra"],
+        "supports_round_trip": True,
+        "rizin_arch": ("avr", 16),
+        "ghidra_lang": "avr8:LE:16:atmega256",
+        "memory_map": [
+            {"name": "flash", "start": 0x00000, "end": 0x20000, "kind": "flash"},
+            {"name": "sram", "start": 0x0200, "end": 0x2200, "kind": "ram"},
+        ],
+    },
+    "atmega4809": {
+        "name": "ATmega4809 (Nano Every / Uno WiFi Rev2, UPDI)",
+        "category": "avr",
+        "architecture": "avr",
+        "avr_arch": "avrxmega3",
+        "ld_emulation": "avrxmega3",
+        "gcc_mcu": "atmega4809",
+        "avrdude_part": "m4809",
+        "endianness": "little",
+        "word_size": 8,
+        "address_bits": 16,
+        "default_base_addr": 0x0000,
+        "f_cpu": 16_000_000,
+        "flash_size": 48 * 1024,
+        "sram_size": 6144,
+        "eeprom_size": 256,
+        "bootloader_size": 0,
+        "is_updi": True,
+        "has_efuse": False,
+        "fuse_names": ["fuse0", "fuse1", "fuse2", "fuse5", "fuse6", "fuse7", "fuse8"],
+        "default_programmer": "jtag2updi",
+        "default_baudrate": 115200,
+        "signature": [0x1E, 0x96, 0x51],
+        "vectors": ATMEGA4809_VECTORS,
+        "lock_bit_parser": parse_updi_lock_bits,
+        "preferred_backends": ["avr", "capstone", "rizin"],
+        "supports_round_trip": True,
+        "rizin_arch": ("avr", 16),
+        "ghidra_lang": "avr8:LE:16:xmega",
+        "memory_map": [
+            {"name": "flash", "start": 0x0000, "end": 0xC000, "kind": "flash"},
+            {"name": "sram", "start": 0x2800, "end": 0x4000, "kind": "ram"},
+        ],
+    },
     "attiny85": {
-        "name": "ATtiny85 (AVR 8-bit)",
+        "name": "ATtiny85 (AVR 8-bit / Digispark)",
         "category": "avr",
         "architecture": "avr",
         "avr_arch": "avr25",
@@ -226,7 +651,11 @@ MCU_PROFILES: Dict[str, Dict[str, Any]] = {
         "flash_size": 8 * 1024,
         "sram_size": 512,
         "eeprom_size": 512,
+        "bootloader_size": 0,
         "has_efuse": True,
+        "fuse_names": ["lfuse", "hfuse", "efuse"],
+        "default_programmer": "usbasp",
+        "default_baudrate": 19200,
         "signature": [0x1E, 0x93, 0x0B],
         "vectors": ATTINY85_VECTORS,
         "lock_bit_parser": parse_avr_lock_bits,
@@ -393,6 +822,201 @@ MCU_PROFILES: Dict[str, Dict[str, Any]] = {
 }
 
 
+# Готовые пресеты классических AVR-плат Arduino для диалогов чтения/прошивки
+ARDUINO_BOARD_PRESETS: Dict[str, Dict[str, Any]] = {
+    "uno_r3": {
+        "name": "Arduino Uno R3",
+        "mcu": "atmega328p",
+        "f_cpu": 16_000_000,
+        "programmer": "arduino",
+        "baudrate": 115200,
+        "bootloader_size": 512,
+        "touch_1200_bps": False,
+        "disable_auto_erase": True,
+    },
+    "nano_new": {
+        "name": "Arduino Nano (ATmega328P, New Bootloader)",
+        "mcu": "atmega328p",
+        "f_cpu": 16_000_000,
+        "programmer": "arduino",
+        "baudrate": 115200,
+        "bootloader_size": 512,
+        "touch_1200_bps": False,
+        "disable_auto_erase": True,
+    },
+    "nano_old": {
+        "name": "Arduino Nano (ATmega328P, Old Bootloader)",
+        "mcu": "atmega328p",
+        "f_cpu": 16_000_000,
+        "programmer": "arduino",
+        "baudrate": 57600,
+        "bootloader_size": 2048,
+        "touch_1200_bps": False,
+        "disable_auto_erase": True,
+    },
+    "nano_328pb": {
+        "name": "Arduino Nano / Uno клоны (ATmega328PB)",
+        "mcu": "atmega328pb",
+        "f_cpu": 16_000_000,
+        "programmer": "arduino",
+        "baudrate": 115200,
+        "bootloader_size": 512,
+        "touch_1200_bps": False,
+        "disable_auto_erase": True,
+    },
+    "nano_168": {
+        "name": "Arduino Nano (ATmega168P)",
+        "mcu": "atmega168p",
+        "f_cpu": 16_000_000,
+        "programmer": "arduino",
+        "baudrate": 19200,
+        "bootloader_size": 2048,
+        "touch_1200_bps": False,
+        "disable_auto_erase": True,
+    },
+    "pro_mini_5v": {
+        "name": "Arduino Pro Mini 5V / 16 MHz (ATmega328P)",
+        "mcu": "atmega328p",
+        "f_cpu": 16_000_000,
+        "programmer": "arduino",
+        "baudrate": 57600,
+        "bootloader_size": 512,
+        "touch_1200_bps": False,
+        "disable_auto_erase": True,
+    },
+    "pro_mini_3v3": {
+        "name": "Arduino Pro Mini 3.3V / 8 MHz (ATmega328P)",
+        "mcu": "atmega328p",
+        "f_cpu": 8_000_000,
+        "programmer": "arduino",
+        "baudrate": 57600,
+        "bootloader_size": 512,
+        "touch_1200_bps": False,
+        "disable_auto_erase": True,
+    },
+    "pro_mini_168_3v3": {
+        "name": "Arduino Pro Mini 3.3V / 8 MHz (ATmega168P)",
+        "mcu": "atmega168p",
+        "f_cpu": 8_000_000,
+        "programmer": "arduino",
+        "baudrate": 19200,
+        "bootloader_size": 2048,
+        "touch_1200_bps": False,
+        "disable_auto_erase": True,
+    },
+    "mega_2560": {
+        "name": "Arduino Mega 2560",
+        "mcu": "atmega2560",
+        "f_cpu": 16_000_000,
+        "programmer": "wiring",
+        "baudrate": 115200,
+        "bootloader_size": 8192,
+        "touch_1200_bps": False,
+        "disable_auto_erase": True,
+    },
+    "mega_1280": {
+        "name": "Arduino Mega (ATmega1280)",
+        "mcu": "atmega1280",
+        "f_cpu": 16_000_000,
+        "programmer": "arduino",
+        "baudrate": 57600,
+        "bootloader_size": 4096,
+        "touch_1200_bps": False,
+        "disable_auto_erase": True,
+    },
+    "leonardo": {
+        "name": "Arduino Leonardo (ATmega32U4)",
+        "mcu": "atmega32u4",
+        "f_cpu": 16_000_000,
+        "programmer": "avr109",
+        "baudrate": 57600,
+        "bootloader_size": 4096,
+        "touch_1200_bps": True,
+        "disable_auto_erase": True,
+    },
+    "micro": {
+        "name": "Arduino Micro / Pro Micro 5V (ATmega32U4)",
+        "mcu": "atmega32u4",
+        "f_cpu": 16_000_000,
+        "programmer": "avr109",
+        "baudrate": 57600,
+        "bootloader_size": 4096,
+        "touch_1200_bps": True,
+        "disable_auto_erase": True,
+    },
+    "pro_micro_3v3": {
+        "name": "Pro Micro 3.3V / 8 MHz (ATmega32U4)",
+        "mcu": "atmega32u4",
+        "f_cpu": 8_000_000,
+        "programmer": "avr109",
+        "baudrate": 57600,
+        "bootloader_size": 4096,
+        "touch_1200_bps": True,
+        "disable_auto_erase": True,
+    },
+    "nano_every": {
+        "name": "Arduino Nano Every (ATmega4809, UPDI)",
+        "mcu": "atmega4809",
+        "f_cpu": 16_000_000,
+        "programmer": "jtag2updi",
+        "baudrate": 115200,
+        "bootloader_size": 0,
+        "touch_1200_bps": True,
+        "disable_auto_erase": False,
+    },
+    "uno_wifi_r2": {
+        "name": "Arduino Uno WiFi Rev2 (ATmega4809, UPDI)",
+        "mcu": "atmega4809",
+        "f_cpu": 16_000_000,
+        "programmer": "xplainedmini_updi",
+        "baudrate": 115200,
+        "bootloader_size": 0,
+        "touch_1200_bps": False,
+        "disable_auto_erase": False,
+    },
+    "diecimila_168": {
+        "name": "Arduino Diecimila / Duemilanove (ATmega168P)",
+        "mcu": "atmega168p",
+        "f_cpu": 16_000_000,
+        "programmer": "arduino",
+        "baudrate": 19200,
+        "bootloader_size": 2048,
+        "touch_1200_bps": False,
+        "disable_auto_erase": True,
+    },
+    "ng_atmega8": {
+        "name": "Arduino NG or older (ATmega8)",
+        "mcu": "atmega8",
+        "f_cpu": 16_000_000,
+        "programmer": "arduino",
+        "baudrate": 19200,
+        "bootloader_size": 1024,
+        "touch_1200_bps": False,
+        "disable_auto_erase": True,
+    },
+    "attiny85_8mhz": {
+        "name": "ATtiny85 8 MHz (ISP)",
+        "mcu": "attiny85",
+        "f_cpu": 8_000_000,
+        "programmer": "usbasp",
+        "baudrate": 19200,
+        "bootloader_size": 0,
+        "touch_1200_bps": False,
+        "disable_auto_erase": False,
+    },
+    "attiny85_16mhz": {
+        "name": "ATtiny85 16 MHz (Digispark / ISP)",
+        "mcu": "attiny85",
+        "f_cpu": 16_000_000,
+        "programmer": "usbasp",
+        "baudrate": 19200,
+        "bootloader_size": 0,
+        "touch_1200_bps": False,
+        "disable_auto_erase": False,
+    },
+}
+
+
 def get_mcu_profile(mcu_type: str) -> Optional[Dict[str, Any]]:
     return MCU_PROFILES.get(mcu_type)
 
@@ -410,3 +1034,21 @@ def list_mcu_profiles(architecture: Optional[str] = None) -> List[Dict[str, Any]
 
 def get_mcu_architectures() -> List[str]:
     return sorted({str(p.get("architecture", "unknown")) for p in MCU_PROFILES.values()})
+
+
+def get_board_preset(board_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not board_id:
+        return None
+    preset = ARDUINO_BOARD_PRESETS.get(board_id)
+    return dict(preset) if preset is not None else None
+
+
+def list_board_presets(mcu_type: Optional[str] = None) -> List[Dict[str, Any]]:
+    result = []
+    for key, preset in ARDUINO_BOARD_PRESETS.items():
+        if mcu_type and preset.get("mcu") != mcu_type:
+            continue
+        item = dict(preset)
+        item["id"] = key
+        result.append(item)
+    return result

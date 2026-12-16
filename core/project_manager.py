@@ -80,6 +80,9 @@ class ProjectManager:
         project_name: str,
         target_mcu: str = "atmega328p",
         overwrite: bool = False,
+        *,
+        board_id: str | None = None,
+        f_cpu: int | None = None,
     ) -> Path:
         """Создаёт структуру нового проекта реверс-инжиниринга."""
         safe_name = validate_project_name(project_name)
@@ -101,9 +104,13 @@ class ProjectManager:
         metadata = {
             "project_name": safe_name,
             "target_mcu": target_mcu,
+            "board_id": board_id,
+            "f_cpu": int(f_cpu) if f_cpu is not None else None,
             "created_at": datetime.now().isoformat(),
             "original_firmware": None,
             "sha256": None,
+            "eeprom_dump": None,
+            "eeprom_sha256": None,
             "verification_status": {
                 "asm_bit_exact": False,
                 "io_behavioral": False,
@@ -191,6 +198,57 @@ class ProjectManager:
         except ValueError:
             return None
         return candidate if candidate.is_file() else None
+
+    def save_eeprom_dump(self, source_file_path: str | Path, filename: str = "original_eeprom.hex") -> tuple[Path, str]:
+        """Сохраняет дамп EEPROM в backup/ с SHA-256 и Read-Only (как защищённую копию)."""
+        if not self.backup_dir or not self.backup_dir.exists() or not self.metadata_file:
+            raise RuntimeError("Проект не инициализирован.")
+        source_path = Path(source_file_path)
+        if not source_path.is_file():
+            raise FileNotFoundError(f"Файл дампа EEPROM не найден: {source_path}")
+        safe_name = Path(filename).name
+        dest = (self.backup_dir / safe_name).resolve()
+        dest.relative_to(self.backup_dir.resolve())
+        if dest.exists():
+            # При повторном чтении EEPROM пишем с суффиксом, не трогая исходный read-only
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            dest = (self.backup_dir / f"eeprom_{stamp}.hex").resolve()
+        shutil.copy2(source_path, dest)
+        sha = self._calculate_sha256(dest)
+        self._set_read_only(dest)
+        metadata = self._read_metadata()
+        metadata["eeprom_dump"] = dest.name
+        metadata["eeprom_sha256"] = sha
+        self._write_metadata(metadata)
+        return dest, sha
+
+    def get_eeprom_path(self) -> Path | None:
+        if not self.backup_dir or not self.metadata_file or not self.metadata_file.is_file():
+            return None
+        rel_name = self._read_metadata().get("eeprom_dump")
+        if not rel_name or not isinstance(rel_name, str):
+            return None
+        candidate = (self.backup_dir.resolve() / Path(rel_name).name).resolve()
+        return candidate if candidate.is_file() else None
+
+    def update_board_settings(
+        self,
+        *,
+        mcu_type: str | None = None,
+        board_id: str | None = None,
+        f_cpu: int | None = None,
+    ) -> dict[str, Any]:
+        if not self.metadata_file or not self.metadata_file.is_file():
+            raise RuntimeError("Проект не инициализирован.")
+        metadata = self._read_metadata()
+        if mcu_type:
+            metadata["target_mcu"] = str(mcu_type)
+        if board_id is not None:
+            metadata["board_id"] = board_id
+        if f_cpu is not None:
+            metadata["f_cpu"] = int(f_cpu)
+        self._write_metadata(metadata)
+        return metadata
 
     def get_metadata(self) -> dict[str, Any]:
         """Возвращает текущие метаданные проекта."""

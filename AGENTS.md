@@ -32,7 +32,7 @@
 - `core/cpp_compiler.py` — сборка восстановленного C++ с проверкой директив `check_cpp_safety()`.
 - `core/emulator/emulator_engine.py` — запуск `simavr`; при его отсутствии возвращает `is_mock=True, success=False` (запрещены фиктивные 100% PASS).
 - `core/behavioral_verifier.py` — `BehavioralVerifier` (`compare_executions`, `run_full_verification`, `verify_io_equivalence`).
-- `core/hardware_manager.py` — обёртка над `avrdude` (чтение lock-битов и Flash).
+- `core/hardware_manager.py` — обёртка над `avrdude` (чтение lock/fuse-битов вкл. UPDI `fuse0..fuse8`, Flash, EEPROM, запись Flash с защитой бутлоадера, 1200-bps touch для 32U4/Nano Every, динамические таймауты).
 - `core/terminal/serial_client.py` — `SerialClient` (`open_port` / `close_port`, не перекрывать `QObject.connect` / `disconnect`).
 - `gui/` — окно `MainWindow`, доки (`AIDockWidget`, `SerialDockWidget`), редактор, подсветка, темы, диалоги.
 

@@ -46,6 +46,7 @@ from gui.widgets.agent_review_dialog import AgentReviewDialog
 from gui.widgets.ai_dock import AIDockWidget
 from gui.widgets.code_editor import CodeEditor
 from gui.widgets.dump_mcu_dialog import DumpMcuDialog
+from gui.widgets.flash_mcu_dialog import FlashMcuDialog
 from gui.widgets.help_dialog import HelpDialog
 from gui.widgets.hex_entropy_widget import HexEntropyWidget
 from gui.widgets.serial_dock import SerialDockWidget
@@ -138,6 +139,7 @@ class PipelineWorker(QThread):
                     self.kwargs["cpp_code"],
                     self.kwargs["output_hex"],
                     mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
+                    f_cpu=self.kwargs.get("f_cpu"),
                 )
                 self.result_ready.emit({"type": "compile_cpp", "result": res})
 
@@ -157,7 +159,32 @@ class PipelineWorker(QThread):
                 programmer = self.kwargs["programmer"]
                 baudrate = int(self.kwargs["baudrate"])
                 check_sec = bool(self.kwargs.get("check_security", False))
+                dump_eeprom_flag = bool(self.kwargs.get("dump_eeprom", False))
+                touch_1200 = bool(self.kwargs.get("touch_1200_bps", False))
                 tmp_out = Path(self.kwargs["temp_output"])
+                tmp_eeprom = Path(self.kwargs["temp_eeprom"]) if self.kwargs.get("temp_eeprom") else None
+
+                resolved_port = None
+                touch_warnings: list[str] = []
+                if touch_1200:
+                    self.progress.emit(f"1200-bps сброс платы на {port}...")
+                    t_res = hw.trigger_1200bps_touch(port)
+                    if not t_res.get("success"):
+                        self.result_ready.emit({
+                            "type": "dump_mcu",
+                            "result": {
+                                "dump": {"success": False, "error": t_res.get("error", "Ошибка 1200-bps touch.")},
+                                "security": None,
+                                "eeprom": None,
+                                "temp_output": str(tmp_out),
+                                "temp_eeprom": str(tmp_eeprom) if tmp_eeprom else "",
+                                "mcu_type": mcu_type,
+                            },
+                        })
+                        return
+                    resolved_port = str(t_res["port"])
+                    if t_res.get("warning"):
+                        touch_warnings.append(str(t_res["warning"]))
 
                 security_res = None
                 if check_sec:
@@ -167,6 +194,7 @@ class PipelineWorker(QThread):
                         programmer=programmer,
                         baudrate=baudrate,
                         include_fuses=True,
+                        resolved_port=resolved_port,
                     )
 
                 dump_res = hw.dump_flash(
@@ -175,14 +203,56 @@ class PipelineWorker(QThread):
                     mcu_type=mcu_type,
                     programmer=programmer,
                     baudrate=baudrate,
+                    resolved_port=resolved_port,
                 )
+
+                eeprom_res = None
+                if dump_res.get("success") and dump_eeprom_flag and tmp_eeprom is not None:
+                    self.progress.emit("Чтение EEPROM через avrdude...")
+                    eeprom_res = hw.dump_eeprom(
+                        port=port,
+                        output_path=tmp_eeprom,
+                        mcu_type=mcu_type,
+                        programmer=programmer,
+                        baudrate=baudrate,
+                        resolved_port=resolved_port,
+                    )
+
                 self.result_ready.emit({
                     "type": "dump_mcu",
                     "result": {
                         "dump": dump_res,
                         "security": security_res,
+                        "eeprom": eeprom_res,
+                        "touch_warnings": touch_warnings,
                         "temp_output": str(tmp_out),
+                        "temp_eeprom": str(tmp_eeprom) if tmp_eeprom else "",
                         "mcu_type": mcu_type,
+                        "board_id": self.kwargs.get("board_id"),
+                        "f_cpu": self.kwargs.get("f_cpu"),
+                    },
+                })
+
+            elif self.action_name == "flash_mcu":
+                hw = self.kwargs["hardware"]
+                res = hw.flash_firmware(
+                    port=self.kwargs["port"],
+                    firmware_path=self.kwargs["firmware_path"],
+                    mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
+                    programmer=self.kwargs.get("programmer", "arduino"),
+                    baudrate=int(self.kwargs.get("baudrate", 115200)),
+                    verify=bool(self.kwargs.get("verify", True)),
+                    disable_auto_erase=self.kwargs.get("disable_auto_erase"),
+                    bootloader_size=self.kwargs.get("bootloader_size"),
+                    allow_bootloader_overwrite=bool(self.kwargs.get("allow_bootloader_overwrite", False)),
+                    touch_1200_bps=bool(self.kwargs.get("touch_1200_bps", False)),
+                )
+                self.result_ready.emit({
+                    "type": "flash_mcu",
+                    "result": {
+                        "flash": res,
+                        "mcu_type": self.kwargs.get("mcu_type", "atmega328p"),
+                        "firmware_name": Path(self.kwargs["firmware_path"]).name,
                     },
                 })
 
@@ -204,6 +274,8 @@ class MainWindow(QMainWindow):
         saved_mcu = str(config.get("default_mcu", "atmega328p"))
         self.current_mcu: str = saved_mcu if saved_mcu in MCU_PROFILES else "atmega328p"
         prof = get_mcu_profile(self.current_mcu) or {}
+        self.current_board_id: str | None = None
+        self.current_f_cpu: int = int(prof.get("f_cpu", 16_000_000))
         self.analysis_db = AnalysisDB(
             mcu_type=self.current_mcu,
             architecture=str(prof.get("architecture", "avr")),
@@ -308,6 +380,7 @@ class MainWindow(QMainWindow):
         self.act_m_open_proj = self.file_menu.addAction(tr("btn_open_project"), self.action_open_project)
         self.act_m_open_hex = self.file_menu.addAction(tr("btn_open_hex"), self.action_open_hex)
         self.act_m_dump = self.file_menu.addAction(tr("btn_dump_mcu"), self.action_dump_mcu)
+        self.act_m_flash = self.file_menu.addAction(tr("btn_flash_mcu"), self.action_flash_mcu)
         self.file_menu.addSeparator()
         self.act_m_exit = self.file_menu.addAction(tr("menu_exit"), self.close)
 
@@ -328,6 +401,7 @@ class MainWindow(QMainWindow):
 
         self._pipeline_actions.extend([
             self.act_m_dump,
+            self.act_m_flash,
             self.act_m_disasm,
             self.act_m_reasm,
             self.act_m_ai,
@@ -422,6 +496,7 @@ class MainWindow(QMainWindow):
         self.act_t_open_proj = toolbar.addAction(tr("btn_open_project"), self.action_open_project)
         self.act_t_open_hex = toolbar.addAction(tr("btn_open_hex"), self.action_open_hex)
         self.act_t_dump = toolbar.addAction(tr("btn_dump_mcu"), self.action_dump_mcu)
+        self.act_t_flash = toolbar.addAction(tr("btn_flash_mcu"), self.action_flash_mcu)
         toolbar.addSeparator()
 
         self.mcu_selector = QComboBox()
@@ -444,6 +519,7 @@ class MainWindow(QMainWindow):
         self.act_t_verify_io = toolbar.addAction(tr("btn_verify_io"), self.action_verify_io)
         self._pipeline_actions.extend([
             self.act_t_dump,
+            self.act_t_flash,
             self.act_t_disasm,
             self.act_t_reasm,
             self.act_t_ai,
@@ -484,8 +560,10 @@ class MainWindow(QMainWindow):
     def _update_backend_status_label(self) -> None:
         state = "OK" if self._backend_ready else "нет утилит"
         mode = "RT" if self.backend.supports_assembly else "RO"
+        prof = get_mcu_profile(self.current_mcu) or {}
+        freq_txt = f" @ {self.current_f_cpu // 1_000_000} MHz" if (prof.get("architecture") == "avr" and self.current_f_cpu >= 1_000_000) else ""
         self.lbl_backend_status.setText(
-            f"MCU: {self.current_mcu} | Backend: {self.backend.backend_id} [{mode}] ({state})"
+            f"MCU: {self.current_mcu}{freq_txt} | Backend: {self.backend.backend_id} [{mode}] ({state})"
         )
         if not self._backend_ready and self._backend_missing:
             self.lbl_backend_status.setToolTip("Отсутствуют: " + ", ".join(self._backend_missing))
@@ -498,6 +576,8 @@ class MainWindow(QMainWindow):
             return
         self.current_mcu = new_mcu
         prof = get_mcu_profile(new_mcu) or {}
+        self.current_board_id = None
+        self.current_f_cpu = int(prof.get("f_cpu", 16_000_000))
         self.analysis_db.mcu_type = new_mcu
         self.analysis_db.architecture = str(prof.get("architecture", "unknown"))
         self._select_backend()
@@ -668,6 +748,7 @@ class MainWindow(QMainWindow):
         self.act_m_open_proj.setText(tr("btn_open_project"))
         self.act_m_open_hex.setText(tr("btn_open_hex"))
         self.act_m_dump.setText(tr("btn_dump_mcu"))
+        self.act_m_flash.setText(tr("btn_flash_mcu"))
         self.act_m_exit.setText(tr("menu_exit"))
 
         self.edit_menu.setTitle(tr("menu_edit"))
@@ -688,6 +769,7 @@ class MainWindow(QMainWindow):
         self.act_t_open_proj.setText(tr("btn_open_project"))
         self.act_t_open_hex.setText(tr("btn_open_hex"))
         self.act_t_dump.setText(tr("btn_dump_mcu"))
+        self.act_t_flash.setText(tr("btn_flash_mcu"))
         self.act_t_disasm.setText(tr("btn_disasm_verify"))
         self.act_t_reasm.setText(tr("btn_reasm_verify"))
         self.act_t_ai.setText(tr("btn_ai_reconstruct"))
@@ -786,6 +868,9 @@ class MainWindow(QMainWindow):
                 def_mcu = str(config.get("default_mcu", "atmega328p"))
                 if def_mcu in MCU_PROFILES:
                     self.current_mcu = def_mcu
+                    self.current_board_id = None
+                    prof = get_mcu_profile(def_mcu) or {}
+                    self.current_f_cpu = int(prof.get("f_cpu", 16_000_000))
                     self._set_mcu_selector(def_mcu)
                     self._select_backend()
 
@@ -808,7 +893,9 @@ class MainWindow(QMainWindow):
             return
         try:
             mcu = self.current_mcu or str(config.get("default_mcu", "atmega328p"))
-            self.current_project_dir = self.pm.create_project(name, mcu)
+            self.current_project_dir = self.pm.create_project(
+                name, mcu, board_id=self.current_board_id, f_cpu=self.current_f_cpu
+            )
             self.current_mcu = mcu
         except (ValueError, FileExistsError, OSError) as exc:
             QMessageBox.warning(self, "Не удалось создать проект", str(exc))
@@ -851,6 +938,9 @@ class MainWindow(QMainWindow):
             self.current_mcu = proj_mcu
             self._set_mcu_selector(proj_mcu)
         prof = get_mcu_profile(self.current_mcu) or {}
+        self.current_board_id = meta.get("board_id")
+        saved_fcpu = meta.get("f_cpu")
+        self.current_f_cpu = int(saved_fcpu) if saved_fcpu else int(prof.get("f_cpu", 16_000_000))
         self.analysis_db = self.pm.load_analysis_db(
             default_mcu=self.current_mcu,
             default_arch=str(prof.get("architecture", "unknown")),
@@ -942,6 +1032,7 @@ class MainWindow(QMainWindow):
             self,
             default_mcu=self.current_mcu,
             avrdude_found=self.toolchain.avrdude is not None,
+            default_board=self.current_board_id,
         )
         if not dlg.exec():
             return
@@ -951,11 +1042,68 @@ class MainWindow(QMainWindow):
         os.close(fd)
         Path(raw_tmp).unlink(missing_ok=True)
 
+        raw_tmp_eeprom = ""
+        if params.get("dump_eeprom"):
+            fd_e, raw_tmp_eeprom = tempfile.mkstemp(prefix="mcu_eeprom_", suffix=".hex")
+            os.close(fd_e)
+            Path(raw_tmp_eeprom).unlink(missing_ok=True)
+
         self._start_worker(
             "dump_mcu",
             tr("status_dump_progress"),
             hardware=self.hardware,
             temp_output=raw_tmp,
+            temp_eeprom=raw_tmp_eeprom,
+            **params,
+        )
+
+    def action_flash_mcu(self):
+        prof = get_mcu_profile(self.current_mcu) or {}
+        if prof.get("architecture") != "avr":
+            QMessageBox.information(
+                self,
+                "Только для AVR",
+                f"Прошивка через avrdude поддерживается только для AVR (сейчас выбран {self.current_mcu}).",
+            )
+            return
+
+        if self.dock_terminal.serial_client.is_connected:
+            QMessageBox.warning(
+                self,
+                "Порт занят",
+                "Отключите Serial-терминал перед прошивкой, чтобы освободить COM-порт.",
+            )
+            return
+
+        candidates: list[tuple[str, Path]] = []
+        if self.current_project_dir:
+            rec_hex = self.current_project_dir / "reconstructed_src" / "reconstructed.hex"
+            if rec_hex.is_file():
+                candidates.append(("Скомпилированный C++", rec_hex))
+            for ext in (".hex", ".ihex", ".ihx", ".bin"):
+                reasm = self.current_project_dir / "disasm" / f"reasm{ext}"
+                if reasm.is_file():
+                    candidates.append(("Пересобранный ASM", reasm))
+                    break
+            orig = self.pm.get_original_firmware_path()
+            if orig is not None and orig.is_file():
+                candidates.append(("Оригинал из backup (откат)", orig))
+
+        dlg = FlashMcuDialog(
+            self,
+            default_mcu=self.current_mcu,
+            default_board=self.current_board_id,
+            avrdude_found=self.toolchain.avrdude is not None,
+            candidates=candidates,
+        )
+        if not dlg.exec():
+            return
+
+        params = dlg.get_params()
+        self._start_worker(
+            "flash_mcu",
+            tr("status_flash_progress"),
+            hardware=self.hardware,
             **params,
         )
 
@@ -1155,6 +1303,7 @@ class MainWindow(QMainWindow):
             cpp_code=code,
             output_hex=out_hex,
             mcu_type=self.current_mcu,
+            f_cpu=self.current_f_cpu,
         )
 
     def action_verify_io(self):
@@ -1291,13 +1440,33 @@ class MainWindow(QMainWindow):
 
         elif w_type == "dump_mcu":
             tmp_path = Path(res["temp_output"]) if res.get("temp_output") else None
+            tmp_eeprom = Path(res["temp_eeprom"]) if res.get("temp_eeprom") else None
             dump_res = res.get("dump") or {}
             sec_res = res.get("security")
+            eeprom_res = res.get("eeprom")
+            touch_warnings = list(res.get("touch_warnings") or [])
             try:
                 if dump_res.get("success") and tmp_path and tmp_path.is_file():
                     saved_path, sha256 = self.pm.save_original_firmware(tmp_path)
                     self.current_mcu = str(res.get("mcu_type", self.current_mcu))
                     self._set_mcu_selector(self.current_mcu)
+                    if res.get("board_id"):
+                        bid = str(res["board_id"])
+                        self.current_board_id = None if bid == "custom_avr" else bid
+                    if res.get("f_cpu"):
+                        self.current_f_cpu = int(res["f_cpu"])
+                    else:
+                        prof = get_mcu_profile(self.current_mcu) or {}
+                        self.current_f_cpu = int(prof.get("f_cpu", self.current_f_cpu))
+                    try:
+                        self.pm.update_board_settings(
+                            mcu_type=self.current_mcu,
+                            board_id=self.current_board_id,
+                            f_cpu=self.current_f_cpu,
+                        )
+                    except Exception:
+                        pass
+                    self._update_backend_status_label()
                     self.analysis_db.firmware_sha256 = sha256
                     self._persist_analysis_db()
                     self.disasm_meta = None
@@ -1314,6 +1483,15 @@ class MainWindow(QMainWindow):
                             lines.append(f"⚠ {w}")
                     elif isinstance(sec_res, dict) and sec_res.get("error"):
                         lines.append(f"⚠ Lock/Fuse: {sec_res['error']}")
+                    if isinstance(eeprom_res, dict):
+                        if eeprom_res.get("success") and tmp_eeprom and tmp_eeprom.is_file():
+                            ee_saved, ee_sha = self.pm.save_eeprom_dump(tmp_eeprom)
+                            ee_note = "пуста (всё 0xFF)" if eeprom_res.get("is_all_ff") else f"занято {eeprom_res.get('used_bytes')} / {eeprom_res.get('total_bytes')} Б"
+                            lines.append(f"EEPROM: сохранена в {ee_saved.name} ({ee_note}), SHA-256: {ee_sha[:16]}...")
+                        elif eeprom_res.get("error"):
+                            lines.append(f"⚠ EEPROM: {eeprom_res['error']}")
+                    for w in touch_warnings + list(dump_res.get("warnings") or []):
+                        lines.append(f"⚠ {w}")
                     self.statusBar().showMessage(f"Дамп считан и заблокирован: {saved_path.name}")
                     QMessageBox.information(self, "Dump OK", "\n\n".join(lines))
                 else:
@@ -1324,16 +1502,37 @@ class MainWindow(QMainWindow):
                             err += f"\n\nLock-биты: {sinfo.get('description')}"
                         for w in sec_res.get("warnings") or []:
                             err += f"\n⚠ {w}"
+                    for w in touch_warnings:
+                        err += f"\n⚠ {w}"
                     self.statusBar().showMessage("Ошибка чтения прошивки с платы.")
                     QMessageBox.critical(self, "Ошибка чтения МК", err)
             except Exception as exc:
                 QMessageBox.critical(self, "Ошибка сохранения дампа", str(exc))
             finally:
-                if tmp_path is not None:
-                    try:
-                        tmp_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                for tp in (tmp_path, tmp_eeprom):
+                    if tp is not None:
+                        try:
+                            tp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+
+        elif w_type == "flash_mcu":
+            f_res = res.get("flash") or {}
+            fname = str(res.get("firmware_name") or "firmware")
+            mcu = str(res.get("mcu_type") or self.current_mcu)
+            if f_res.get("success"):
+                ver_txt = "и верифицирована" if f_res.get("verified") else "(без верификации)"
+                lines = [
+                    f"Прошивка «{fname}» успешно записана {ver_txt} в {mcu}!",
+                    f"Записано байт: {f_res.get('bytes_written', 0)} · порт: {f_res.get('resolved_port')}",
+                ]
+                for w in f_res.get("warnings") or []:
+                    lines.append(f"⚠ {w}")
+                self.statusBar().showMessage(f"Прошивка {fname} записана в {mcu}.")
+                QMessageBox.information(self, "Flash OK", "\n\n".join(lines))
+            else:
+                self.statusBar().showMessage("Ошибка записи прошивки во Flash.")
+                QMessageBox.critical(self, "Ошибка прошивки МК", str(f_res.get("error", "Неизвестная ошибка.")))
 
         elif w_type == "ai_reconstruct":
             annotated = res.get("annotated_functions") or []

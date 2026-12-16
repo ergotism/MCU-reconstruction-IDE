@@ -10,16 +10,17 @@ while _root.parent != _root:
         break
     _root = _root.parent
 
+from PySide6.QtGui import QIntValidator
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
     QHBoxLayout, QLineEdit, QMessageBox, QPushButton, QSpinBox,
     QTabWidget, QVBoxLayout, QWidget,
 )
 from core.config_manager import config
-from core.mcu_profiles import MCU_PROFILES
+from core.mcu_profiles import MAX_BAUDRATE, MCU_PROFILES, MIN_BAUDRATE, STANDARD_BAUDRATES
 from gui.theme_manager import THEMES, normalize_theme_name
 
-BAUDRATES = [9600, 19200, 38400, 57600, 115200, 230400, 500000, 1000000]
+BAUDRATES = list(STANDARD_BAUDRATES)
 
 
 class SettingsDialog(QDialog):
@@ -168,14 +169,17 @@ class SettingsDialog(QDialog):
         tools_lay.addRow("MCU по умолчанию:", self.mcu_combo)
 
         self.baud_combo = QComboBox()
+        self.baud_combo.setEditable(True)
+        self.baud_combo.setValidator(QIntValidator(MIN_BAUDRATE, MAX_BAUDRATE, self.baud_combo))
+        self.baud_combo.setToolTip(f"Скорость UART ({MIN_BAUDRATE}..{MAX_BAUDRATE} бод)")
         for b in BAUDRATES:
             self.baud_combo.addItem(str(b), b)
         saved_baud = int(config.get("default_baudrate", 115200))
         baud_idx = self.baud_combo.findData(saved_baud)
-        if baud_idx < 0:
-            self.baud_combo.addItem(str(saved_baud), saved_baud)
-            baud_idx = self.baud_combo.count() - 1
-        self.baud_combo.setCurrentIndex(baud_idx)
+        if baud_idx >= 0:
+            self.baud_combo.setCurrentIndex(baud_idx)
+        else:
+            self.baud_combo.setEditText(str(saved_baud))
         tools_lay.addRow("Baudrate по умолчанию:", self.baud_combo)
 
         tabs.addTab(tools_tab, "Тулчейн и железо")
@@ -224,6 +228,15 @@ class SettingsDialog(QDialog):
         if f:
             line_edit.setText(f)
 
+    def _selected_baudrate(self) -> int:
+        raw = self.baud_combo.currentText().strip()
+        try:
+            val = int(raw)
+        except ValueError:
+            data = self.baud_combo.currentData()
+            val = int(data) if data is not None else 115200
+        return max(MIN_BAUDRATE, min(MAX_BAUDRATE, val))
+
     def save_and_close(self):
         ok = config.update({
             "local_only": self.local_only_chk.isChecked(),
@@ -245,7 +258,7 @@ class SettingsDialog(QDialog):
             "custom_ghidra_dir": self.ghidra_dir.text().strip(),
             "preferred_backend": self.backend_combo.currentData(),
             "default_mcu": self.mcu_combo.currentData(),
-            "default_baudrate": int(self.baud_combo.currentData()),
+            "default_baudrate": self._selected_baudrate(),
             "language": self.lang_combo.currentData(),
             "theme": self.theme_combo.currentData(),
         })

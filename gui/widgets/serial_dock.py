@@ -20,15 +20,19 @@ from PySide6.QtWidgets import (
     QLabel, QLineEdit, QPushButton, QTextEdit, QVBoxLayout, QWidget,
 )
 
+from PySide6.QtGui import QIntValidator
 from core.config_manager import config
 from core.i18n import tr
+from core.mcu_profiles import (
+    MAX_BAUDRATE,
+    MIN_BAUDRATE,
+    STANDARD_BAUDRATES as _CORE_BAUDRATES,
+)
 from core.terminal.serial_client import SerialClient, SerialConfig
 from gui.theme_manager import get_editor_palette
 
 
-STANDARD_BAUDRATES = [
-    "9600", "19200", "38400", "57600", "115200", "230400", "500000", "1000000",
-]
+STANDARD_BAUDRATES = [str(b) for b in _CORE_BAUDRATES]
 
 
 class SerialDockWidget(QDockWidget):
@@ -69,6 +73,10 @@ class SerialDockWidget(QDockWidget):
         self.refresh_btn.clicked.connect(self.refresh_ports)
 
         self.baud_combo = QComboBox()
+        self.baud_combo.setEditable(True)
+        self.baud_combo.setValidator(QIntValidator(MIN_BAUDRATE, MAX_BAUDRATE, self.baud_combo))
+        self.baud_combo.setToolTip(f"Скорость UART ({MIN_BAUDRATE}..{MAX_BAUDRATE} бод)")
+        self.baud_combo.setMinimumWidth(90)
         for baud in STANDARD_BAUDRATES:
             self.baud_combo.addItem(baud)
         default_baud = str(config.get("default_baudrate", 115200))
@@ -166,7 +174,16 @@ class SerialDockWidget(QDockWidget):
             if not port:
                 self._append_log("[ERROR] No port selected.\n", color=self._pal["term_err"])
                 return
-            baud = int(self.baud_combo.currentText())
+            try:
+                baud = int(self.baud_combo.currentText().strip())
+                if not (MIN_BAUDRATE <= baud <= MAX_BAUDRATE):
+                    raise ValueError
+            except ValueError:
+                self._append_log(
+                    f"[ERROR] Baudrate must be between {MIN_BAUDRATE} and {MAX_BAUDRATE}.\n",
+                    color=self._pal["term_err"],
+                )
+                return
             cfg = SerialConfig(port=port, baudrate=baud)
             success, err = self.serial_client.open_port(cfg)
             if success:

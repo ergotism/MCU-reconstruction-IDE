@@ -92,7 +92,7 @@ class CppCompiler:
         cpp_code: str,
         output_hex: Path,
         mcu_type: str = "atmega328p",
-        f_cpu: int = 16000000,
+        f_cpu: int | None = None,
     ) -> dict:
         safety_err = check_cpp_safety(cpp_code)
         if safety_err:
@@ -105,6 +105,9 @@ class CppCompiler:
         profile = MCU_PROFILES.get(mcu_type, {})
         # Используем gcc_mcu (atmega328p), а не avrdude_part (m328p)
         gcc_mcu_name = profile.get("gcc_mcu", mcu_type)
+        effective_f_cpu = int(profile.get("f_cpu", 16_000_000) if f_cpu is None else f_cpu)
+        if effective_f_cpu <= 0:
+            return {"success": False, "error": f"Некорректная частота F_CPU: {effective_f_cpu}."}
 
         output_hex = Path(output_hex).resolve()
         output_hex.parent.mkdir(parents=True, exist_ok=True)
@@ -119,7 +122,7 @@ class CppCompiler:
             cmd_compile = [
                 str(compiler),
                 f"-mmcu={gcc_mcu_name}",
-                f"-DF_CPU={int(f_cpu)}UL",
+                f"-DF_CPU={effective_f_cpu}UL",
                 "-Os",
                 "-Wall",
                 "-std=c++14",

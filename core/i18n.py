@@ -92,6 +92,12 @@ TRANSLATIONS = {
         "ai_tab_git": "Git",
         "btn_save_asm": "Сохранить ASM",
         "btn_save_cpp": "Сохранить C++",
+        "btn_flash_mcu": "Прошить МК",
+        "flash_dialog_title": "Прошить микроконтроллер AVR (avrdude)",
+        "flash_start": "Записать во Flash",
+        "status_flash_progress": "Запись прошивки во Flash через avrdude...",
+        "dump_eeprom_chk": "Также считать EEPROM (если поддерживается)",
+        "dump_touch_1200_chk": "Сброс 1200 bps перед связью (Leonardo / Micro / Nano Every)",
     },
     "en": {
         "app_title": "MCU Reverse & Verification IDE — Firmware Reconstruction & Audit",
@@ -172,6 +178,12 @@ TRANSLATIONS = {
         "ai_tab_git": "Git",
         "btn_save_asm": "Save ASM",
         "btn_save_cpp": "Save C++",
+        "btn_flash_mcu": "Flash Board",
+        "flash_dialog_title": "Flash AVR Microcontroller (avrdude)",
+        "flash_start": "Write Flash",
+        "status_flash_progress": "Flashing firmware to MCU via avrdude...",
+        "dump_eeprom_chk": "Also read EEPROM (if available)",
+        "dump_touch_1200_chk": "1200-bps reset touch first (Leonardo / Micro / Nano Every)",
     },
 }
 
