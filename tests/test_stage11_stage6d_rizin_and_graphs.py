@@ -59,18 +59,19 @@ sub_0040:
 """
 
 
-def _make_fake_rizin(tmp_path: Path, *, with_ghidra: bool = True) -> Path:
-    """Создаёт исполняемый Python-stub, имитирующий CLI `rizin`."""
-    script = tmp_path / "rizin"
+def _make_fake_rizin(tmp_path: Path, *, with_ghidra: bool = True, bin_name: str = "rizin") -> Path:
+    """Создаёт исполняемый Python-stub, имитирующий CLI `rizin` 0.9+ (или `r2`)."""
+    script = tmp_path / bin_name
     log_file = tmp_path / "rizin_args.log"
     ghidra_line = "ghidra   Ghidra decompiler" if with_ghidra else ""
     body = f"""#!{sys.executable}
-import json, sys
+import json, os, sys
 args = sys.argv[1:]
+sl = os.environ.get("SLEIGHHOME", "")
 with open({str(log_file)!r}, "a", encoding="utf-8") as f:
-    f.write(" ".join(args) + "\\n")
+    f.write(f"SLEIGHHOME={{sl}} | " + " ".join(args) + "\\n")
 if "-v" in args:
-    print("rizin 0.8.1 @ linux-x86-64")
+    print("rizin 0.9.1 @ linux-x86-64" if {bin_name!r} == "rizin" else "radare2 5.9.0")
     sys.exit(0)
 cmd = ""
 if "-c" in args:
@@ -81,12 +82,35 @@ if cmd.strip() == "Lc":
     print("Plugins:\\n{ghidra_line}")
     sys.exit(0)
 
+seek = 0
 parts = [p.strip() for p in cmd.split(";") if p.strip()]
 for p in parts:
-    if p.startswith("?e "):
+    if p.startswith("s "):
+        try:
+            seek = int(p[2:].strip(), 0)
+        except ValueError:
+            pass
+    elif p.startswith("echo "):
+        print(p[5:].strip())
+    elif p.startswith("?e "):
+        if {bin_name!r} == "rizin":
+            sys.stderr.write("ERROR: core: Error while parsing command\\n")
+            sys.exit(0)
         print(p[3:].strip())
     elif p == "pdg":
-        print("int read_sensor(void) {{ return PORTB; }}")
+        if seek < 0x20:
+            sys.stderr.write("Ghidra Decompiler Error: No function in Scope\\n")
+        else:
+            print("int read_sensor(void) {{ return PORTB; }}")
+    elif p.startswith("agf json"):
+        print(json.dumps({{
+            "nodes": [
+                {{"id": 0, "title": "0x10", "offset": 0x10, "out_nodes": [2, 1], "body": "  ; CALL XREF\\nfcn.00000010();\\nldi r24, 1\\nbreq 0x20\\n"}},
+                {{"id": 1, "title": "0x1a", "offset": 0x1a, "out_nodes": [3], "body": "call 0x40\\n"}},
+                {{"id": 2, "title": "0x20", "offset": 0x20, "out_nodes": [3], "body": "nop\\n"}},
+                {{"id": 3, "title": "0x22", "offset": 0x22, "out_nodes": [0], "body": "rjmp 0x10\\nret\\n"}},
+            ],
+        }}))
     elif p.startswith("agfj"):
         print(json.dumps([{{
             "name": "main",
@@ -100,11 +124,11 @@ for p in parts:
         }}]))
     elif p == "aflj":
         print(json.dumps([
-            {{"offset": 0x10, "name": "sym.main_app", "size": 22, "signature": "void main_app(void)"}},
-            {{"offset": 0x28, "name": "sym.read_sensor", "size": 4, "signature": "uint8_t read_sensor(void)"}},
+            {{"offset": 0x10, "name": "sym.main_app", "size": 22, "signature": "void main_app(void)", "callrefs": [{{"from": 0x12, "to": 0x28, "type": "CALL"}}]}},
+            {{"offset": 0x28, "name": "sym.read_sensor", "size": 4, "signature": "uint8_t read_sensor(void)", "codexrefs": [{{"from": 0x12, "to": 0x28, "type": "CALL"}}]}},
             {{"offset": 0x40, "name": "fcn.00000040", "size": 4}},
         ]))
-    elif p == "axj":
+    elif p in ("axlj", "axj"):
         print(json.dumps([
             {{"from": 0x12, "to": 0x28, "type": "CALL", "opcode": "call 0x28"}},
             {{"from": 0x1a, "to": 0x40, "type": "CALL", "opcode": "call 0x40"}},
@@ -112,7 +136,7 @@ for p in parts:
             {{"from": 0x40, "to": 0x0100, "type": "STRN"}},
             {{"from": 0x42, "to": 0x0108, "type": "WRITE"}},
         ]))
-    elif p.startswith("afvj @ "):
+    elif p.startswith(("afvlj @ ", "afvj @ ")):
         addr = int(p.split("@", 1)[1].strip(), 0)
         if addr == 0x10:
             print(json.dumps({{
@@ -123,7 +147,10 @@ for p in parts:
             print(json.dumps([{{"name": "raw_val", "type": "uint8_t", "kind": "reg"}}]))
     elif p.startswith("pdg @ "):
         addr = int(p.split("@", 1)[1].strip(), 0)
-        print("/* decompiled 0x%04X */\\nvoid fn_%04x(void) {{}}" % (addr, addr))
+        if addr < 0x20:
+            sys.stderr.write("Ghidra Decompiler Error: No function in Scope\\n")
+        else:
+            print("/* decompiled 0x%04X */\\nvoid fn_%04x(void) {{}}" % (addr, addr))
 """
     script.write_text(body, encoding="utf-8")
     script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -155,7 +182,7 @@ def test_rizin_backend_analyze_decompile_cfg(tmp_path: Path):
     fw = tmp_path / "fw.bin"
     fw.write_bytes(b"\x00\x00" * 64)
 
-    # Создаём рядом lib/rizin/plugins/rz_ghidra_sleigh — проверяем автопроброс ghidra.sleighhome
+    # Создаём рядом lib/rizin/plugins/rz_ghidra_sleigh — проверяем автопроброс SLEIGHHOME через env
     sleigh = tmp_path / "lib" / "rizin" / "plugins" / "rz_ghidra_sleigh"
     sleigh.mkdir(parents=True)
 
@@ -167,27 +194,78 @@ def test_rizin_backend_analyze_decompile_cfg(tmp_path: Path):
     assert dec["address_hex"] == "0x0028"
     assert "read_sensor" in dec["code"]
 
+    # Ошибка rz-ghidra в stderr (при пустом stdout) + подсказка для таблицы векторов
+    dec_vec = rz.decompile_function(fw, 0x08, mcu_type="atmega328p")
+    assert dec_vec["success"] is False
+    assert "No function in Scope" in dec_vec["error"]
+    assert "векторов" in dec_vec["error"]
+
+    # Rizin 0.9+ `agf json` возвращает {"nodes": [...]}
     cfg = rz.get_function_cfg(fw, 0x10, mcu_type="atmega328p")
     assert cfg["success"] is True, cfg
-    assert len(cfg["cfg"]["blocks"]) == 4
+    assert len(cfg["cfg"]["nodes"]) == 4
+    gd_09 = build_cfg_from_rizin(cfg["cfg"])
+    assert len(gd_09.nodes) == 4
+    assert any(e.kind == "true" and gd_09.nodes[e.dst].address_hex == "0x0020" for e in gd_09.edges)
+    assert any(e.kind == "false" and gd_09.nodes[e.dst].address_hex == "0x001A" for e in gd_09.edges)
+    assert any(e.is_back_edge for e in gd_09.edges)
+    # Служебные заголовки `; CALL XREF` и `fcn.00000010();` очищены
+    assert all(not ln.startswith(";") for ln in gd_09.nodes["bb_0"].body_lines)
 
     res = rz.analyze_firmware(fw, mcu_type="atmega328p", include_decompile=True)
     assert res["success"] is True, res
     assert res["has_ghidra"] is True
     assert len(res["functions"]) == 3
-    assert len(res["xrefs"]) == 5
+    assert len(res["xrefs"]) == 5  # дубль 0x12->0x28 из callrefs не добавлен
     assert 0x10 in res["vars"]
     assert 0x28 in res["vars"]
+    assert 0x10 not in res["decompiled"]  # пропущена (No function in Scope)
     assert 0x28 in res["decompiled"]
+    assert any("No function in Scope" in w for w in res["warnings"])
 
     log_txt = (tmp_path / "rizin_args.log").read_text(encoding="utf-8")
     assert "cfg.sandbox=true" in log_txt
     assert "cfg.bigendian" not in log_txt
-    assert f"ghidra.sleighhome={sleigh.resolve().as_posix()}" in log_txt
+    assert "ghidra.sleighhome=" not in log_txt
+    assert f"SLEIGHHOME={sleigh.resolve()}" in log_txt
+    assert " -n -m 0x0 " in log_txt
+    assert "echo __MCU_RZ_XREFS__; axlj" in log_txt
+    assert "afvlj @ 0x10" in log_txt
+    assert "agf json @ 0x10" in log_txt
+    assert "?e " not in log_txt
     assert "-c Lc --" in log_txt
     assert "scr.interactive=false" in log_txt
     assert "-N" in log_txt
     assert "-q" in log_txt
+
+    # Проверка обратной совместимости с Radare2 (`r2`)
+    r2_dir = tmp_path / "r2bin"
+    r2_dir.mkdir()
+    stub_r2 = _make_fake_rizin(r2_dir, with_ghidra=False, bin_name="r2")
+    r2 = RizinBackend(custom_rizin_path=str(stub_r2))
+    cfg_r2 = r2.get_function_cfg(fw, 0x10, mcu_type="mpc5554_ecu")
+    assert cfg_r2["success"] is True and len(cfg_r2["cfg"]["blocks"]) == 4
+    r2_log = (r2_dir / "rizin_args.log").read_text(encoding="utf-8")
+    assert "agfj @ 0x10" in r2_log
+    assert "cfg.bigendian=true" in r2_log
+
+    # Проверка импорта Rizin 0.9 `callrefs`/`codexrefs` (from/to) -> call graph edge + from_func
+    db09 = AnalysisDB()
+    apply_rizin_analysis(db09, {
+        "success": True,
+        "functions": [
+            {"offset": 0, "name": "fcn.00000000", "size": 8, "minbound": 0, "maxbound": 8,
+             "callrefs": [{"from": 2, "to": 8, "type": "CALL"}]},
+            {"offset": 8, "name": "fcn.00000008", "size": 10, "minbound": 8, "maxbound": 18,
+             "codexrefs": [{"from": 2, "to": 8, "type": "CALL"}]},
+        ],
+        "xrefs": [{"from": 2, "to": 8, "type": "CALL"}],
+    })
+    assert "0x0008" in db09.functions["0x0000"].callees
+    assert "0x0000" in db09.functions["0x0008"].callers
+    assert db09.get_xrefs("0x0008")[0]["from_func"] == "fcn_00000000"
+    cg09 = build_call_graph(db09)
+    assert any(e.src == "0x0000" and e.dst == "0x0008" for e in cg09.edges)
 
     # Без rz-ghidra — предупреждение, но анализ функций/xrefs успешен
     ng_dir = tmp_path / "ng"

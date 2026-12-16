@@ -22,12 +22,16 @@
 from __future__ import annotations
 
 import argparse
+import os
+import re
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Optional
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 HERE = Path(__file__).resolve().parent
 _found_root = False
@@ -72,6 +76,14 @@ def _decode(data) -> str:
     return str(data).strip()
 
 
+def _clean(text: str) -> str:
+    if not text:
+        return ""
+    s = _ANSI_RE.sub("", text)
+    s = s.replace("\r", "\n")
+    return "".join(ch if (ch >= " " or ch in "\n\t") else f"\\x{ord(ch):02x}" for ch in s)
+
+
 def _run_raw(
     exe: str,
     args: list[str],
@@ -79,9 +91,15 @@ def _run_raw(
     timeout: int = 12,
     no_window: bool = True,
     devnull_stdin: bool = True,
+    env_extra: Optional[dict[str, str]] = None,
 ) -> tuple[Optional[int], str, str, float, bool]:
     flags = (0x08000000 if (sys.platform == "win32" and no_window) else 0)
     stdin_arg = subprocess.DEVNULL if devnull_stdin else None
+    env = dict(os.environ)
+    env["RZ_LOGCOLORS"] = "0"
+    env["NO_COLOR"] = "1"
+    if env_extra:
+        env.update(env_extra)
     t0 = time.monotonic()
     try:
         proc = subprocess.run(
@@ -93,18 +111,19 @@ def _run_raw(
             errors="replace",
             creationflags=flags,
             timeout=timeout,
+            env=env,
         )
-        return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip(), time.monotonic() - t0, False
+        return proc.returncode, _clean(proc.stdout or "").strip(), _clean(proc.stderr or "").strip(), time.monotonic() - t0, False
     except subprocess.TimeoutExpired as exc:
-        return None, _decode(exc.stdout), _decode(exc.stderr), time.monotonic() - t0, True
+        return None, _clean(_decode(exc.stdout)).strip(), _clean(_decode(exc.stderr)).strip(), time.monotonic() - t0, True
     except Exception as exc:
         return None, "", str(exc), time.monotonic() - t0, False
 
 
-def _preview(text: str, limit: int = 160) -> str:
+def _preview(text: str, limit: int = 220) -> str:
     if not text:
         return ""
-    s = " | ".join(ln.strip() for ln in text.splitlines() if ln.strip())
+    s = " | ".join(ln.strip() for ln in _clean(text).splitlines() if ln.strip())
     return s[:limit] + ("..." if len(s) > limit else "")
 
 
@@ -174,6 +193,73 @@ def _probe_raw_pdg(exe: str, fw_path: Path, addr: int) -> None:
             print(f"      stderr: {_preview(err, 200)}", flush=True)
 
 
+def _probe_rizin09(exe: str, fw_path: Path) -> None:
+    _header("PROBE-2: agf/afvl/axj/echo + pdg (0x100, AVR/ARM/x86/PPC/TriCore)")
+    sleigh = RizinBackend._find_sleigh_home(Path(exe)) if hasattr(RizinBackend, "_find_sleigh_home") else None
+    sl_win = str(sleigh) if sleigh else ""
+    print(f"  sleigh_dir: {sl_win or 'НЕ найден'}", flush=True)
+
+    base = ["-N", "-q", "-e", "scr.interactive=false", "-e", "scr.color=0"]
+    env_sl = {"SLEIGHHOME": sl_win} if sl_win else None
+    fw = str(fw_path)
+
+    with tempfile.TemporaryDirectory(prefix="rz_prb_") as ptd:
+        p = Path(ptd)
+        # AVR функция: subi r24, 0xFD; cpi r24, 0x0A; brlo +2; ldi r24, 0x0A; ret
+        avr_fn = bytes.fromhex("8d 5f 8a 30 08 f0 8a e0 08 95")
+        (p / "avr_fn.bin").write_bytes(avr_fn)
+        (p / "avr_pad.bin").write_bytes(b"\x00" * 0x100 + avr_fn)
+        (p / "arm_t.bin").write_bytes(bytes.fromhex("03 30 70 47"))          # adds r0, #3; bx lr
+        (p / "arm_t_pad.bin").write_bytes(b"\x00" * 0x100 + bytes.fromhex("03 30 70 47"))
+        (p / "arm32.bin").write_bytes(bytes.fromhex("03 00 80 e2 1e ff 2f e1"))  # add r0,r0,#3; bx lr
+        (p / "x86_32.bin").write_bytes(bytes.fromhex("83 c0 03 c3"))         # add eax, 3; ret
+        (p / "x86_16.bin").write_bytes(bytes.fromhex("83 c0 03 c3"))         # add ax, 3; ret
+        (p / "ppc32.bin").write_bytes(bytes.fromhex("38 63 00 03 4e 80 00 20"))  # addi r3,r3,3; blr
+        (p / "tc32.bin").write_bytes(bytes.fromhex("00 90"))                 # ret (TriCore 16-bit)
+
+        cases: list[tuple[str, list[str], Optional[dict[str, str]], int]] = [
+            ("echo __OK__ (solo)", [*base, "-c", "echo __OK__", "--"], None, 200),
+            ("axj (solo, sample)", [*base, "-a", "avr", "-b", "16", "-n", "-m", "0x0", "-c", "aa; aac; axj", fw], None, 500),
+            ("ax? (если axj пуст/ошибка)", [*base, "-c", "ax?", "--"], None, 300),
+            ("afvlj @ 8 (sample)", [*base, "-a", "avr", "-b", "16", "-n", "-m", "0x0", "-c", "s 0; af; s 8; af; afvlj @ 8", fw], None, 500),
+            ("agf json @ 8 (sample)", [*base, "-a", "avr", "-b", "16", "-n", "-m", "0x0", "-c", "s 0; af; s 8; af; agf json @ 8", fw], None, 900),
+            ("aaa; aflj (имена/адреса)", [*base, "-a", "avr", "-b", "16", "-n", "-m", "0x0", "-c", "aaa; aflj", fw], None, 800),
+            ("aa; aac; aflj (имена/адреса)", [*base, "-a", "avr", "-b", "16", "-n", "-m", "0x0", "-c", "aa; aac; aflj", fw], None, 800),
+            ("pdgs (avr + arm + ppc + tricore)", [*base, "-c", "pdgs", "--"], env_sl, 900),
+            ("AVR pdg @ 0x100 (-m 0x100)", [*base, "-e", "cfg.sandbox=true", "-a", "avr", "-b", "16", "-n", "-m", "0x100", "-c", "s 0x100; af; pdg", str(p / "avr_fn.bin")], env_sl, 500),
+            ("AVR pdg @ 0x100 (pad, -m 0x0)", [*base, "-e", "cfg.sandbox=true", "-a", "avr", "-b", "16", "-n", "-m", "0x0", "-c", "s 0x100; af; pdg", str(p / "avr_pad.bin")], env_sl, 500),
+            ("AVR pdg @ 0x100 (bez -n)", [*base, "-a", "avr", "-b", "16", "-m", "0x100", "-c", "s 0x100; af; pdg", str(p / "avr_fn.bin")], env_sl, 400),
+            ("AVR pdg @ 0x100 (afn f + fl)", [*base, "-a", "avr", "-b", "16", "-n", "-m", "0x100", "-c", "s 0x100; af myfn; fl; afc; pdg", str(p / "avr_fn.bin")], env_sl, 400),
+            ("AVR pdg @ 0x100 (lang=extended)", [*base, "-a", "avr", "-b", "16", "-n", "-m", "0x100", "-c", "e ghidra.lang=avr8:LE:16:extended; s 0x100; af; pdg", str(p / "avr_fn.bin")], env_sl, 400),
+            ("ARM Thumb pdg @ 0x08000100", [*base, "-e", "cfg.sandbox=true", "-a", "arm", "-b", "16", "-e", "asm.cpu=cortexm", "-n", "-m", "0x08000100", "-c", "s 0x08000100; af; pdg", str(p / "arm_t.bin")], env_sl, 500),
+            ("ARM Thumb pdg @ 0x100 (pad)", [*base, "-e", "cfg.sandbox=true", "-a", "arm", "-b", "16", "-e", "asm.cpu=cortexm", "-n", "-m", "0x0", "-c", "s 0x100; af; pdg", str(p / "arm_t_pad.bin")], env_sl, 500),
+            ("ARM 32 pdg @ 0x08000100", [*base, "-e", "cfg.sandbox=true", "-a", "arm", "-b", "32", "-n", "-m", "0x08000100", "-c", "s 0x08000100; af; pdg", str(p / "arm32.bin")], env_sl, 500),
+            ("x86-32 pdg @ 0x100", [*base, "-e", "cfg.sandbox=true", "-a", "x86", "-b", "32", "-n", "-m", "0x100", "-c", "s 0x100; af; pdg", str(p / "x86_32.bin")], env_sl, 400),
+            ("x86-16 pdg @ 0x100", [*base, "-e", "cfg.sandbox=true", "-a", "x86", "-b", "16", "-n", "-m", "0x100", "-c", "s 0x100; af; pdg", str(p / "x86_16.bin")], env_sl, 400),
+            ("PPC32 BE pdg @ 0x100", [*base, "-e", "cfg.sandbox=true", "-E", "big", "-a", "ppc", "-b", "32", "-n", "-m", "0x100", "-c", "s 0x100; af; pdg", str(p / "ppc32.bin")], env_sl, 500),
+            ("TriCore pdg @ 0x100", [*base, "-e", "cfg.sandbox=true", "-a", "tricore", "-b", "32", "-n", "-m", "0x100", "-c", "s 0x100; af; pdg", str(p / "tc32.bin")], env_sl, 400),
+        ]
+
+        # Полный список имён core-плагинов (Lc)
+        rc_lc, out_lc, err_lc, dt_lc, _ = _run_raw(exe, [*base, "-c", "Lc", "--"], timeout=8)
+        plug_names = [ln.split(":", 1)[0].strip() for ln in out_lc.splitlines() if ":" in ln]
+        print(f"  [rc={rc_lc} {dt_lc:4.1f}s] Lc плагины ({len(plug_names)}): {', '.join(plug_names)}", flush=True)
+
+        for label, cargs, cenv, lim in cases:
+            if cenv is env_sl and not sl_win:
+                continue
+            rc, out, err, dt, timed_out = _run_raw(exe, cargs, timeout=10, env_extra=cenv)
+            st = "TIMEOUT" if timed_out else f"rc={rc}"
+            if label.startswith("pdgs ") and out:
+                kept = [ln.strip() for ln in out.splitlines() if any(k in ln.lower() for k in ("avr", "arm", "cortex", "powerpc", "tricore"))]
+                out = ", ".join(kept[:30])
+            print(f"  [{st:7s} {dt:4.1f}s] {label}", flush=True)
+            if out:
+                print(f"      out: {_preview(out, lim)}", flush=True)
+            if err:
+                print(f"      err: {_preview(err, 260)}", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Живой тест Rizin + rz-ghidra")
     parser.add_argument("--rizin", type=str, default="", help="Явный путь к rizin.exe / rizin")
@@ -181,6 +267,7 @@ def main() -> int:
     parser.add_argument("--mcu", type=str, default="atmega328p", help="Профиль МК (по умолчанию atmega328p)")
     parser.add_argument("--addr", type=lambda s: int(s, 0), default=0x0008, help="Адрес функции для pdg/agfj (по умолчанию 0x0008)")
     parser.add_argument("--diag", action="store_true", help="Всегда запускать расширенную диагностику режимов запуска")
+    parser.add_argument("--probe", action="store_true", help="Быстрая проверка команд Rizin 0.9.1 / SLEIGHHOME / pdg (AVR, x86, ARM, PPC)")
     args = parser.parse_args()
 
     custom_rz = args.rizin.strip() or (config.get("custom_rizin_path") or None)
@@ -231,6 +318,10 @@ def main() -> int:
         else:
             fw_path = Path(td) / "sample_avr.bin"
             fw_path.write_bytes(SAMPLE_AVR_BIN)
+
+        if args.probe:
+            _probe_rizin09(exe, fw_path)
+            return 0
 
         # Проверяем Lc с '--', scr.interactive=false и DEVNULL
         rc_lc, out_lc, err_lc, dt_lc, to_lc = _run_raw(

@@ -406,46 +406,138 @@ def build_cfg_from_asm(
     return layout_layered_graph(gd, node_w=240, node_h_base=36, h_gap=48, v_gap=56)
 
 
+_RZ_CFG_SKIP_LINE_RE = re.compile(r"^\s*(?:;|(?:fcn|sym|sub|loc)\.[A-Za-z0-9_]+\s*\()")
+_HEX_TOKEN_RE = re.compile(r"\b0x([0-9a-fA-F]+)\b")
+
+
+def _clean_rizin_node_body(body: str) -> List[str]:
+    raw_lines = [ln.strip() for ln in (body or "").splitlines() if ln.strip()]
+    if not raw_lines:
+        return []
+    filtered = [ln for ln in raw_lines if not _RZ_CFG_SKIP_LINE_RE.match(ln)]
+    src_lines = filtered if filtered else raw_lines
+    lines = [ln[:42] for ln in src_lines[:_MAX_BLOCK_LINES]]
+    if len(src_lines) > _MAX_BLOCK_LINES:
+        lines.append(f"... (+{len(src_lines) - _MAX_BLOCK_LINES})")
+    return lines
+
+
 def build_cfg_from_rizin(agfj_entry: Dict[str, Any]) -> GraphData:
-    """Конвертирует объект функции из Rizin `agfj` в `GraphData`."""
-    fname = str(agfj_entry.get("name") or "fcn")
+    """
+    Конвертирует объект функции из Rizin CFG JSON в `GraphData`.
+    Поддерживает оба формата:
+    - legacy / Radare2 `agfj`: `{"name": ..., "blocks": [{"offset", "jump", "fail", "ops"}]}`;
+    - Rizin 0.9+ `agf json`: `{"nodes": [{"id", "title", "body", "offset", "out_nodes"}]}`.
+    """
+    fname = str(agfj_entry.get("name") or agfj_entry.get("title") or "fcn")
     gd = GraphData(kind="cfg", title=f"CFG: {fname}")
     blocks = agfj_entry.get("blocks") or []
-    addr_to_id: Dict[int, str] = {}
-    for idx, blk in enumerate(blocks):
-        if not isinstance(blk, dict) or "offset" not in blk:
-            continue
-        addr = int(blk["offset"])
-        addr_to_id[addr] = f"bb_{idx}"
 
-    for idx, blk in enumerate(blocks):
-        if not isinstance(blk, dict) or "offset" not in blk:
+    if blocks:
+        addr_to_id: Dict[int, str] = {}
+        for idx, blk in enumerate(blocks):
+            if not isinstance(blk, dict) or "offset" not in blk:
+                continue
+            addr = int(blk["offset"])
+            addr_to_id[addr] = f"bb_{idx}"
+
+        for idx, blk in enumerate(blocks):
+            if not isinstance(blk, dict) or "offset" not in blk:
+                continue
+            addr = int(blk["offset"])
+            nid = addr_to_id[addr]
+            _, ah = normalize_address(addr)
+            ops = blk.get("ops") or []
+            lines: List[str] = []
+            for op in ops[:_MAX_BLOCK_LINES]:
+                if isinstance(op, dict):
+                    oa = normalize_address(int(op.get("offset", addr)))[1]
+                    dis = str(op.get("disasm") or op.get("opcode") or "")
+                    lines.append(f"{oa}: {dis}"[:38])
+            if len(ops) > _MAX_BLOCK_LINES:
+                lines.append(f"... (+{len(ops) - _MAX_BLOCK_LINES})")
+            gd.nodes[nid] = GraphNode(
+                node_id=nid,
+                title=f"BB{idx} @ {ah}",
+                body_lines=lines,
+                address_hex=ah,
+                role="entry" if idx == 0 else "bb",
+            )
+            jmp = blk.get("jump")
+            fail = blk.get("fail")
+            if jmp is not None and int(jmp) in addr_to_id:
+                gd.edges.append(GraphEdge(src=nid, dst=addr_to_id[int(jmp)], kind="true" if fail is not None else "uncond"))
+            if fail is not None and int(fail) in addr_to_id:
+                gd.edges.append(GraphEdge(src=nid, dst=addr_to_id[int(fail)], kind="false"))
+        return layout_layered_graph(gd, node_w=240, node_h_base=36, h_gap=48, v_gap=56)
+
+    nodes = agfj_entry.get("nodes") or []
+    if not isinstance(nodes, list) or not nodes:
+        return gd
+
+    id_to_nid: Dict[Any, str] = {}
+    id_to_addr: Dict[Any, int] = {}
+    for idx, node in enumerate(nodes):
+        if not isinstance(node, dict):
             continue
-        addr = int(blk["offset"])
-        nid = addr_to_id[addr]
+        raw_id = node.get("id", idx)
+        id_to_nid[raw_id] = f"bb_{idx}"
+        if "offset" in node and node["offset"] is not None:
+            try:
+                id_to_addr[raw_id] = int(node["offset"])
+                continue
+            except Exception:
+                pass
+        title_s = str(node.get("title") or "").strip()
+        try:
+            id_to_addr[raw_id] = int(title_s, 16)
+        except ValueError:
+            id_to_addr[raw_id] = idx
+
+    entry_offset = agfj_entry.get("offset")
+    min_id = min((n.get("id", i) for i, n in enumerate(nodes) if isinstance(n, dict)), default=0)
+
+    for idx, node in enumerate(nodes):
+        if not isinstance(node, dict):
+            continue
+        raw_id = node.get("id", idx)
+        nid = id_to_nid[raw_id]
+        addr = id_to_addr[raw_id]
         _, ah = normalize_address(addr)
-        ops = blk.get("ops") or []
-        lines: List[str] = []
-        for op in ops[:_MAX_BLOCK_LINES]:
-            if isinstance(op, dict):
-                oa = normalize_address(int(op.get("offset", addr)))[1]
-                dis = str(op.get("disasm") or op.get("opcode") or "")
-                lines.append(f"{oa}: {dis}"[:38])
-        if len(ops) > _MAX_BLOCK_LINES:
-            lines.append(f"... (+{len(ops) - _MAX_BLOCK_LINES})")
+        lines = _clean_rizin_node_body(str(node.get("body") or ""))
+        is_entry = (entry_offset is not None and addr == int(entry_offset)) or (entry_offset is None and raw_id == min_id)
         gd.nodes[nid] = GraphNode(
             node_id=nid,
             title=f"BB{idx} @ {ah}",
             body_lines=lines,
             address_hex=ah,
-            role="entry" if idx == 0 else "bb",
+            role="entry" if is_entry else "bb",
         )
-        jmp = blk.get("jump")
-        fail = blk.get("fail")
-        if jmp is not None and int(jmp) in addr_to_id:
-            gd.edges.append(GraphEdge(src=nid, dst=addr_to_id[int(jmp)], kind="true" if fail is not None else "uncond"))
-        if fail is not None and int(fail) in addr_to_id:
-            gd.edges.append(GraphEdge(src=nid, dst=addr_to_id[int(fail)], kind="false"))
+
+    for idx, node in enumerate(nodes):
+        if not isinstance(node, dict):
+            continue
+        raw_id = node.get("id", idx)
+        src = id_to_nid[raw_id]
+        outs = [o for o in (node.get("out_nodes") or ()) if o in id_to_nid]
+        if len(outs) == 1:
+            gd.edges.append(GraphEdge(src=src, dst=id_to_nid[outs[0]], kind="uncond"))
+        elif len(outs) == 2:
+            # Определяем ветку true по адресу в последней инструкции блока (например, `brcs 0x10`)
+            body_lines = _clean_rizin_node_body(str(node.get("body") or ""))
+            last_ln = body_lines[-1] if body_lines else ""
+            hex_targets = {int(m.group(1), 16) for m in _HEX_TOKEN_RE.finditer(last_ln)}
+            a0 = id_to_addr.get(outs[0])
+            a1 = id_to_addr.get(outs[1])
+            if a1 in hex_targets and a0 not in hex_targets:
+                true_id, false_id = outs[1], outs[0]
+            else:
+                true_id, false_id = outs[0], outs[1]
+            gd.edges.append(GraphEdge(src=src, dst=id_to_nid[true_id], kind="true"))
+            gd.edges.append(GraphEdge(src=src, dst=id_to_nid[false_id], kind="false"))
+        else:
+            for o in outs:
+                gd.edges.append(GraphEdge(src=src, dst=id_to_nid[o], kind="uncond"))
 
     return layout_layered_graph(gd, node_w=240, node_h_base=36, h_gap=48, v_gap=56)
 

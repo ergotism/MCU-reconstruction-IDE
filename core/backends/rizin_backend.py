@@ -32,6 +32,31 @@ from core.mcu_profiles import get_mcu_profile
 _MAX_DISASM_INSNS = 25_000
 
 
+def _is_radare2(exe: Path) -> bool:
+    return exe.stem.lower() in ("r2", "radare2")
+
+
+def _rz_dialect(exe: Path) -> Dict[str, str]:
+    """Возвращает имена команд с учётом разницы синтаксиса Rizin 0.9+ и Radare2."""
+    if _is_radare2(exe):
+        return {"echo": "?e", "xrefs": "axj", "vars": "afvj", "cfg": "agfj"}
+    return {"echo": "echo", "xrefs": "axlj", "vars": "afvlj", "cfg": "agf json"}
+
+
+def _analysis_cmds(level: str) -> List[str]:
+    """Для сырых прошивок без ELF-символов `aa` дополняем `aac` (анализ вызовов)."""
+    return ["aa", "aac"] if level == "aa" else [level]
+
+
+def _rz_env(sleigh_dir: Optional[Path] = None) -> Dict[str, str]:
+    env = dict(os.environ)
+    env["RZ_LOGCOLORS"] = "0"
+    env["NO_COLOR"] = "1"
+    if sleigh_dir is not None:
+        env["SLEIGHHOME"] = str(sleigh_dir)
+    return env
+
+
 def _safe_json_loads(text: str) -> Any:
     s = (text or "").strip()
     if not s:
@@ -175,6 +200,7 @@ class RizinBackend(BaseBackend):
                 errors="replace",
                 creationflags=win_creation_flags(),
                 timeout=8,
+                env=_rz_env(),
             )
             txt = (pv.stdout or pv.stderr or "").strip()
             version = next((ln.strip() for ln in txt.splitlines() if ln.strip()), "")[:120]
@@ -192,6 +218,7 @@ class RizinBackend(BaseBackend):
                 errors="replace",
                 creationflags=win_creation_flags(),
                 timeout=10,
+                env=_rz_env(),
             )
             has_ghidra = "ghidra" in (pl.stdout or "").lower()
         except Exception:
@@ -242,6 +269,7 @@ class RizinBackend(BaseBackend):
                 chosen = seg
                 break
 
+        stderr_buf: List[str] = []
         with tempfile.TemporaryDirectory(prefix="rz_decomp_") as td:
             bin_file = Path(td) / "seg.bin"
             bin_file.write_bytes(chosen[2])
@@ -254,18 +282,33 @@ class RizinBackend(BaseBackend):
                     base_addr=int(chosen[1]),
                     big_endian=big_endian,
                     cpu=rz_cpu,
-                    commands=f"aa; s 0x{target_addr:x}; af; pdg",
+                    commands=f"aa; aac; s 0x{target_addr:x}; af; pdg",
                     with_sleigh=True,
+                    stderr_out=stderr_buf,
                 )
             except Exception as exc:
                 return {"success": False, "error": str(exc)}
 
         code = (out or "").strip()
-        if not code:
-            return {"success": False, "error": f"rz-ghidra не вернул псевдо-C для адреса 0x{target_addr:04X}."}
-        if "Ghidra Decompiler Error:" in code:
-            err_line = next((ln.strip() for ln in code.splitlines() if "Ghidra Decompiler Error:" in ln), code[:200])
-            return {"success": False, "error": err_line}
+        err_text = "\n".join(stderr_buf).strip()
+        # В Rizin 0.9+ `Ghidra Decompiler Error:` печатается в stderr (при rc=0 и пустом stdout)
+        gh_err = next(
+            (ln.strip() for ln in (code + "\n" + err_text).splitlines() if "Ghidra Decompiler Error:" in ln),
+            "",
+        )
+        if gh_err or not code:
+            msg = gh_err or f"rz-ghidra не вернул псевдо-C для адреса 0x{target_addr:04X}."
+            if "No function in Scope" in msg and target_addr < 0x100 and str(rz_arch).lower() in ("avr", "arm"):
+                msg += (
+                    " — адрес попадает в таблицу векторов прерываний (0x0000–0x00FF), "
+                    "где Sleigh резервирует системные метки. Выберите адрес тела функции выше "
+                    "таблицы векторов (например, >= 0x0068 для ATmega328P)."
+                )
+            elif not gh_err and err_text:
+                first_err = next((ln.strip() for ln in err_text.splitlines() if ln.strip()), "")
+                if first_err:
+                    msg = f"{msg} ({first_err[:200]})"
+            return {"success": False, "error": msg}
         return {
             "success": True,
             "address": target_addr,
@@ -288,7 +331,7 @@ class RizinBackend(BaseBackend):
     ) -> Dict[str, Any]:
         """
         Выполняет анализ прошивки в Rizin и извлекает `aflj` (функции),
-        `axj` (xrefs), опционально `afvj` (локальные переменные/аргументы)
+        `axlj`/`axj` (xrefs), опционально `afvlj`/`afvj` (локальные переменные/аргументы)
         и `pdg` (псевдо-C через `rz-ghidra`).
         """
         info = self.get_version_info()
@@ -310,8 +353,11 @@ class RizinBackend(BaseBackend):
             return {"success": False, "error": "Файл прошивки пуст."}
 
         exe = Path(info["path"])
+        dialect = _rz_dialect(exe)
+        an_cmds = _analysis_cmds(safe_level)
         all_functions: List[Dict[str, Any]] = []
         all_xrefs: List[Dict[str, Any]] = []
+        seen_xrefs: set[Tuple[int, int, str]] = set()
         all_vars: Dict[int, Any] = {}
         decompiled: Dict[int, str] = {}
         warnings: List[str] = []
@@ -329,9 +375,9 @@ class RizinBackend(BaseBackend):
                 seg_file = tmp_p / f"seg_{idx}.bin"
                 seg_file.write_bytes(raw)
 
-                cmds = [safe_level, "aflj"]
+                cmds = [*an_cmds, "aflj"]
                 if include_xrefs:
-                    cmds.extend([f"?e {m_xref}", "axj"])
+                    cmds.extend([f"{dialect['echo']} {m_xref}", dialect["xrefs"]])
                 try:
                     out = self._run_rizin_cmd(
                         exe,
@@ -365,8 +411,39 @@ class RizinBackend(BaseBackend):
                         for item in parsed_xr:
                             if isinstance(item, dict):
                                 all_xrefs.append(item)
+                                frm_v = item.get("from", item.get("addr"))
+                                to_v = item.get("to", item.get("ref"))
+                                if frm_v is not None and to_v is not None:
+                                    try:
+                                        seen_xrefs.add((int(frm_v), int(to_v), str(item.get("type") or "DATA").upper()))
+                                    except Exception:
+                                        pass
 
-                # Второй проход для переменных `afvj` и (опционально) `pdg` одним запуском на сегмент
+                # Дополняем xrefs из полей `callrefs`/`codexrefs`/`datarefs`/`dataxrefs` в `aflj`
+                if include_xrefs and seg_funcs:
+                    for fn in seg_funcs:
+                        fn_off = int(fn["offset"])
+                        for ref_key in ("callrefs", "codexrefs", "datarefs", "dataxrefs"):
+                            is_out = ref_key in ("callrefs", "datarefs")
+                            default_kind = "CALL" if "call" in ref_key else "DATA"
+                            for xr in fn.get(ref_key) or ():
+                                if not isinstance(xr, dict):
+                                    continue
+                                frm_v = xr.get("from", fn_off if is_out else xr.get("addr"))
+                                to_v = xr.get("to", xr.get("addr") if is_out else fn_off)
+                                if frm_v is None or to_v is None:
+                                    continue
+                                try:
+                                    fi, ti = int(frm_v), int(to_v)
+                                except Exception:
+                                    continue
+                                rkind = str(xr.get("type") or default_kind).upper()
+                                sig_key = (fi, ti, rkind)
+                                if sig_key not in seen_xrefs:
+                                    seen_xrefs.add(sig_key)
+                                    all_xrefs.append({"from": fi, "to": ti, "type": rkind})
+
+                # Второй проход для переменных `afvlj`/`afvj` и (опционально) `pdg` одним запуском на сегмент
                 want_var_addrs = [int(f["offset"]) for f in seg_funcs[: max(0, int(max_vars_funcs))]] if include_vars else []
                 want_pdg_addrs = (
                     [int(f["offset"]) for f in seg_funcs[: max(0, int(max_decompile) - len(decompiled))]]
@@ -374,13 +451,14 @@ class RizinBackend(BaseBackend):
                     else []
                 )
                 if want_var_addrs or want_pdg_addrs:
-                    sub_cmds = [safe_level]
+                    sub_cmds = list(an_cmds)
                     for fa in want_var_addrs:
-                        sub_cmds.append(f"?e {m_var}{fa}")
-                        sub_cmds.append(f"afvj @ 0x{fa:x}")
+                        sub_cmds.append(f"{dialect['echo']} {m_var}{fa}")
+                        sub_cmds.append(f"{dialect['vars']} @ 0x{fa:x}")
                     for fa in want_pdg_addrs:
-                        sub_cmds.append(f"?e {m_pdg}{fa}")
+                        sub_cmds.append(f"{dialect['echo']} {m_pdg}{fa}")
                         sub_cmds.append(f"pdg @ 0x{fa:x}")
+                    stderr2: List[str] = []
                     try:
                         out2 = self._run_rizin_cmd(
                             exe,
@@ -392,10 +470,26 @@ class RizinBackend(BaseBackend):
                             cpu=str(rz_cpu) if rz_cpu else None,
                             commands="; ".join(sub_cmds),
                             with_sleigh=bool(want_pdg_addrs),
+                            stderr_out=stderr2,
                         )
+                        before_dec = len(decompiled)
                         _parse_tagged_rz_output(out2, m_var, m_pdg, all_vars, decompiled)
+                        got_dec = len(decompiled) - before_dec
+                        if want_pdg_addrs and got_dec < len(want_pdg_addrs):
+                            gh_errs = [
+                                ln.strip()
+                                for ln in "\n".join(stderr2).splitlines()
+                                if "Ghidra Decompiler Error:" in ln
+                            ]
+                            if gh_errs:
+                                if got_dec == 0:
+                                    warnings.append(f"rz-ghidra (сегмент {idx}): {gh_errs[0]}")
+                                else:
+                                    warnings.append(
+                                        f"rz-ghidra (сегмент {idx}): пропущено {len(want_pdg_addrs) - got_dec} ф-ций ({gh_errs[0]})."
+                                    )
                     except Exception as exc:
-                        warnings.append(f"Доп. извлечение afvj/pdg (сегмент {idx}): {exc}")
+                        warnings.append(f"Доп. извлечение {dialect['vars']}/pdg (сегмент {idx}): {exc}")
 
         return {
             "success": True,
@@ -415,7 +509,7 @@ class RizinBackend(BaseBackend):
         address: int,
         mcu_type: str = "atmega328p",
     ) -> Dict[str, Any]:
-        """Возвращает CFG функции из Rizin (`agfj @ addr`)."""
+        """Возвращает CFG функции из Rizin (`agf json @ addr` или `agfj @ addr` для r2)."""
         info = self.get_version_info()
         if not info["installed"]:
             return {"success": False, "error": "Rizin не найден."}
@@ -430,26 +524,33 @@ class RizinBackend(BaseBackend):
             return {"success": False, "error": "Файл прошивки пуст."}
         target_addr = max(0, int(address))
         chosen = next((s for s in loaded if s[1] <= target_addr < s[1] + len(s[2])), loaded[0])
+        exe = Path(info["path"])
+        dialect = _rz_dialect(exe)
         with tempfile.TemporaryDirectory(prefix="mcu_rz_cfg_") as td:
             bin_file = Path(td) / "seg.bin"
             bin_file.write_bytes(chosen[2])
             try:
                 out = self._run_rizin_cmd(
-                    Path(info["path"]),
+                    exe,
                     bin_file,
                     arch=str(rz_arch),
                     bits=int(rz_bits),
                     base_addr=int(chosen[1]),
                     big_endian=big_endian,
                     cpu=str(rz_cpu) if rz_cpu else None,
-                    commands=f"aa; s 0x{target_addr:x}; af; agfj @ 0x{target_addr:x}",
+                    commands=f"aa; aac; s 0x{target_addr:x}; af; {dialect['cfg']} @ 0x{target_addr:x}",
                 )
             except Exception as exc:
                 return {"success": False, "error": str(exc)}
         parsed = _safe_json_loads(out)
-        if not isinstance(parsed, list) or not parsed:
-            return {"success": False, "error": f"Rizin не вернул CFG для 0x{target_addr:04X}."}
-        return {"success": True, "address": target_addr, "cfg": parsed[0]}
+        if isinstance(parsed, dict) and isinstance(parsed.get("nodes"), list) and parsed["nodes"]:
+            cfg_obj = dict(parsed)
+            cfg_obj.setdefault("name", f"fcn.{target_addr:08x}")
+            cfg_obj.setdefault("offset", target_addr)
+            return {"success": True, "address": target_addr, "cfg": cfg_obj}
+        if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+            return {"success": True, "address": target_addr, "cfg": parsed[0]}
+        return {"success": False, "error": f"Rizin не вернул CFG для 0x{target_addr:04X}."}
 
     @staticmethod
     def _find_sleigh_home(exe: Path) -> Optional[Path]:
@@ -480,6 +581,7 @@ class RizinBackend(BaseBackend):
         cpu: Optional[str],
         commands: str,
         with_sleigh: bool = False,
+        stderr_out: Optional[List[str]] = None,
     ) -> str:
         cmd = [
             str(exe),
@@ -487,19 +589,22 @@ class RizinBackend(BaseBackend):
             "-q",
             "-e", "scr.interactive=false",
             "-e", "scr.color=0",
+            "-e", "cfg.sandbox=true",
         ]
-        # Передаём ghidra.sleighhome ДО включения cfg.sandbox=true (в портативном Cutter он по умолчанию пуст)
-        if with_sleigh:
-            sleigh_dir = self._find_sleigh_home(exe)
-            if sleigh_dir is not None:
-                cmd.extend(["-e", f"ghidra.sleighhome={sleigh_dir.as_posix()}"])
-        cmd.extend(["-e", "cfg.sandbox=true"])
-        # В Rizin 0.9+ `-e cfg.bigendian=...` запрещён; endianness задаётся флагом `-E` (big-endian)
+        # Передаём SLEIGHHOME через переменную окружения (в Rizin 0.9+ CLI `-e ghidra.sleighhome=...`
+        # выполняется до `rz_core_loadlibs()` и отклоняется как неизвестный ключ; env также надёжно
+        # работает с путями, содержащими пробелы, и при `cfg.sandbox=true`).
+        sleigh_dir = self._find_sleigh_home(exe) if with_sleigh else None
+        # В Rizin 0.9+ `-e cfg.bigendian=...` запрещён; требуется `-E big` / `-E little`
         if big_endian:
-            cmd.append("-E")
+            if _is_radare2(exe):
+                cmd.extend(["-e", "cfg.bigendian=true"])
+            else:
+                cmd.extend(["-E", "big"])
         cmd.extend([
             "-a", arch,
             "-b", str(bits),
+            "-n",
             "-m", f"0x{base_addr:x}",
         ])
         if cpu:
@@ -516,9 +621,12 @@ class RizinBackend(BaseBackend):
                 errors="replace",
                 creationflags=win_creation_flags(),
                 timeout=SUBPROCESS_TIMEOUT_SEC,
+                env=_rz_env(sleigh_dir),
             )
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(f"{exe.name} превысил таймаут ({SUBPROCESS_TIMEOUT_SEC} с).") from exc
+        if stderr_out is not None and proc.stderr:
+            stderr_out.append(proc.stderr)
         if proc.returncode != 0:
             raise RuntimeError(f"{exe.name} вернул ошибку: {proc.stderr.strip()}")
         return proc.stdout
@@ -563,6 +671,7 @@ class RizinBackend(BaseBackend):
         discovered_funcs: List[Dict[str, Any]] = []
         call_targets: Dict[int, List[int]] = {}
         marker = "__MCU_IDE_SPLIT__"
+        dialect = _rz_dialect(exe)
 
         with tempfile.TemporaryDirectory(prefix="mcu_rizin_") as tmp:
             tmp_p = Path(tmp)
@@ -571,7 +680,8 @@ class RizinBackend(BaseBackend):
                 seg_file = tmp_p / f"seg_{idx}.bin"
                 seg_file.write_bytes(raw)
                 est_insns = min(_MAX_DISASM_INSNS, max(16, len(raw) // 2 + 16))
-                commands = f"aa; aflj; ?e {marker}; pDj {len(raw)} @ 0x{start:x}" if len(raw) <= 65536 else f"aa; aflj; ?e {marker}; pdj {est_insns} @ 0x{start:x}"
+                dis_cmd = f"pDj {len(raw)} @ 0x{start:x}" if len(raw) <= 65536 else f"pdj {est_insns} @ 0x{start:x}"
+                commands = f"aa; aac; aflj; {dialect['echo']} {marker}; {dis_cmd}"
                 out = self._run_rizin_cmd(
                     exe,
                     seg_file,
@@ -583,45 +693,39 @@ class RizinBackend(BaseBackend):
                     commands=commands,
                 )
                 part_fn, _, part_dis = out.partition(marker)
-                try:
-                    fn_json = json.loads(part_fn.strip() or "[]")
-                    if isinstance(fn_json, list):
-                        for item in fn_json:
-                            if isinstance(item, dict) and "offset" in item:
-                                faddr = int(item["offset"])
-                                fname = str(item.get("name") or f"sub_{faddr:x}").replace(".", "_")
-                                discovered_funcs.append({
-                                    "name": fname,
-                                    "address": faddr,
-                                    "address_hex": format_addr(faddr, addr_bits),
-                                    "callers": [],
-                                    "callees": [],
-                                    "size": int(item.get("size", 0)) or None,
-                                })
-                                call_targets.setdefault(faddr, [])
-                except json.JSONDecodeError:
-                    pass
+                fn_json = _safe_json_loads(part_fn)
+                if isinstance(fn_json, list):
+                    for item in fn_json:
+                        if isinstance(item, dict) and "offset" in item:
+                            faddr = int(item["offset"])
+                            fname = str(item.get("name") or f"sub_{faddr:x}").replace(".", "_")
+                            discovered_funcs.append({
+                                "name": fname,
+                                "address": faddr,
+                                "address_hex": format_addr(faddr, addr_bits),
+                                "callers": [],
+                                "callees": [],
+                                "size": int(item.get("size", 0)) or None,
+                            })
+                            call_targets.setdefault(faddr, [])
 
-                try:
-                    dis_json = json.loads(part_dis.strip() or "[]")
-                    if isinstance(dis_json, list):
-                        for insn in dis_json:
-                            if not isinstance(insn, dict) or "offset" not in insn:
-                                continue
-                            iaddr = int(insn["offset"])
-                            if iaddr < start or iaddr >= start + len(raw):
-                                continue
-                            raw_hex_str = str(insn.get("bytes") or "")
-                            spaced_hex = " ".join(raw_hex_str[i : i + 2] for i in range(0, len(raw_hex_str), 2))
-                            opcode = str(insn.get("disasm") or insn.get("opcode") or "invalid").strip()
-                            parts = opcode.split(None, 1)
-                            mnem = parts[0] if parts else "invalid"
-                            ops = parts[1] if len(parts) > 1 else ""
-                            instructions.append((iaddr, spaced_hex, mnem, ops, sec_name))
-                            if insn.get("type") == "call" and "jump" in insn:
-                                call_targets.setdefault(int(insn["jump"]), []).append(iaddr)
-                except json.JSONDecodeError:
-                    pass
+                dis_json = _safe_json_loads(part_dis)
+                if isinstance(dis_json, list):
+                    for insn in dis_json:
+                        if not isinstance(insn, dict) or "offset" not in insn:
+                            continue
+                        iaddr = int(insn["offset"])
+                        if iaddr < start or iaddr >= start + len(raw):
+                            continue
+                        raw_hex_str = str(insn.get("bytes") or "")
+                        spaced_hex = " ".join(raw_hex_str[i : i + 2] for i in range(0, len(raw_hex_str), 2))
+                        opcode = str(insn.get("disasm") or insn.get("opcode") or "invalid").strip()
+                        parts = opcode.split(None, 1)
+                        mnem = parts[0] if parts else "invalid"
+                        ops = parts[1] if len(parts) > 1 else ""
+                        instructions.append((iaddr, spaced_hex, mnem, ops, sec_name))
+                        if insn.get("type") == "call" and "jump" in insn:
+                            call_targets.setdefault(int(insn["jump"]), []).append(iaddr)
 
         result = build_generic_asm_result(
             backend_id=self.backend_id,

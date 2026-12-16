@@ -174,6 +174,32 @@ def apply_rizin_analysis(
     decompiled = analysis_result.get("decompiled") or {}
 
     addr_to_fn_name: Dict[int, str] = {}
+    # Диапазоны `(start, end, orig_name, addr_hex)` для сопоставления PC инструкции -> функция-владелец
+    fn_ranges: List[Tuple[int, int, str, str]] = []
+    for item in functions:
+        if not isinstance(item, dict) or "offset" not in item:
+            continue
+        try:
+            fa = int(item["offset"])
+            _, ah_tmp = normalize_address(fa)
+        except Exception:
+            continue
+        rn = str(item.get("name") or "")
+        cn, _ = _clean_rz_func_name(rn)
+        on = cn or f"sub_{fa:04x}"
+        lo = int(item.get("minbound") if item.get("minbound") is not None else fa)
+        sz_tmp = int(item.get("realsz") or item.get("size") or 0)
+        hi = int(item.get("maxbound") if item.get("maxbound") is not None else (fa + max(1, sz_tmp)))
+        if hi <= lo:
+            hi = lo + max(1, sz_tmp)
+        fn_ranges.append((lo, hi, on, ah_tmp))
+    fn_ranges.sort(key=lambda r: (r[0], r[1] - r[0]))
+
+    def _find_owner(pc: int) -> Tuple[str, str]:
+        for lo, hi, on, ah_tmp in fn_ranges:
+            if lo <= pc < hi:
+                return on, ah_tmp
+        return "", ""
 
     with db.transaction(f"Импорт анализа Rizin ({source_name})", layer=layer):
         if replace_layer:
@@ -198,15 +224,23 @@ def apply_rizin_analysis(
             callers: List[str] = []
             callees: List[str] = []
             for cr in item.get("callrefs") or ():
-                if isinstance(cr, dict) and "addr" in cr and str(cr.get("type", "")).upper() in ("CALL", "C", ""):
+                if isinstance(cr, dict) and str(cr.get("type", "")).upper() in ("CALL", "C", ""):
+                    tgt = cr.get("to", cr.get("addr"))
+                    if tgt is None:
+                        continue
                     try:
-                        callees.append(normalize_address(int(cr["addr"]))[1])
+                        callees.append(normalize_address(int(tgt))[1])
                     except Exception:
                         pass
             for xr in item.get("codexrefs") or ():
-                if isinstance(xr, dict) and "addr" in xr and str(xr.get("type", "")).upper() in ("CALL", "C", ""):
+                if isinstance(xr, dict) and str(xr.get("type", "")).upper() in ("CALL", "C", ""):
+                    src = xr.get("from", xr.get("addr"))
+                    if src is None:
+                        continue
                     try:
-                        callers.append(normalize_address(int(xr["addr"]))[1])
+                        src_i = int(src)
+                        _, owner_ah = _find_owner(src_i)
+                        callers.append(owner_ah or normalize_address(src_i)[1])
                     except Exception:
                         pass
 
@@ -350,10 +384,11 @@ def apply_rizin_analysis(
             seen.add(key)
             raw_fn = str(xr.get("fcn_name") or "")
             fn_clean, _ = _clean_rz_func_name(raw_fn)
+            owner_name, _ = _find_owner(int(frm))
             merged.setdefault(to_hex, []).append({
                 "from_addr": frm_hex,
                 "kind": kind,
-                "from_func": fn_clean or raw_fn or addr_to_fn_name.get(int(frm), ""),
+                "from_func": fn_clean or raw_fn or addr_to_fn_name.get(int(frm), "") or owner_name,
             })
             rep.xrefs_added += 1
         db.set_xrefs(merged)
