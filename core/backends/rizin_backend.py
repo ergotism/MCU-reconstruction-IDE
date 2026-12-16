@@ -32,6 +32,70 @@ from core.mcu_profiles import get_mcu_profile
 _MAX_DISASM_INSNS = 25_000
 
 
+def _safe_json_loads(text: str) -> Any:
+    s = (text or "").strip()
+    if not s:
+        return None
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        # Иногда rizin печатает служебную строку до/после JSON — ищем первый `[` или `{`
+        for ch, end_ch in (("[", "]"), ("{", "}")):
+            i = s.find(ch)
+            j = s.rfind(end_ch)
+            if i != -1 and j > i:
+                try:
+                    return json.loads(s[i : j + 1])
+                except json.JSONDecodeError:
+                    pass
+    return None
+
+
+def _parse_tagged_rz_output(
+    text: str,
+    m_var: str,
+    m_pdg: str,
+    all_vars: Dict[int, Any],
+    decompiled: Dict[int, str],
+) -> None:
+    cur_kind = ""
+    cur_addr = -1
+    buf: List[str] = []
+
+    def _flush() -> None:
+        if cur_addr < 0 or not cur_kind:
+            return
+        payload = "\n".join(buf).strip()
+        if cur_kind == "var":
+            parsed = _safe_json_loads(payload)
+            if parsed is not None:
+                all_vars[cur_addr] = parsed
+        elif cur_kind == "pdg" and payload:
+            decompiled[cur_addr] = payload
+
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if s.startswith(m_var):
+            _flush()
+            cur_kind = "var"
+            try:
+                cur_addr = int(s[len(m_var) :])
+            except ValueError:
+                cur_addr = -1
+            buf = []
+        elif s.startswith(m_pdg):
+            _flush()
+            cur_kind = "pdg"
+            try:
+                cur_addr = int(s[len(m_pdg) :])
+            except ValueError:
+                cur_addr = -1
+            buf = []
+        else:
+            buf.append(line)
+    _flush()
+
+
 def _iter_rizin_candidates(base_dir: Path) -> List[Path]:
     """Ищет исполняемые файлы rizin / r2 в каталоге, bin/ и вложенных папках Cutter-*/rizin-*."""
     names = ("rizin.exe", "rizin", "r2.exe", "r2") if os.name == "nt" else ("rizin", "r2", "rizin.exe", "r2.exe")
@@ -195,7 +259,189 @@ class RizinBackend(BaseBackend):
         code = (out or "").strip()
         if not code:
             return {"success": False, "error": f"rz-ghidra не вернул псевдо-C для адреса 0x{target_addr:04X}."}
-        return {"success": True, "address": target_addr, "code": code, "version": info["version"]}
+        return {
+            "success": True,
+            "address": target_addr,
+            "address_hex": f"0x{target_addr:04X}",
+            "code": code,
+            "version": info["version"],
+        }
+
+    def analyze_firmware(
+        self,
+        input_firmware: Union[str, Path],
+        mcu_type: str = "atmega328p",
+        *,
+        level: str = "aa",
+        include_vars: bool = True,
+        include_xrefs: bool = True,
+        include_decompile: bool = False,
+        max_vars_funcs: int = 200,
+        max_decompile: int = 25,
+    ) -> Dict[str, Any]:
+        """
+        Выполняет анализ прошивки в Rizin и извлекает `aflj` (функции),
+        `axj` (xrefs), опционально `afvj` (локальные переменные/аргументы)
+        и `pdg` (псевдо-C через `rz-ghidra`).
+        """
+        info = self.get_version_info()
+        if not info["installed"]:
+            return {
+                "success": False,
+                "error": "Rizin не найден. Установите его через Настройки → Тулчейн или `python tools/install_rizin.py`.",
+            }
+        prof = get_mcu_profile(mcu_type)
+        if not prof:
+            return {"success": False, "error": f"Неизвестный профиль МК: {mcu_type}"}
+
+        safe_level = level if level in ("a", "aa", "aaa", "aaaa") else "aa"
+        rz_arch, rz_bits = prof.get("rizin_arch", (prof.get("architecture", "arm"), 32))
+        rz_cpu = prof.get("rizin_cpu")
+        big_endian = prof.get("endianness") == "big"
+        loaded = load_firmware_segments(Path(input_firmware), default_base_addr=int(prof.get("default_base_addr", 0)))
+        if not loaded:
+            return {"success": False, "error": "Файл прошивки пуст."}
+
+        exe = Path(info["path"])
+        all_functions: List[Dict[str, Any]] = []
+        all_xrefs: List[Dict[str, Any]] = []
+        all_vars: Dict[int, Any] = {}
+        decompiled: Dict[int, str] = {}
+        warnings: List[str] = []
+        do_decomp = bool(include_decompile and info.get("has_ghidra"))
+        if include_decompile and not info.get("has_ghidra"):
+            warnings.append("Плагин rz-ghidra не найден — декомпиляция pdg пропущена.")
+
+        m_xref = "__MCU_RZ_XREFS__"
+        m_var = "__MCU_RZ_VAR__"
+        m_pdg = "__MCU_RZ_PDG__"
+
+        with tempfile.TemporaryDirectory(prefix="mcu_rz_an_") as tmp:
+            tmp_p = Path(tmp)
+            for idx, (_sec_name, start, raw) in enumerate(loaded):
+                seg_file = tmp_p / f"seg_{idx}.bin"
+                seg_file.write_bytes(raw)
+
+                cmds = [safe_level, "aflj"]
+                if include_xrefs:
+                    cmds.extend([f"?e {m_xref}", "axj"])
+                try:
+                    out = self._run_rizin_cmd(
+                        exe,
+                        seg_file,
+                        arch=str(rz_arch),
+                        bits=int(rz_bits),
+                        base_addr=int(start),
+                        big_endian=big_endian,
+                        cpu=str(rz_cpu) if rz_cpu else None,
+                        commands="; ".join(cmds),
+                    )
+                except Exception as exc:
+                    return {"success": False, "error": str(exc)}
+
+                if include_xrefs and m_xref in out:
+                    part_fn, _, part_xr = out.partition(m_xref)
+                else:
+                    part_fn, part_xr = out, ""
+
+                seg_funcs: List[Dict[str, Any]] = []
+                parsed_fn = _safe_json_loads(part_fn)
+                if isinstance(parsed_fn, list):
+                    for item in parsed_fn:
+                        if isinstance(item, dict) and "offset" in item:
+                            seg_funcs.append(item)
+                            all_functions.append(item)
+
+                if include_xrefs and part_xr.strip():
+                    parsed_xr = _safe_json_loads(part_xr)
+                    if isinstance(parsed_xr, list):
+                        for item in parsed_xr:
+                            if isinstance(item, dict):
+                                all_xrefs.append(item)
+
+                # Второй проход для переменных `afvj` и (опционально) `pdg` одним запуском на сегмент
+                want_var_addrs = [int(f["offset"]) for f in seg_funcs[: max(0, int(max_vars_funcs))]] if include_vars else []
+                want_pdg_addrs = (
+                    [int(f["offset"]) for f in seg_funcs[: max(0, int(max_decompile) - len(decompiled))]]
+                    if do_decomp
+                    else []
+                )
+                if want_var_addrs or want_pdg_addrs:
+                    sub_cmds = [safe_level]
+                    for fa in want_var_addrs:
+                        sub_cmds.append(f"?e {m_var}{fa}")
+                        sub_cmds.append(f"afvj @ 0x{fa:x}")
+                    for fa in want_pdg_addrs:
+                        sub_cmds.append(f"?e {m_pdg}{fa}")
+                        sub_cmds.append(f"pdg @ 0x{fa:x}")
+                    try:
+                        out2 = self._run_rizin_cmd(
+                            exe,
+                            seg_file,
+                            arch=str(rz_arch),
+                            bits=int(rz_bits),
+                            base_addr=int(start),
+                            big_endian=big_endian,
+                            cpu=str(rz_cpu) if rz_cpu else None,
+                            commands="; ".join(sub_cmds),
+                        )
+                        _parse_tagged_rz_output(out2, m_var, m_pdg, all_vars, decompiled)
+                    except Exception as exc:
+                        warnings.append(f"Доп. извлечение afvj/pdg (сегмент {idx}): {exc}")
+
+        return {
+            "success": True,
+            "version": info["version"],
+            "has_ghidra": bool(info.get("has_ghidra")),
+            "mcu_type": mcu_type,
+            "functions": all_functions,
+            "vars": all_vars,
+            "xrefs": all_xrefs,
+            "decompiled": decompiled,
+            "warnings": warnings,
+        }
+
+    def get_function_cfg(
+        self,
+        input_firmware: Union[str, Path],
+        address: int,
+        mcu_type: str = "atmega328p",
+    ) -> Dict[str, Any]:
+        """Возвращает CFG функции из Rizin (`agfj @ addr`)."""
+        info = self.get_version_info()
+        if not info["installed"]:
+            return {"success": False, "error": "Rizin не найден."}
+        prof = get_mcu_profile(mcu_type)
+        if not prof:
+            return {"success": False, "error": f"Неизвестный профиль МК: {mcu_type}"}
+        rz_arch, rz_bits = prof.get("rizin_arch", (prof.get("architecture", "arm"), 32))
+        rz_cpu = prof.get("rizin_cpu")
+        big_endian = prof.get("endianness") == "big"
+        loaded = load_firmware_segments(Path(input_firmware), default_base_addr=int(prof.get("default_base_addr", 0)))
+        if not loaded:
+            return {"success": False, "error": "Файл прошивки пуст."}
+        target_addr = max(0, int(address))
+        chosen = next((s for s in loaded if s[1] <= target_addr < s[1] + len(s[2])), loaded[0])
+        with tempfile.TemporaryDirectory(prefix="mcu_rz_cfg_") as td:
+            bin_file = Path(td) / "seg.bin"
+            bin_file.write_bytes(chosen[2])
+            try:
+                out = self._run_rizin_cmd(
+                    Path(info["path"]),
+                    bin_file,
+                    arch=str(rz_arch),
+                    bits=int(rz_bits),
+                    base_addr=int(chosen[1]),
+                    big_endian=big_endian,
+                    cpu=str(rz_cpu) if rz_cpu else None,
+                    commands=f"aa; s 0x{target_addr:x}; af; agfj @ 0x{target_addr:x}",
+                )
+            except Exception as exc:
+                return {"success": False, "error": str(exc)}
+        parsed = _safe_json_loads(out)
+        if not isinstance(parsed, list) or not parsed:
+            return {"success": False, "error": f"Rizin не вернул CFG для 0x{target_addr:04X}."}
+        return {"success": True, "address": target_addr, "cfg": parsed[0]}
 
     def _run_rizin_cmd(
         self,

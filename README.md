@@ -554,7 +554,9 @@ class MyBackend(BaseBackend):
 
 ## 7. Чего ещё нет и что нужно доработать
 
-### Известные ограничения текущей версии (Stage 6C)
+### Известные ограничения текущей версии (Stage 6D)
+
+- Полная декомпиляция `pdg` и пакетный импорт Rizin (`aflj`/`afvj`/`axj`/`agfj`) требуют установленного бинарника `rizin` и плагина `rz-ghidra` (скачивается через **Настройки → Инструменты** или `python tools/install_rizin.py`); без них IDE работает полностью офлайн на `avr-objdump` / `objdump` / `capstone` и строит Call Graph / CFG напрямую из ASM.
 - **Не-AVR архитектуры работают только в режиме Read-Only:** обратная сборка, побитовый round-trip, дамп/прошивка и встроенные карты SFR реализованы только для AVR. При этом для ARM Cortex-M и RISC-V теперь можно загружать официальные **CMSIS-SVD** файлы для расшифровки 32-битных MMIO-регистров (через `Инструменты → Загрузить описание МК (ATDF/SVD)...`).
 - **Нет автоматического скачивания Rizin / `rz-ghidra`:** на Windows (~134 МБ) и Linux утилита ставится отдельной командой `python tools/install_rizin.py` или кнопкой в Настройках.
 - **Data-Flow анализ и сигнатуры по умолчанию ориентированы на AVR:** для не-AVR пользователь может подключить свои сигнатуры (`.json`) и SVD-описания.
@@ -570,6 +572,9 @@ class MyBackend(BaseBackend):
 - **Stage 5C — Железо ARM и ESP32:** дамп/прошивка и отладка через `openocd` / `st-flash` / `pyocd` и `esptool`.
 - ~~**Stage 6B — Глубокий статический анализ**~~ *(выполнено)*: Data-Flow / константы и маски SFR, AVR-GCC ABI и стековые фреймы, `switch/case`, структуры `ldd`/`std`, `PROGMEM`-таблицы и `wdt_busy_wait`.
 - ~~**Stage 6C — Сигнатуры, импорт символов и сравнение прошивок**~~ *(выполнено)*: сигнатуры `avr-libc`/`libgcc`/Arduino Core (+ JSON), импорт `.elf`/`.map`/`.sym` в слой `imported`, парсеры ATDF/SVD, бинарный diff и «вычитание пустого скетча» Arduino.
-- **Stage 6D — Полная интеграция Rizin / `rz-ghidra` и визуализация:**
+- ~~**Stage 6D — Полная интеграция Rizin / `rz-ghidra` и визуализация:**~~ *(выполнено)*:
+  - пакетный импорт `aflj` / `afvj` / `axj` / `pdg` (`core/analysis/rizin_importer.py`, `RizinBackend.analyze_firmware`, `get_function_cfg`) в слой `imported` (не затирает ручные правки `user`, поддерживает `Undo/Redo` и объединение Xrefs), меню **Инструменты → Импорт анализа Rizin**;
+  - постоянная вкладка **Xrefs** в правом доке (`gui/widgets/xrefs_panel.py`) с фильтрацией по тексту, типу ссылки (`call`/`jump`/`switch`/`read`/`write`/`data`/`string`) и фокусом по целевому адресу;
+  - интерактивная вкладка **Граф (Call / CFG)** (`core/analysis/call_graph.py`, `gui/widgets/graph_widget.py`) с масштабированием, перетаскиванием, выбором функции и глубины окрестности, подсветкой связанных рёбер, двойным кликом для перехода в ASM, переходом в CFG из контекстного меню ASM и экспортом в Graphviz `.dot` / PNG.
   - импорт `aflj` / `afvj` / `axj` / `pdg` в `AnalysisDB`;
   - постоянная вкладка Xrefs и интерактивный граф вызовов (Call Graph) / CFG.

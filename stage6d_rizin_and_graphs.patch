@@ -1,0 +1,2889 @@
+From 8d964d70b6f53cab9d68ae9803cff7497611cde9 Mon Sep 17 00:00:00 2001
+From: MCU IDE Dev <dev@local>
+Date: Wed, 16 Dec 2026 22:34:41 +0000
+Subject: [PATCH] Stage 6D: full Rizin/rz-ghidra import, persistent Xrefs tab,
+ Call Graph & CFG
+
+---
+ AGENTS.md                                     |   2 +-
+ README.md                                     |   9 +-
+ core/analysis/__init__.py                     |  26 +
+ core/analysis/call_graph.py                   | 564 ++++++++++++++++++
+ core/analysis/rizin_importer.py               | 391 ++++++++++++
+ core/backends/rizin_backend.py                | 248 +++++++-
+ core/i18n.py                                  |   6 +
+ gui/main_window.py                            | 116 ++++
+ gui/widgets/ai_dock.py                        |  16 +
+ gui/widgets/graph_widget.py                   | 427 +++++++++++++
+ gui/widgets/xrefs_panel.py                    | 207 +++++++
+ .../test_stage11_stage6d_rizin_and_graphs.py  | 454 ++++++++++++++
+ tests/test_stage5_agent_and_multiarch.py      |   2 +-
+ tests/test_stage6_agent_v2_inspector_git.py   |   4 +-
+ ...test_stage8_static_analysis_and_editors.py |   2 +-
+ verify_real_boards.py                         |   6 +-
+ 16 files changed, 2470 insertions(+), 10 deletions(-)
+ create mode 100644 core/analysis/call_graph.py
+ create mode 100644 core/analysis/rizin_importer.py
+ create mode 100644 gui/widgets/graph_widget.py
+ create mode 100644 gui/widgets/xrefs_panel.py
+ create mode 100644 tests/test_stage11_stage6d_rizin_and_graphs.py
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 2d9ca1d..e6f137d 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -45,7 +45,7 @@
+ - `core/behavioral_verifier.py` — `BehavioralVerifier` (`compare_executions`, `run_full_verification`, `verify_io_equivalence`).
+ - `core/hardware_manager.py` — обёртка над `avrdude` (чтение lock/fuse-битов вкл. UPDI `fuse0..fuse8`, Flash, EEPROM, запись Flash с защитой бутлоадера, 1200-bps touch для 32U4/Nano Every, динамические таймауты).
+ - `core/terminal/serial_client.py` — `SerialClient` (`open_port` / `close_port`, не перекрывать `QObject.connect` / `disconnect`).
+-- `gui/` — окно `MainWindow`, доки (`AIDockWidget` с 3 вкладками: Аудит/AI-Агент/Символы, `SerialDockWidget`), отдельное немодальное окно Git (`GitWindow` + безопасный `GitTerminalDialog`), редактор `CodeEditor` + `FindReplaceBar`, диалог `XrefsDialog`, подсветка, темы, диалоги.
++- `gui/` — окно `MainWindow` (левые вкладки: ASM, Строки, Hex & Энтропия, Граф Call/CFG `GraphWidget`), доки (`AIDockWidget` с 4 вкладками: Аудит/AI-Агент/Символы/Xrefs `XrefsPanelWidget`, `SerialDockWidget`), отдельное немодальное окно Git (`GitWindow` + безопасный `GitTerminalDialog`), редактор `CodeEditor` + `FindReplaceBar`, диалоги `XrefsDialog` и `FirmwareDiffDialog`, подсветка, темы.
+ 
+ ## 3. Обязательные правила безопасности и качества
+ 
+diff --git a/README.md b/README.md
+index fc78d1b..0739e67 100644
+--- a/README.md
++++ b/README.md
+@@ -554,7 +554,9 @@ class MyBackend(BaseBackend):
+ 
+ ## 7. Чего ещё нет и что нужно доработать
+ 
+-### Известные ограничения текущей версии (Stage 6C)
++### Известные ограничения текущей версии (Stage 6D)
++
++- Полная декомпиляция `pdg` и пакетный импорт Rizin (`aflj`/`afvj`/`axj`/`agfj`) требуют установленного бинарника `rizin` и плагина `rz-ghidra` (скачивается через **Настройки → Инструменты** или `python tools/install_rizin.py`); без них IDE работает полностью офлайн на `avr-objdump` / `objdump` / `capstone` и строит Call Graph / CFG напрямую из ASM.
+ - **Не-AVR архитектуры работают только в режиме Read-Only:** обратная сборка, побитовый round-trip, дамп/прошивка и встроенные карты SFR реализованы только для AVR. При этом для ARM Cortex-M и RISC-V теперь можно загружать официальные **CMSIS-SVD** файлы для расшифровки 32-битных MMIO-регистров (через `Инструменты → Загрузить описание МК (ATDF/SVD)...`).
+ - **Нет автоматического скачивания Rizin / `rz-ghidra`:** на Windows (~134 МБ) и Linux утилита ставится отдельной командой `python tools/install_rizin.py` или кнопкой в Настройках.
+ - **Data-Flow анализ и сигнатуры по умолчанию ориентированы на AVR:** для не-AVR пользователь может подключить свои сигнатуры (`.json`) и SVD-описания.
+@@ -570,6 +572,9 @@ class MyBackend(BaseBackend):
+ - **Stage 5C — Железо ARM и ESP32:** дамп/прошивка и отладка через `openocd` / `st-flash` / `pyocd` и `esptool`.
+ - ~~**Stage 6B — Глубокий статический анализ**~~ *(выполнено)*: Data-Flow / константы и маски SFR, AVR-GCC ABI и стековые фреймы, `switch/case`, структуры `ldd`/`std`, `PROGMEM`-таблицы и `wdt_busy_wait`.
+ - ~~**Stage 6C — Сигнатуры, импорт символов и сравнение прошивок**~~ *(выполнено)*: сигнатуры `avr-libc`/`libgcc`/Arduino Core (+ JSON), импорт `.elf`/`.map`/`.sym` в слой `imported`, парсеры ATDF/SVD, бинарный diff и «вычитание пустого скетча» Arduino.
+-- **Stage 6D — Полная интеграция Rizin / `rz-ghidra` и визуализация:**
++- ~~**Stage 6D — Полная интеграция Rizin / `rz-ghidra` и визуализация:**~~ *(выполнено)*:
++  - пакетный импорт `aflj` / `afvj` / `axj` / `pdg` (`core/analysis/rizin_importer.py`, `RizinBackend.analyze_firmware`, `get_function_cfg`) в слой `imported` (не затирает ручные правки `user`, поддерживает `Undo/Redo` и объединение Xrefs), меню **Инструменты → Импорт анализа Rizin**;
++  - постоянная вкладка **Xrefs** в правом доке (`gui/widgets/xrefs_panel.py`) с фильтрацией по тексту, типу ссылки (`call`/`jump`/`switch`/`read`/`write`/`data`/`string`) и фокусом по целевому адресу;
++  - интерактивная вкладка **Граф (Call / CFG)** (`core/analysis/call_graph.py`, `gui/widgets/graph_widget.py`) с масштабированием, перетаскиванием, выбором функции и глубины окрестности, подсветкой связанных рёбер, двойным кликом для перехода в ASM, переходом в CFG из контекстного меню ASM и экспортом в Graphviz `.dot` / PNG.
+   - импорт `aflj` / `afvj` / `axj` / `pdg` в `AnalysisDB`;
+   - постоянная вкладка Xrefs и интерактивный граф вызовов (Call Graph) / CFG.
+diff --git a/core/analysis/__init__.py b/core/analysis/__init__.py
+index d82721a..1ebd0c3 100644
+--- a/core/analysis/__init__.py
++++ b/core/analysis/__init__.py
+@@ -23,6 +23,16 @@ from core.analysis.binary_inspector import (
+     shannon_entropy,
+ )
+ from core.analysis.c_skeleton import generate_c_skeleton
++from core.analysis.call_graph import (
++    GraphData,
++    GraphEdge,
++    GraphNode,
++    build_call_graph,
++    build_cfg_from_asm,
++    build_cfg_from_rizin,
++    filter_call_graph_neighborhood,
++    layout_layered_graph,
++)
+ from core.analysis.chunker import CodeChunk, chunk_asm_by_functions, chunk_text
+ from core.analysis.code_tools import (
+     extract_asm_label,
+@@ -59,6 +69,11 @@ from core.analysis.firmware_diff import (
+     diff_firmware_images,
+     fingerprint_asm_functions,
+ )
++from core.analysis.rizin_importer import (
++    RizinImportReport,
++    apply_rizin_analysis,
++    build_decompiled_bundle,
++)
+ from core.analysis.signatures import (
+     FunctionSignatureRule,
+     SignatureDatabase,
+@@ -111,6 +126,9 @@ __all__ = [
+     "FunctionRecord",
+     "FunctionSignature",
+     "FunctionSignatureRule",
++    "GraphData",
++    "GraphEdge",
++    "GraphNode",
+     "HardwareDefs",
+     "ImportedSymbol",
+     "InterruptDesc",
+@@ -118,6 +136,7 @@ __all__ = [
+     "MemoryRegion",
+     "RegisterDesc",
+     "RegisterInfo",
++    "RizinImportReport",
+     "SignatureDatabase",
+     "SignatureMatch",
+     "SignatureMatchPass",
+@@ -128,7 +147,12 @@ __all__ = [
+     "SymbolImportReport",
+     "analyze_function_dataflow",
+     "apply_imported_symbols",
++    "apply_rizin_analysis",
+     "apply_subtraction_to_db",
++    "build_call_graph",
++    "build_cfg_from_asm",
++    "build_cfg_from_rizin",
++    "build_decompiled_bundle",
+     "chunk_asm_by_functions",
+     "chunk_text",
+     "detect_symbol_format",
+@@ -138,6 +162,7 @@ __all__ = [
+     "extract_asm_label",
+     "extract_asm_line_address",
+     "extract_cpp_outline",
++    "filter_call_graph_neighborhood",
+     "find_asm_symbol_line",
+     "find_cpp_definition",
+     "fingerprint_asm_functions",
+@@ -147,6 +172,7 @@ __all__ = [
+     "import_symbols_file",
+     "infer_function_signature",
+     "is_valid_identifier",
++    "layout_layered_graph",
+     "load_device_description",
+     "normalize_address",
+     "parse_atdf",
+diff --git a/core/analysis/call_graph.py b/core/analysis/call_graph.py
+new file mode 100644
+index 0000000..363badd
+--- /dev/null
++++ b/core/analysis/call_graph.py
+@@ -0,0 +1,564 @@
++"""
++Построение и послойная раскладка графа вызовов (Call Graph) и графа потока
++управления (CFG) без Qt и без внешних библиотек (Stage 6D).
++
++Поддерживает:
++- `build_call_graph(db, raw_asm)` — узлы из `AnalysisDB.functions` (или ASM),
++  рёбра из `callers`/`callees` и `db.xrefs` (`kind == "call"`).
++- `filter_call_graph_neighborhood(graph, center_id, depth=2)` — сфокусированная
++  окрестность функции (BFS вверх и вниз).
++- `build_cfg_from_asm(raw_asm, func_name_or_addr, db=None)` — CFG базовых блоков
++  AVR с переиспользованием `core.analysis.dataflow._build_cfg`.
++- `build_cfg_from_rizin(agfj_entry)` — CFG из JSON `agfj` (Rizin, для ARM/RISC-V/TriCore/PPC).
++- `layout_layered_graph(graph)` — детерминированная послойная раскладка с
++  обработкой циклов (`is_back_edge`) и барицентрической минимизацией пересечений.
++- `GraphData.to_dot()` — экспорт в формат Graphviz DOT.
++"""
++
++from __future__ import annotations
++
++import re
++from collections import defaultdict, deque
++from dataclasses import dataclass, field
++from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
++
++from core.analysis.analysis_db import AnalysisDB, normalize_address
++from core.analysis.dataflow import _build_cfg, is_cond_branch, resolve_branch_target
++from core.analysis.static_analyzer import ParsedInsn, _parse_asm_into_context, AnalysisContext
++from core.analysis.avr_hardware_defs import HardwareDefs
++
++_MAX_BLOCK_LINES = 12
++_SKIP_MNEMS = frozenset({"sbic", "sbis", "sbrc", "sbrs", "cpse"})
++_UNCOND_MNEMS = frozenset({"jmp", "rjmp", "ijmp", "eijmp", "ret", "reti"})
++_CALL_MNEMS = frozenset({"call", "rcall"})
++
++
++@dataclass
++class GraphNode:
++    node_id: str
++    title: str
++    subtitle: str = ""
++    body_lines: List[str] = field(default_factory=list)
++    address_hex: str = ""
++    role: str = "normal"  # "entry" | "isr" | "library" | "user" | "normal" | "bb"
++    layer: int = 0
++    x: float = 0.0
++    y: float = 0.0
++    width: float = 190.0
++    height: float = 52.0
++
++
++@dataclass
++class GraphEdge:
++    src: str
++    dst: str
++    kind: str = "call"  # "call" | "uncond" | "true" | "false"
++    weight: int = 1
++    is_back_edge: bool = False
++
++
++@dataclass
++class GraphData:
++    kind: str = "call"  # "call" | "cfg"
++    title: str = ""
++    nodes: Dict[str, GraphNode] = field(default_factory=dict)
++    edges: List[GraphEdge] = field(default_factory=list)
++    truncated: bool = False
++
++    def to_dot(self) -> str:
++        """Экспортирует граф в текстовый формат Graphviz DOT."""
++        lines = [f'digraph "{_dot_esc(self.title or self.kind)}" {{', '  node [shape=box, fontname="Consolas"];']
++        role_colors = {
++            "entry": "#0EA5E9",
++            "isr": "#F59E0B",
++            "library": "#64748B",
++            "user": "#10B981",
++            "normal": "#38BDF8",
++            "bb": "#6366F1",
++        }
++        for nid, nd in sorted(self.nodes.items()):
++            lbl_parts = [nd.title]
++            if nd.subtitle:
++                lbl_parts.append(nd.subtitle)
++            lbl_parts.extend(nd.body_lines)
++            lbl = "\\l".join(_dot_esc(p) for p in lbl_parts) + ("\\l" if nd.body_lines else "")
++            col = role_colors.get(nd.role, "#64748B")
++            lines.append(f'  "{_dot_esc(nid)}" [label="{lbl}", color="{col}"];')
++        edge_colors = {"true": "#22C55E", "false": "#EF4444", "uncond": "#94A3B8", "call": "#38BDF8"}
++        for ed in self.edges:
++            attrs = [f'color="{edge_colors.get(ed.kind, "#94A3B8")}"']
++            if ed.is_back_edge:
++                attrs.append("style=dashed")
++            if ed.kind in ("true", "false"):
++                attrs.append(f'label="{ed.kind[0].upper()}"')
++            elif ed.weight > 1:
++                attrs.append(f'label="x{ed.weight}"')
++            lines.append(f'  "{_dot_esc(ed.src)}" -> "{_dot_esc(ed.dst)}" [{", ".join(attrs)}];')
++        lines.append("}")
++        return "\n".join(lines)
++
++
++def _dot_esc(s: str) -> str:
++    return str(s).replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
++
++
++def _classify_func_role(name: str, tags: Sequence[str], is_entry: bool) -> str:
++    if name.startswith(("ISR_", "__vector_")):
++        return "isr"
++    if is_entry or name in ("reset_handler", "main", "setup", "loop", "entry0"):
++        return "entry"
++    tset = set(tags or ())
++    if "user_code" in tset:
++        return "user"
++    if "library" in tset or "base_sketch" in tset:
++        return "library"
++    return "normal"
++
++
++def _parse_asm_light(raw_asm: str, db: Optional[AnalysisDB] = None) -> AnalysisContext:
++    tmp_db = db if db is not None else AnalysisDB(mcu_type="atmega328p")
++    ctx = AnalysisContext(
++        raw_asm=raw_asm or "",
++        db=tmp_db,
++        mcu_type=tmp_db.mcu_type or "atmega328p",
++        architecture=tmp_db.architecture or "avr",
++        f_cpu=16_000_000,
++        hw_defs=HardwareDefs(mcu_type=tmp_db.mcu_type or "atmega328p"),
++    )
++    if raw_asm and raw_asm.strip():
++        _parse_asm_into_context(ctx)
++    return ctx
++
++
++def build_call_graph(
++    db: AnalysisDB,
++    raw_asm: str = "",
++    *,
++    max_nodes: int = 250,
++    hide_isolated: bool = False,
++) -> GraphData:
++    """Строит ориентированный граф вызовов функций из `AnalysisDB` (и опционально ASM)."""
++    gd = GraphData(kind="call", title=f"Call Graph ({db.mcu_type})")
++    fn_by_addr: Dict[str, Tuple[str, str, List[str], bool]] = {}  # ah -> (eff_name, orig_name, tags, is_entry)
++    name_to_addr: Dict[str, str] = {}
++
++    for ah, fn in sorted(db.functions.items(), key=lambda kv: kv[1].address):
++        rn = db.resolve_function_name(ah)
++        eff = str(rn.get("name") or fn.original_name) if isinstance(rn, dict) else fn.original_name
++        fn_by_addr[ah] = (eff, fn.original_name, list(fn.tags), bool(fn.is_entry))
++        name_to_addr[fn.original_name] = ah
++        name_to_addr[eff] = ah
++
++    ctx = _parse_asm_light(raw_asm, db) if raw_asm else None
++    if not fn_by_addr and ctx is not None:
++        for ah, fname in sorted(ctx.func_name_by_addr.items()):
++            fn_by_addr[ah] = (fname, fname, [], fname in ("reset_handler", "main"))
++            name_to_addr[fname] = ah
++
++    edge_weights: Dict[Tuple[str, str], int] = defaultdict(int)
++
++    # 1) Из FunctionRecord.callees / callers
++    for ah, fn in db.functions.items():
++        for callee in fn.callees:
++            try:
++                c_ah = normalize_address(callee)[1]
++            except Exception:
++                c_ah = name_to_addr.get(callee, "")
++            if c_ah and c_ah in fn_by_addr:
++                edge_weights[(ah, c_ah)] += 1
++        for caller in fn.callers:
++            try:
++                p_ah = normalize_address(caller)[1]
++            except Exception:
++                p_ah = name_to_addr.get(caller, "")
++            if p_ah and p_ah in fn_by_addr and (p_ah, ah) not in edge_weights:
++                edge_weights[(p_ah, ah)] += 1
++
++    # 2) Из db.xrefs (kind == "call")
++    for target_ah, items in db.xrefs.items():
++        if target_ah not in fn_by_addr:
++            continue
++        for it in items:
++            if str(it.get("kind") or "").lower() != "call":
++                continue
++            ff = str(it.get("from_func") or "")
++            src_ah = name_to_addr.get(ff, "")
++            if not src_ah and ff:
++                try:
++                    cand = normalize_address(ff)[1]
++                    if cand in fn_by_addr:
++                        src_ah = cand
++                except Exception:
++                    pass
++            if src_ah and src_ah in fn_by_addr:
++                edge_weights[(src_ah, target_ah)] += 1
++
++    # 3) Доп. сбор `call`/`rcall` из ASM, если рёбер пока нет
++    if not edge_weights and ctx is not None:
++        lbl_ints: Dict[str, int] = {}
++        for lbl, ah in ctx.label_to_addr.items():
++            try:
++                lbl_ints[lbl] = int(ah, 16)
++            except ValueError:
++                pass
++        for ah, insns in ctx.func_insns.items():
++            if ah not in fn_by_addr:
++                continue
++            for ins in insns:
++                if ins.mnemonic in _CALL_MNEMS:
++                    tgt = resolve_branch_target(ins, lbl_ints)
++                    if tgt is not None:
++                        _, tah = normalize_address(tgt)
++                        if tah in fn_by_addr:
++                            edge_weights[(ah, tah)] += 1
++
++    connected: Set[str] = set()
++    for u, v in edge_weights:
++        connected.add(u)
++        connected.add(v)
++
++    ordered_addrs = sorted(fn_by_addr.keys(), key=lambda a: int(a, 16))
++    if hide_isolated:
++        ordered_addrs = [a for a in ordered_addrs if a in connected]
++    if len(ordered_addrs) > max_nodes:
++        gd.truncated = True
++        # Предпочитаем entry/isr и связанные узлы
++        ordered_addrs.sort(
++            key=lambda a: (
++                0 if _classify_func_role(fn_by_addr[a][0], fn_by_addr[a][2], fn_by_addr[a][3]) in ("entry", "isr") else 1,
++                0 if a in connected else 1,
++                int(a, 16),
++            )
++        )
++        ordered_addrs = ordered_addrs[:max_nodes]
++
++    kept = set(ordered_addrs)
++    for ah in ordered_addrs:
++        eff, _orig, tags, is_entry = fn_by_addr[ah]
++        role = _classify_func_role(eff, tags, is_entry)
++        tag_note = f" [{', '.join(tags[:2])}]" if tags else ""
++        gd.nodes[ah] = GraphNode(
++            node_id=ah,
++            title=eff[:28],
++            subtitle=f"{ah}{tag_note}",
++            address_hex=ah,
++            role=role,
++        )
++
++    for (u, v), w in sorted(edge_weights.items()):
++        if u in kept and v in kept:
++            gd.edges.append(GraphEdge(src=u, dst=v, kind="call", weight=w))
++
++    return layout_layered_graph(gd)
++
++
++def filter_call_graph_neighborhood(
++    graph: GraphData,
++    center_id: str,
++    *,
++    depth: int = 2,
++    include_callers: bool = True,
++    include_callees: bool = True,
++) -> GraphData:
++    """Возвращает подграф в радиусе `depth` переходов от узла `center_id`."""
++    if center_id not in graph.nodes or depth <= 0:
++        return graph
++    out_adj: Dict[str, List[str]] = defaultdict(list)
++    in_adj: Dict[str, List[str]] = defaultdict(list)
++    for ed in graph.edges:
++        out_adj[ed.src].append(ed.dst)
++        in_adj[ed.dst].append(ed.src)
++
++    visited: Set[str] = {center_id}
++    if include_callees:
++        q: deque[Tuple[str, int]] = deque([(center_id, 0)])
++        while q:
++            u, d = q.popleft()
++            if d >= depth:
++                continue
++            for v in out_adj.get(u, ()):
++                if v not in visited:
++                    visited.add(v)
++                    q.append((v, d + 1))
++    if include_callers:
++        q2: deque[Tuple[str, int]] = deque([(center_id, 0)])
++        seen_up = {center_id}
++        while q2:
++            u, d = q2.popleft()
++            if d >= depth:
++                continue
++            for v in in_adj.get(u, ()):
++                visited.add(v)
++                if v not in seen_up:
++                    seen_up.add(v)
++                    q2.append((v, d + 1))
++
++    sub = GraphData(kind=graph.kind, title=f"{graph.nodes[center_id].title} (depth={depth})")
++    for nid in visited:
++        orig = graph.nodes[nid]
++        sub.nodes[nid] = GraphNode(
++            node_id=orig.node_id,
++            title=orig.title,
++            subtitle=orig.subtitle,
++            body_lines=list(orig.body_lines),
++            address_hex=orig.address_hex,
++            role="entry" if nid == center_id else orig.role,
++        )
++    for ed in graph.edges:
++        if ed.src in visited and ed.dst in visited:
++            sub.edges.append(GraphEdge(src=ed.src, dst=ed.dst, kind=ed.kind, weight=ed.weight))
++    return layout_layered_graph(sub)
++
++
++def build_cfg_from_asm(
++    raw_asm: str,
++    func_name_or_addr: str,
++    *,
++    db: Optional[AnalysisDB] = None,
++) -> GraphData:
++    """Строит CFG базовых блоков AVR для одной функции из ASM-листинга."""
++    ctx = _parse_asm_light(raw_asm, db)
++    target_ah = ""
++    query = (func_name_or_addr or "").strip()
++    if query in ctx.func_insns:
++        target_ah = query
++    elif query in ctx.label_to_addr and ctx.label_to_addr[query] in ctx.func_insns:
++        target_ah = ctx.label_to_addr[query]
++    else:
++        try:
++            cand = normalize_address(query)[1]
++            if cand in ctx.func_insns:
++                target_ah = cand
++        except Exception:
++            pass
++    if not target_ah and db is not None:
++        for ah, fn in db.functions.items():
++            rn = db.resolve_function_name(ah)
++            eff = str(rn.get("name") or fn.original_name) if isinstance(rn, dict) else fn.original_name
++            if query in (eff, fn.original_name) and ah in ctx.func_insns:
++                target_ah = ah
++                break
++
++    gd = GraphData(kind="cfg", title=f"CFG: {query}")
++    if not target_ah or not ctx.func_insns.get(target_ah):
++        return gd
++
++    insns: List[ParsedInsn] = [i for i in ctx.func_insns[target_ah] if not i.is_raw]
++    if not insns:
++        return gd
++
++    lbl_ints: Dict[str, int] = {}
++    for lbl, ah in ctx.label_to_addr.items():
++        try:
++            lbl_ints[lbl] = int(ah, 16)
++        except ValueError:
++            pass
++
++    blocks = _build_cfg(insns, lbl_ints)
++    start_to_bid = {insns[b.start].addr: b.block_id for b in blocks if b.start < len(insns)}
++    fn_title = ctx.func_name_by_addr.get(target_ah, target_ah)
++    if db is not None:
++        rn = db.resolve_function_name(target_ah)
++        if isinstance(rn, dict) and rn.get("name"):
++            fn_title = str(rn["name"])
++    gd.title = f"CFG: {fn_title} ({target_ah})"
++
++    for b in blocks:
++        nid = f"bb_{b.block_id}"
++        b_ins = insns[b.start : b.end]
++        ah = b_ins[0].addr_hex if b_ins else target_ah
++        lines: List[str] = []
++        for ins in b_ins[:_MAX_BLOCK_LINES]:
++            op_s = f" {ins.ops_raw}" if ins.ops_raw else ""
++            lines.append(f"{ins.addr_hex}: {ins.mnemonic}{op_s}"[:38])
++        if len(b_ins) > _MAX_BLOCK_LINES:
++            lines.append(f"... (+{len(b_ins) - _MAX_BLOCK_LINES} инстр.)")
++        gd.nodes[nid] = GraphNode(
++            node_id=nid,
++            title=f"BB{b.block_id} @ {ah}",
++            body_lines=lines,
++            address_hex=ah,
++            role="entry" if b.block_id == 0 else "bb",
++        )
++
++    for b in blocks:
++        src = f"bb_{b.block_id}"
++        last = insns[b.end - 1]
++        m = last.mnemonic
++        if is_cond_branch(m) and len(b.succs) == 2:
++            tgt = resolve_branch_target(last, lbl_ints)
++            t_bid = start_to_bid.get(tgt) if tgt is not None else None
++            for sb in b.succs:
++                ek = "true" if sb == t_bid else "false"
++                gd.edges.append(GraphEdge(src=src, dst=f"bb_{sb}", kind=ek))
++        elif m in _SKIP_MNEMS and len(b.succs) == 2:
++            for idx_s, sb in enumerate(b.succs):
++                ek = "false" if idx_s == 0 else "true"
++                gd.edges.append(GraphEdge(src=src, dst=f"bb_{sb}", kind=ek))
++        else:
++            for sb in b.succs:
++                ek = "uncond"
++                if is_cond_branch(m) and len(b.succs) == 1:
++                    tgt = resolve_branch_target(last, lbl_ints)
++                    ek = "true" if (tgt is not None and start_to_bid.get(tgt) == sb) else "false"
++                gd.edges.append(GraphEdge(src=src, dst=f"bb_{sb}", kind=ek))
++
++    return layout_layered_graph(gd, node_w=240, node_h_base=36, h_gap=48, v_gap=56)
++
++
++def build_cfg_from_rizin(agfj_entry: Dict[str, Any]) -> GraphData:
++    """Конвертирует объект функции из Rizin `agfj` в `GraphData`."""
++    fname = str(agfj_entry.get("name") or "fcn")
++    gd = GraphData(kind="cfg", title=f"CFG: {fname}")
++    blocks = agfj_entry.get("blocks") or []
++    addr_to_id: Dict[int, str] = {}
++    for idx, blk in enumerate(blocks):
++        if not isinstance(blk, dict) or "offset" not in blk:
++            continue
++        addr = int(blk["offset"])
++        addr_to_id[addr] = f"bb_{idx}"
++
++    for idx, blk in enumerate(blocks):
++        if not isinstance(blk, dict) or "offset" not in blk:
++            continue
++        addr = int(blk["offset"])
++        nid = addr_to_id[addr]
++        _, ah = normalize_address(addr)
++        ops = blk.get("ops") or []
++        lines: List[str] = []
++        for op in ops[:_MAX_BLOCK_LINES]:
++            if isinstance(op, dict):
++                oa = normalize_address(int(op.get("offset", addr)))[1]
++                dis = str(op.get("disasm") or op.get("opcode") or "")
++                lines.append(f"{oa}: {dis}"[:38])
++        if len(ops) > _MAX_BLOCK_LINES:
++            lines.append(f"... (+{len(ops) - _MAX_BLOCK_LINES})")
++        gd.nodes[nid] = GraphNode(
++            node_id=nid,
++            title=f"BB{idx} @ {ah}",
++            body_lines=lines,
++            address_hex=ah,
++            role="entry" if idx == 0 else "bb",
++        )
++        jmp = blk.get("jump")
++        fail = blk.get("fail")
++        if jmp is not None and int(jmp) in addr_to_id:
++            gd.edges.append(GraphEdge(src=nid, dst=addr_to_id[int(jmp)], kind="true" if fail is not None else "uncond"))
++        if fail is not None and int(fail) in addr_to_id:
++            gd.edges.append(GraphEdge(src=nid, dst=addr_to_id[int(fail)], kind="false"))
++
++    return layout_layered_graph(gd, node_w=240, node_h_base=36, h_gap=48, v_gap=56)
++
++
++def layout_layered_graph(
++    graph: GraphData,
++    *,
++    node_w: float = 195.0,
++    node_h_base: float = 52.0,
++    line_h: float = 15.0,
++    h_gap: float = 42.0,
++    v_gap: float = 56.0,
++) -> GraphData:
++    """Выполняет детерминированную послойную раскладку (Sugiyama-подобную, с циклами)."""
++    if not graph.nodes:
++        return graph
++
++    out_adj: Dict[str, List[str]] = defaultdict(list)
++    in_deg: Dict[str, int] = {nid: 0 for nid in graph.nodes}
++    for ed in graph.edges:
++        if ed.src in graph.nodes and ed.dst in graph.nodes and ed.src != ed.dst:
++            out_adj[ed.src].append(ed.dst)
++            in_deg[ed.dst] += 1
++
++    # 1) Назначение рангов (BFS от корней / entry-узлов с защитой от циклов)
++    rank: Dict[str, int] = {}
++    roots = [nid for nid, d in in_deg.items() if d == 0]
++    roots.sort(key=lambda nid: (0 if graph.nodes[nid].role == "entry" else 1, nid))
++    if not roots:
++        roots = sorted(graph.nodes.keys(), key=lambda nid: (0 if graph.nodes[nid].role == "entry" else 1, in_deg[nid], nid))[:1]
++
++    def _bfs_from(start_nodes: Sequence[str]) -> None:
++        q: deque[str] = deque()
++        for s in start_nodes:
++            if s not in rank:
++                rank[s] = 0
++                q.append(s)
++        while q:
++            u = q.popleft()
++            ru = rank[u]
++            for v in out_adj.get(u, ()):
++                if v not in rank:
++                    rank[v] = ru + 1
++                    q.append(v)
++
++    _bfs_from(roots)
++    # Добиваем оставшиеся циклические компоненты
++    while len(rank) < len(graph.nodes):
++        rem = [nid for nid in graph.nodes if nid not in rank]
++        rem.sort(key=lambda nid: (in_deg[nid], nid))
++        _bfs_from([rem[0]])
++
++    # Помечаем обратные рёбра (включая self-loop)
++    for ed in graph.edges:
++        ed.is_back_edge = (ed.src == ed.dst) or (rank.get(ed.src, 0) >= rank.get(ed.dst, 0))
++
++    # 2) Группировка по слоям + 2 прохода барицентрической сортировки
++    layers_map: Dict[int, List[str]] = defaultdict(list)
++    for nid, r in rank.items():
++        graph.nodes[nid].layer = r
++        layers_map[r].append(nid)
++    max_layer = max(layers_map.keys())
++    for r in range(max_layer + 1):
++        layers_map[r].sort()
++
++    preds_map: Dict[str, List[str]] = defaultdict(list)
++    succs_map: Dict[str, List[str]] = defaultdict(list)
++    for ed in graph.edges:
++        if not ed.is_back_edge and ed.src in graph.nodes and ed.dst in graph.nodes:
++            succs_map[ed.src].append(ed.dst)
++            preds_map[ed.dst].append(ed.src)
++
++    for _ in range(2):
++        for r in range(1, max_layer + 1):
++            prev_pos = {nid: i for i, nid in enumerate(layers_map[r - 1])}
++            layers_map[r].sort(
++                key=lambda nid: (
++                    sum(prev_pos[p] for p in preds_map[nid] if p in prev_pos) / max(1, sum(1 for p in preds_map[nid] if p in prev_pos))
++                    if any(p in prev_pos for p in preds_map[nid])
++                    else float(len(prev_pos)),
++                    nid,
++                )
++            )
++        for r in range(max_layer - 1, -1, -1):
++            next_pos = {nid: i for i, nid in enumerate(layers_map[r + 1])}
++            layers_map[r].sort(
++                key=lambda nid: (
++                    sum(next_pos[s] for s in succs_map[nid] if s in next_pos) / max(1, sum(1 for s in succs_map[nid] if s in next_pos))
++                    if any(s in next_pos for s in succs_map[nid])
++                    else float(len(next_pos)),
++                    nid,
++                )
++            )
++
++    # 3) Координаты (x, y), центрируем каждый слой по горизонтали
++    cur_y = 24.0
++    for r in range(max_layer + 1):
++        row = layers_map[r]
++        if not row:
++            continue
++        row_h = 0.0
++        for nid in row:
++            nd = graph.nodes[nid]
++            nd.width = node_w
++            nd.height = node_h_base + len(nd.body_lines) * line_h
++            row_h = max(row_h, nd.height)
++        total_w = len(row) * node_w + (len(row) - 1) * h_gap
++        cur_x = -total_w / 2.0
++        for nid in row:
++            nd = graph.nodes[nid]
++            nd.x = cur_x
++            nd.y = cur_y
++            cur_x += node_w + h_gap
++        cur_y += row_h + v_gap
++
++    return graph
+diff --git a/core/analysis/rizin_importer.py b/core/analysis/rizin_importer.py
+new file mode 100644
+index 0000000..352e3c2
+--- /dev/null
++++ b/core/analysis/rizin_importer.py
+@@ -0,0 +1,391 @@
++"""
++Импорт результатов анализа Rizin / `rz-ghidra` (`aflj`, `afvj`, `axj`, `pdg`)
++в `AnalysisDB` (Stage 6D, без Qt, работает с любым словарём вывода Rizin).
++
++Все изменения записываются одной транзакцией в слой `"imported"` (по умолчанию),
++поэтому никогда не затирают ручные правки `"user"` и откатываются одним `Undo`.
++"""
++
++from __future__ import annotations
++
++import re
++from dataclasses import dataclass, field
++from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
++
++from core.analysis.analysis_db import (
++    AnalysisDB,
++    AnnotationLayer,
++    FunctionRecord,
++    normalize_address,
++)
++from core.analysis.symbol_importer import sanitize_symbol_name
++
++_AUTO_RZ_PREFIX_RE = re.compile(r"^(?:fcn|sub|loc|unk|data|obj|reloc)\.[0-9a-fA-F]+$")
++_RZ_NAME_PREFIXES = ("sym.imp.", "sym.", "dbg.", "reloc.", "fcn.", "loc.")
++_PROTO_PREFIX_RE = re.compile(r"\b(?:sym\.imp\.|sym\.|dbg\.)")
++_XREF_KIND_MAP = {
++    "CALL": "call",
++    "CODE": "jump",
++    "JMP": "jump",
++    "CJMP": "jump",
++    "DATA": "data",
++    "STRN": "string",
++    "STRING": "string",
++    "READ": "read",
++    "WRITE": "write",
++}
++
++
++@dataclass
++class RizinImportReport:
++    """Сводка импорта данных Rizin (`aflj`/`afvj`/`axj`/`pdg`) в `AnalysisDB`."""
++
++    source: str = "rizin"
++    layer: str = "imported"
++    functions_registered: int = 0
++    functions_renamed: int = 0
++    prototypes_added: int = 0
++    vars_added: int = 0
++    xrefs_added: int = 0
++    decompiled_count: int = 0
++    shadowed_by_user: int = 0
++    skipped: int = 0
++    warnings: List[str] = field(default_factory=list)
++
++    def format_summary(self) -> str:
++        lines = [
++            f"Импорт анализа Rizin ({self.source}) — слой: {self.layer}",
++            f"Функций добавлено: {self.functions_registered} | переименовано: {self.functions_renamed} | прототипов: {self.prototypes_added}",
++            f"Локальных переменных/аргументов (afvj): {self.vars_added} | Xrefs (axj): {self.xrefs_added}",
++            f"Декомпилировано функций (pdg): {self.decompiled_count} | перекрыто слоем [user]: {self.shadowed_by_user}",
++        ]
++        if self.warnings:
++            lines.append("Предупреждения: " + "; ".join(self.warnings[:5]))
++        return "\n".join(lines)
++
++
++def _clean_rz_func_name(raw_name: str) -> Tuple[Optional[str], bool]:
++    """
++    Возвращает `(clean_ident, is_meaningful)`.
++    Имена вида `fcn.00000100` считаются автогенерированными (`is_meaningful=False`).
++    """
++    s = (raw_name or "").strip()
++    if not s:
++        return None, False
++    if _AUTO_RZ_PREFIX_RE.match(s):
++        return sanitize_symbol_name(s.replace(".", "_"), "sub"), False
++    for pref in _RZ_NAME_PREFIXES:
++        if s.startswith(pref):
++            s = s[len(pref) :]
++            break
++    if s.startswith(("sub_", "fcn_")) and re.fullmatch(r"(?:sub|fcn)_[0-9a-fA-F]+", s):
++        return sanitize_symbol_name(s, "sub"), False
++    clean = sanitize_symbol_name(s, "fn")
++    return clean, bool(clean)
++
++
++def _clean_rz_signature(sig: str) -> str:
++    s = _PROTO_PREFIX_RE.sub("", (sig or "").strip())
++    s = re.sub(r"\s+", " ", s)
++    s = s.replace(" (", "(")
++    if s.endswith(";"):
++        s = s[:-1].strip()
++    return s
++
++
++def _iter_afvj_vars(raw_vars: Any) -> List[Tuple[str, str, str, str]]:
++    """
++    Приводит вывод `afvj` (как Rizin 0.5–0.9 `list[dict]`, так и Rizin/r2 `dict[str, list]`)
++    к списку `(name, var_type, storage_key, role)`.
++    """
++    out: List[Tuple[str, str, str, str]] = []
++    if isinstance(raw_vars, dict):
++        for kind_key in ("reg", "sp", "bp"):
++            items = raw_vars.get(kind_key)
++            if not isinstance(items, list):
++                continue
++            for idx, it in enumerate(items):
++                if not isinstance(it, dict):
++                    continue
++                vname = str(it.get("name") or "").strip()
++                vtype = str(it.get("type") or "int").strip()
++                ref = it.get("ref")
++                if isinstance(ref, dict):
++                    base = str(ref.get("base") or kind_key)
++                    delta = ref.get("offset")
++                    slot = f"{base}{delta:+d}" if isinstance(delta, int) else f"{base}_{idx}"
++                elif isinstance(ref, str) and ref:
++                    slot = ref
++                else:
++                    slot = f"{kind_key}_{idx}"
++                role = "arg" if (it.get("arg") or vname.startswith("arg")) else "local"
++                if vname:
++                    out.append((vname, vtype, slot, role))
++    elif isinstance(raw_vars, list):
++        for idx, it in enumerate(raw_vars):
++            if not isinstance(it, dict):
++                continue
++            vname = str(it.get("name") or "").strip()
++            vtype = str(it.get("type") or "int").strip()
++            storage = it.get("storage")
++            if isinstance(storage, dict):
++                st_type = str(storage.get("type") or "var")
++                if "reg" in storage:
++                    slot = str(storage["reg"])
++                elif "stack" in storage:
++                    slot = f"stack{int(storage['stack']):+d}"
++                else:
++                    slot = f"{st_type}_{idx}"
++            elif isinstance(storage, str) and storage:
++                slot = storage
++            else:
++                slot = f"var_{idx}"
++            role = "arg" if (it.get("arg") or str(it.get("kind") or "") == "arg") else "local"
++            if vname:
++                out.append((vname, vtype, slot, role))
++    return out
++
++
++def apply_rizin_analysis(
++    db: AnalysisDB,
++    analysis_result: Dict[str, Any],
++    *,
++    layer: AnnotationLayer = "imported",
++    source_name: str = "rizin",
++    replace_layer: bool = False,
++    merge_xrefs: bool = True,
++) -> RizinImportReport:
++    """
++    Применяет словарь `RizinBackend.analyze_firmware(...)` к `AnalysisDB`
++    одной транзакцией в указанный слой (`"imported"` по умолчанию).
++    """
++    rep = RizinImportReport(source=source_name, layer=layer)
++    if not isinstance(analysis_result, dict):
++        raise ValueError("Некорректный результат анализа Rizin (ожидается dict).")
++    if analysis_result.get("success") is False:
++        raise ValueError(str(analysis_result.get("error") or "Анализ Rizin завершился ошибкой."))
++
++    for w in analysis_result.get("warnings") or ():
++        rep.warnings.append(str(w))
++
++    functions = analysis_result.get("functions") or []
++    vars_map = analysis_result.get("vars") or {}
++    xrefs_raw = analysis_result.get("xrefs") or []
++    decompiled = analysis_result.get("decompiled") or {}
++
++    addr_to_fn_name: Dict[int, str] = {}
++
++    with db.transaction(f"Импорт анализа Rizin ({source_name})", layer=layer):
++        if replace_layer:
++            db.clear_layer(layer)
++
++        # 1) Функции (`aflj`)
++        for item in functions:
++            if not isinstance(item, dict) or "offset" not in item:
++                continue
++            try:
++                faddr = int(item["offset"])
++                _, ah = normalize_address(faddr)
++            except Exception:
++                rep.skipped += 1
++                continue
++            raw_name = str(item.get("name") or "")
++            clean_name, meaningful = _clean_rz_func_name(raw_name)
++            orig_name = clean_name or f"sub_{faddr:04x}"
++            addr_to_fn_name[faddr] = orig_name
++
++            fsize = int(item.get("realsz") or item.get("size") or 0) or None
++            callers: List[str] = []
++            callees: List[str] = []
++            for cr in item.get("callrefs") or ():
++                if isinstance(cr, dict) and "addr" in cr and str(cr.get("type", "")).upper() in ("CALL", "C", ""):
++                    try:
++                        callees.append(normalize_address(int(cr["addr"]))[1])
++                    except Exception:
++                        pass
++            for xr in item.get("codexrefs") or ():
++                if isinstance(xr, dict) and "addr" in xr and str(xr.get("type", "")).upper() in ("CALL", "C", ""):
++                    try:
++                        callers.append(normalize_address(int(xr["addr"]))[1])
++                    except Exception:
++                        pass
++
++            existing_fn = db.functions.get(ah)
++            if existing_fn is None:
++                db._mutate(
++                    "functions",
++                    ah,
++                    FunctionRecord(
++                        address=faddr,
++                        address_hex=ah,
++                        original_name=orig_name,
++                        size=fsize,
++                        callers=sorted(set(callers)),
++                        callees=sorted(set(callees)),
++                        is_entry=(orig_name in ("main", "entry0", "reset_handler", "setup", "loop") or orig_name.startswith(("ISR_", "__vector_"))),
++                    ),
++                    f"Register Rizin function {orig_name}",
++                    layer,
++                )
++                rep.functions_registered += 1
++            elif fsize or callers or callees:
++                upd = existing_fn.model_copy(deep=True)
++                if fsize and not upd.size:
++                    upd.size = fsize
++                if callers:
++                    upd.callers = sorted(set(upd.callers) | set(callers))
++                if callees:
++                    upd.callees = sorted(set(upd.callees) | set(callees))
++                if upd != existing_fn:
++                    db._mutate("functions", ah, upd, f"Update Rizin metadata {ah}", layer)
++
++            if meaningful and clean_name:
++                try:
++                    res = db.set_function_name(
++                        ah,
++                        clean_name,
++                        layer=layer,
++                        author="rizin",
++                        rationale=f"Rizin aflj (оригинал: {raw_name})",
++                        confidence=0.85,
++                    )
++                    rep.functions_renamed += 1
++                    if res.get("shadowed_by") == "user":
++                        rep.shadowed_by_user += 1
++                except ValueError:
++                    rep.skipped += 1
++
++            sig = _clean_rz_signature(str(item.get("signature") or ""))
++            nargs = item.get("nargs")
++            nlocals = item.get("nlocals")
++            info_parts: List[str] = []
++            if fsize:
++                info_parts.append(f"размер {fsize} Б")
++            if isinstance(nargs, int):
++                info_parts.append(f"арг={nargs}")
++            if isinstance(nlocals, int):
++                info_parts.append(f"лок={nlocals}")
++            summary_txt = f"[RIZIN] {', '.join(info_parts)}" if info_parts else ""
++            if sig or summary_txt:
++                try:
++                    db.set_function_summary(
++                        ah,
++                        summary_txt,
++                        prototype=sig,
++                        layer=layer,
++                        author="rizin",
++                    )
++                    if sig:
++                        rep.prototypes_added += 1
++                except ValueError:
++                    pass
++
++        # 2) Локальные переменные и аргументы (`afvj`)
++        for raw_addr, rv in vars_map.items():
++            try:
++                faddr = int(raw_addr, 0) if isinstance(raw_addr, str) else int(raw_addr)
++                _, ah = normalize_address(faddr)
++            except Exception:
++                continue
++            for vname, vtype, slot, role in _iter_afvj_vars(rv):
++                clean_v = sanitize_symbol_name(vname, "var")
++                if not clean_v:
++                    rep.skipped += 1
++                    continue
++                try:
++                    db.set_variable_name(
++                        slot,
++                        clean_v,
++                        scope=ah,
++                        kind="variable",
++                        var_type=vtype[:64],
++                        layer=layer,
++                        author="rizin",
++                        rationale=f"Rizin afvj ({role}, {slot})",
++                        confidence=0.8,
++                    )
++                    rep.vars_added += 1
++                except ValueError:
++                    rep.skipped += 1
++
++        # 3) Отметка декомпилированных функций (`pdg`)
++        for raw_addr, code in decompiled.items():
++            if not str(code or "").strip():
++                continue
++            try:
++                faddr = int(raw_addr, 0) if isinstance(raw_addr, str) else int(raw_addr)
++                _, ah = normalize_address(faddr)
++                db.set_comment(ah, "Декомпилировано через Rizin / rz-ghidra (pdg)", kind="pre", layer=layer, author="rizin", verbosity="verbose")
++                rep.decompiled_count += 1
++            except Exception:
++                pass
++
++    # 4) Xrefs (`axj`) — объединяем без дубликатов
++    if xrefs_raw:
++        merged: Dict[str, List[Dict[str, Any]]] = {}
++        seen: set[Tuple[str, str, str]] = set()
++        if merge_xrefs:
++            for tk, items in db.xrefs.items():
++                merged[tk] = list(items)
++                for it in items:
++                    seen.add((tk, str(it.get("from_addr", "")), str(it.get("kind", ""))))
++
++        for xr in xrefs_raw:
++            if not isinstance(xr, dict):
++                continue
++            frm = xr.get("from", xr.get("addr"))
++            to = xr.get("to", xr.get("ref"))
++            if frm is None or to is None:
++                continue
++            try:
++                _, frm_hex = normalize_address(int(frm))
++                _, to_hex = normalize_address(int(to))
++            except Exception:
++                continue
++            raw_kind = str(xr.get("type") or xr.get("kind") or "DATA").strip().upper()
++            kind = _XREF_KIND_MAP.get(raw_kind, raw_kind.lower())
++            key = (to_hex, frm_hex, kind)
++            if key in seen:
++                continue
++            seen.add(key)
++            raw_fn = str(xr.get("fcn_name") or "")
++            fn_clean, _ = _clean_rz_func_name(raw_fn)
++            merged.setdefault(to_hex, []).append({
++                "from_addr": frm_hex,
++                "kind": kind,
++                "from_func": fn_clean or raw_fn or addr_to_fn_name.get(int(frm), ""),
++            })
++            rep.xrefs_added += 1
++        db.set_xrefs(merged)
++
++    return rep
++
++
++def build_decompiled_bundle(analysis_result: Dict[str, Any], db: Optional[AnalysisDB] = None) -> str:
++    """Объединяет все `pdg`-фрагменты из `analyze_firmware` в один C-текст."""
++    decompiled = analysis_result.get("decompiled") or {}
++    if not decompiled:
++        return ""
++    blocks: List[str] = [
++        f"// === Декомпиляция Rizin / rz-ghidra ({len(decompiled)} функций) ===",
++        "",
++    ]
++    items: List[Tuple[int, str]] = []
++    for k, v in decompiled.items():
++        if str(v or "").strip():
++            try:
++                items.append((int(k, 0) if isinstance(k, str) else int(k), str(v).strip()))
++            except Exception:
++                pass
++    items.sort(key=lambda pair: pair[0])
++    for addr, code in items:
++        _, ah = normalize_address(addr)
++        title = ah
++        if db is not None:
++            rn = db.resolve_function_name(ah)
++            if isinstance(rn, dict) and rn.get("name"):
++                title = f"{rn['name']} ({ah})"
++        blocks.append(f"// --- {title} ---")
++        blocks.append(code)
++        blocks.append("")
++    return "\n".join(blocks)
+diff --git a/core/backends/rizin_backend.py b/core/backends/rizin_backend.py
+index 46ae4cc..930ef72 100644
+--- a/core/backends/rizin_backend.py
++++ b/core/backends/rizin_backend.py
+@@ -32,6 +32,70 @@ from core.mcu_profiles import get_mcu_profile
+ _MAX_DISASM_INSNS = 25_000
+ 
+ 
++def _safe_json_loads(text: str) -> Any:
++    s = (text or "").strip()
++    if not s:
++        return None
++    try:
++        return json.loads(s)
++    except json.JSONDecodeError:
++        # Иногда rizin печатает служебную строку до/после JSON — ищем первый `[` или `{`
++        for ch, end_ch in (("[", "]"), ("{", "}")):
++            i = s.find(ch)
++            j = s.rfind(end_ch)
++            if i != -1 and j > i:
++                try:
++                    return json.loads(s[i : j + 1])
++                except json.JSONDecodeError:
++                    pass
++    return None
++
++
++def _parse_tagged_rz_output(
++    text: str,
++    m_var: str,
++    m_pdg: str,
++    all_vars: Dict[int, Any],
++    decompiled: Dict[int, str],
++) -> None:
++    cur_kind = ""
++    cur_addr = -1
++    buf: List[str] = []
++
++    def _flush() -> None:
++        if cur_addr < 0 or not cur_kind:
++            return
++        payload = "\n".join(buf).strip()
++        if cur_kind == "var":
++            parsed = _safe_json_loads(payload)
++            if parsed is not None:
++                all_vars[cur_addr] = parsed
++        elif cur_kind == "pdg" and payload:
++            decompiled[cur_addr] = payload
++
++    for line in (text or "").splitlines():
++        s = line.strip()
++        if s.startswith(m_var):
++            _flush()
++            cur_kind = "var"
++            try:
++                cur_addr = int(s[len(m_var) :])
++            except ValueError:
++                cur_addr = -1
++            buf = []
++        elif s.startswith(m_pdg):
++            _flush()
++            cur_kind = "pdg"
++            try:
++                cur_addr = int(s[len(m_pdg) :])
++            except ValueError:
++                cur_addr = -1
++            buf = []
++        else:
++            buf.append(line)
++    _flush()
++
++
+ def _iter_rizin_candidates(base_dir: Path) -> List[Path]:
+     """Ищет исполняемые файлы rizin / r2 в каталоге, bin/ и вложенных папках Cutter-*/rizin-*."""
+     names = ("rizin.exe", "rizin", "r2.exe", "r2") if os.name == "nt" else ("rizin", "r2", "rizin.exe", "r2.exe")
+@@ -195,7 +259,189 @@ class RizinBackend(BaseBackend):
+         code = (out or "").strip()
+         if not code:
+             return {"success": False, "error": f"rz-ghidra не вернул псевдо-C для адреса 0x{target_addr:04X}."}
+-        return {"success": True, "address": target_addr, "code": code, "version": info["version"]}
++        return {
++            "success": True,
++            "address": target_addr,
++            "address_hex": f"0x{target_addr:04X}",
++            "code": code,
++            "version": info["version"],
++        }
++
++    def analyze_firmware(
++        self,
++        input_firmware: Union[str, Path],
++        mcu_type: str = "atmega328p",
++        *,
++        level: str = "aa",
++        include_vars: bool = True,
++        include_xrefs: bool = True,
++        include_decompile: bool = False,
++        max_vars_funcs: int = 200,
++        max_decompile: int = 25,
++    ) -> Dict[str, Any]:
++        """
++        Выполняет анализ прошивки в Rizin и извлекает `aflj` (функции),
++        `axj` (xrefs), опционально `afvj` (локальные переменные/аргументы)
++        и `pdg` (псевдо-C через `rz-ghidra`).
++        """
++        info = self.get_version_info()
++        if not info["installed"]:
++            return {
++                "success": False,
++                "error": "Rizin не найден. Установите его через Настройки → Тулчейн или `python tools/install_rizin.py`.",
++            }
++        prof = get_mcu_profile(mcu_type)
++        if not prof:
++            return {"success": False, "error": f"Неизвестный профиль МК: {mcu_type}"}
++
++        safe_level = level if level in ("a", "aa", "aaa", "aaaa") else "aa"
++        rz_arch, rz_bits = prof.get("rizin_arch", (prof.get("architecture", "arm"), 32))
++        rz_cpu = prof.get("rizin_cpu")
++        big_endian = prof.get("endianness") == "big"
++        loaded = load_firmware_segments(Path(input_firmware), default_base_addr=int(prof.get("default_base_addr", 0)))
++        if not loaded:
++            return {"success": False, "error": "Файл прошивки пуст."}
++
++        exe = Path(info["path"])
++        all_functions: List[Dict[str, Any]] = []
++        all_xrefs: List[Dict[str, Any]] = []
++        all_vars: Dict[int, Any] = {}
++        decompiled: Dict[int, str] = {}
++        warnings: List[str] = []
++        do_decomp = bool(include_decompile and info.get("has_ghidra"))
++        if include_decompile and not info.get("has_ghidra"):
++            warnings.append("Плагин rz-ghidra не найден — декомпиляция pdg пропущена.")
++
++        m_xref = "__MCU_RZ_XREFS__"
++        m_var = "__MCU_RZ_VAR__"
++        m_pdg = "__MCU_RZ_PDG__"
++
++        with tempfile.TemporaryDirectory(prefix="mcu_rz_an_") as tmp:
++            tmp_p = Path(tmp)
++            for idx, (_sec_name, start, raw) in enumerate(loaded):
++                seg_file = tmp_p / f"seg_{idx}.bin"
++                seg_file.write_bytes(raw)
++
++                cmds = [safe_level, "aflj"]
++                if include_xrefs:
++                    cmds.extend([f"?e {m_xref}", "axj"])
++                try:
++                    out = self._run_rizin_cmd(
++                        exe,
++                        seg_file,
++                        arch=str(rz_arch),
++                        bits=int(rz_bits),
++                        base_addr=int(start),
++                        big_endian=big_endian,
++                        cpu=str(rz_cpu) if rz_cpu else None,
++                        commands="; ".join(cmds),
++                    )
++                except Exception as exc:
++                    return {"success": False, "error": str(exc)}
++
++                if include_xrefs and m_xref in out:
++                    part_fn, _, part_xr = out.partition(m_xref)
++                else:
++                    part_fn, part_xr = out, ""
++
++                seg_funcs: List[Dict[str, Any]] = []
++                parsed_fn = _safe_json_loads(part_fn)
++                if isinstance(parsed_fn, list):
++                    for item in parsed_fn:
++                        if isinstance(item, dict) and "offset" in item:
++                            seg_funcs.append(item)
++                            all_functions.append(item)
++
++                if include_xrefs and part_xr.strip():
++                    parsed_xr = _safe_json_loads(part_xr)
++                    if isinstance(parsed_xr, list):
++                        for item in parsed_xr:
++                            if isinstance(item, dict):
++                                all_xrefs.append(item)
++
++                # Второй проход для переменных `afvj` и (опционально) `pdg` одним запуском на сегмент
++                want_var_addrs = [int(f["offset"]) for f in seg_funcs[: max(0, int(max_vars_funcs))]] if include_vars else []
++                want_pdg_addrs = (
++                    [int(f["offset"]) for f in seg_funcs[: max(0, int(max_decompile) - len(decompiled))]]
++                    if do_decomp
++                    else []
++                )
++                if want_var_addrs or want_pdg_addrs:
++                    sub_cmds = [safe_level]
++                    for fa in want_var_addrs:
++                        sub_cmds.append(f"?e {m_var}{fa}")
++                        sub_cmds.append(f"afvj @ 0x{fa:x}")
++                    for fa in want_pdg_addrs:
++                        sub_cmds.append(f"?e {m_pdg}{fa}")
++                        sub_cmds.append(f"pdg @ 0x{fa:x}")
++                    try:
++                        out2 = self._run_rizin_cmd(
++                            exe,
++                            seg_file,
++                            arch=str(rz_arch),
++                            bits=int(rz_bits),
++                            base_addr=int(start),
++                            big_endian=big_endian,
++                            cpu=str(rz_cpu) if rz_cpu else None,
++                            commands="; ".join(sub_cmds),
++                        )
++                        _parse_tagged_rz_output(out2, m_var, m_pdg, all_vars, decompiled)
++                    except Exception as exc:
++                        warnings.append(f"Доп. извлечение afvj/pdg (сегмент {idx}): {exc}")
++
++        return {
++            "success": True,
++            "version": info["version"],
++            "has_ghidra": bool(info.get("has_ghidra")),
++            "mcu_type": mcu_type,
++            "functions": all_functions,
++            "vars": all_vars,
++            "xrefs": all_xrefs,
++            "decompiled": decompiled,
++            "warnings": warnings,
++        }
++
++    def get_function_cfg(
++        self,
++        input_firmware: Union[str, Path],
++        address: int,
++        mcu_type: str = "atmega328p",
++    ) -> Dict[str, Any]:
++        """Возвращает CFG функции из Rizin (`agfj @ addr`)."""
++        info = self.get_version_info()
++        if not info["installed"]:
++            return {"success": False, "error": "Rizin не найден."}
++        prof = get_mcu_profile(mcu_type)
++        if not prof:
++            return {"success": False, "error": f"Неизвестный профиль МК: {mcu_type}"}
++        rz_arch, rz_bits = prof.get("rizin_arch", (prof.get("architecture", "arm"), 32))
++        rz_cpu = prof.get("rizin_cpu")
++        big_endian = prof.get("endianness") == "big"
++        loaded = load_firmware_segments(Path(input_firmware), default_base_addr=int(prof.get("default_base_addr", 0)))
++        if not loaded:
++            return {"success": False, "error": "Файл прошивки пуст."}
++        target_addr = max(0, int(address))
++        chosen = next((s for s in loaded if s[1] <= target_addr < s[1] + len(s[2])), loaded[0])
++        with tempfile.TemporaryDirectory(prefix="mcu_rz_cfg_") as td:
++            bin_file = Path(td) / "seg.bin"
++            bin_file.write_bytes(chosen[2])
++            try:
++                out = self._run_rizin_cmd(
++                    Path(info["path"]),
++                    bin_file,
++                    arch=str(rz_arch),
++                    bits=int(rz_bits),
++                    base_addr=int(chosen[1]),
++                    big_endian=big_endian,
++                    cpu=str(rz_cpu) if rz_cpu else None,
++                    commands=f"aa; s 0x{target_addr:x}; af; agfj @ 0x{target_addr:x}",
++                )
++            except Exception as exc:
++                return {"success": False, "error": str(exc)}
++        parsed = _safe_json_loads(out)
++        if not isinstance(parsed, list) or not parsed:
++            return {"success": False, "error": f"Rizin не вернул CFG для 0x{target_addr:04X}."}
++        return {"success": True, "address": target_addr, "cfg": parsed[0]}
+ 
+     def _run_rizin_cmd(
+         self,
+diff --git a/core/i18n.py b/core/i18n.py
+index 285442c..f36fc39 100644
+--- a/core/i18n.py
++++ b/core/i18n.py
+@@ -73,6 +73,7 @@ TRANSLATIONS = {
+         "ai_tab_audit": "Аудит",
+         "ai_tab_agent": "AI-Агент",
+         "ai_tab_symbols": "Символы",
++        "ai_tab_xrefs": "Xrefs",
+         "agent_run": "Запустить",
+         "agent_stop": "Стоп",
+         "agent_read_only": "Только чтение (без правок)",
+@@ -89,6 +90,7 @@ TRANSLATIONS = {
+         "agent_review_chk": "Ревью перед применением",
+         "tab_strings": "Строки (Strings)",
+         "tab_hex_entropy": "Hex & Энтропия",
++        "tab_graph": "Граф (Call / CFG)",
+         "ai_tab_git": "Git",
+         "btn_save_asm": "Сохранить ASM",
+         "btn_save_cpp": "Сохранить C++",
+@@ -109,6 +111,7 @@ TRANSLATIONS = {
+         "btn_load_device_desc": "Загрузить описание МК (ATDF/SVD)...",
+         "btn_load_signatures": "Загрузить сигнатуры (.json)...",
+         "btn_firmware_diff": "Сравнить прошивки / Вычесть скетч...",
++        "btn_rizin_import": "Импорт анализа Rizin (aflj/afvj/axj)...",
+         "btn_export_renamed_asm": "Экспорт ASM",
+         "chk_substitute_operands": "Подменять имена",
+         "chk_hide_auto": "Скрыть [AUTO]",
+@@ -175,6 +178,7 @@ TRANSLATIONS = {
+         "ai_tab_audit": "Audit",
+         "ai_tab_agent": "AI Agent",
+         "ai_tab_symbols": "Symbols",
++        "ai_tab_xrefs": "Xrefs",
+         "agent_run": "Run",
+         "agent_stop": "Stop",
+         "agent_read_only": "Read-only (no edits)",
+@@ -191,6 +195,7 @@ TRANSLATIONS = {
+         "agent_review_chk": "Review before apply",
+         "tab_strings": "Strings",
+         "tab_hex_entropy": "Hex & Entropy",
++        "tab_graph": "Graph (Call / CFG)",
+         "ai_tab_git": "Git",
+         "btn_save_asm": "Save ASM",
+         "btn_save_cpp": "Save C++",
+@@ -211,6 +216,7 @@ TRANSLATIONS = {
+         "btn_load_device_desc": "Load Device Desc (ATDF/SVD)...",
+         "btn_load_signatures": "Load Signatures (.json)...",
+         "btn_firmware_diff": "Compare Firmware / Subtract Sketch...",
++        "btn_rizin_import": "Import Rizin Analysis (aflj/afvj/axj)...",
+         "btn_export_renamed_asm": "Export ASM",
+         "chk_substitute_operands": "Substitute names",
+         "chk_hide_auto": "Hide [AUTO]",
+diff --git a/gui/main_window.py b/gui/main_window.py
+index ea41153..6e35ec5 100644
+--- a/gui/main_window.py
++++ b/gui/main_window.py
+@@ -37,6 +37,7 @@ from core.analysis.code_tools import (
+ )
+ from core.analysis.device_desc import DeviceDescription, load_device_description
+ from core.analysis.firmware_diff import FunctionDiffReport, apply_subtraction_to_db
++from core.analysis.rizin_importer import apply_rizin_analysis, build_decompiled_bundle
+ from core.analysis.signatures import SignatureDatabase
+ from core.analysis.static_analyzer import StaticAnalysisPipeline
+ from core.analysis.symbol_importer import apply_imported_symbols, import_symbols_file
+@@ -64,6 +65,7 @@ from gui.widgets.dump_mcu_dialog import DumpMcuDialog
+ from gui.widgets.firmware_diff_dialog import FirmwareDiffDialog
+ from gui.widgets.flash_mcu_dialog import FlashMcuDialog
+ from gui.widgets.git_window import GitWindow
++from gui.widgets.graph_widget import GraphWidget
+ from gui.widgets.help_dialog import HelpDialog
+ from gui.widgets.hex_entropy_widget import HexEntropyWidget
+ from gui.widgets.serial_dock import SerialDockWidget
+@@ -194,6 +196,21 @@ class PipelineWorker(QThread):
+                 )
+                 self.result_ready.emit({"type": "rizin_decompile", "result": res})
+ 
++            elif self.action_name == "rizin_import":
++                rz = RizinBackend(custom_rizin_path=self.kwargs.get("custom_rizin_path"))
++                res = rz.analyze_firmware(
++                    self.kwargs["firmware_path"],
++                    mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
++                    include_vars=True,
++                    include_xrefs=True,
++                    include_decompile=bool(self.kwargs.get("include_decompile", False)),
++                )
++                self.result_ready.emit({
++                    "type": "rizin_import",
++                    "result": res,
++                    "include_decompile": bool(self.kwargs.get("include_decompile", False)),
++                })
++
+             elif self.action_name == "compile_cpp":
+                 compiler = self.kwargs["compiler"]
+                 res = compiler.compile_cpp(
+@@ -481,6 +498,7 @@ class MainWindow(QMainWindow):
+         self.act_m_load_desc = self.tools_menu.addAction(tr("btn_load_device_desc"), self.action_load_device_desc)
+         self.act_m_load_sigs = self.tools_menu.addAction(tr("btn_load_signatures"), self.action_load_signatures)
+         self.act_m_fw_diff = self.tools_menu.addAction(tr("btn_firmware_diff"), self.action_firmware_diff)
++        self.act_m_rizin_import = self.tools_menu.addAction(tr("btn_rizin_import"), self.action_rizin_import)
+         self.tools_menu.addSeparator()
+         self.act_m_git = self.tools_menu.addAction(tr("btn_open_git"), self.action_open_git_window)
+         self.act_m_git.setShortcut(QKeySequence("Ctrl+Shift+G"))
+@@ -603,11 +621,14 @@ class MainWindow(QMainWindow):
+         self.strings_widget = StringsWidget(self)
+         self.strings_widget.string_selected.connect(self._jump_to_hex)
+         self.hex_entropy_widget = HexEntropyWidget(self)
++        self.graph_widget = GraphWidget(self, theme_name=theme_name)
++        self.graph_widget.address_selected.connect(self._jump_to_asm_target)
+ 
+         self.left_tabs = QTabWidget(self)
+         self.left_tabs.addTab(asm_container, tr("tab_asm"))
+         self.left_tabs.addTab(self.strings_widget, tr("tab_strings"))
+         self.left_tabs.addTab(self.hex_entropy_widget, tr("tab_hex_entropy"))
++        self.left_tabs.addTab(self.graph_widget, tr("tab_graph"))
+         splitter.addWidget(self.left_tabs)
+ 
+         cpp_container = QWidget()
+@@ -679,6 +700,7 @@ class MainWindow(QMainWindow):
+         self.ai_dock.promote_symbol_requested.connect(self.action_promote_symbol)
+         self.ai_dock.symbol_activated.connect(self._jump_to_asm_target)
+         self.ai_dock.finding_activated.connect(self._jump_to_asm_target)
++        self.ai_dock.xref_activated.connect(self._jump_to_asm_target)
+ 
+         self.dock_ai = QDockWidget(tr("dock_ai"), self)
+         self.dock_ai.setWidget(self.ai_dock)
+@@ -897,12 +919,29 @@ class MainWindow(QMainWindow):
+         self.act_m_undo.setEnabled(self.analysis_db.can_undo)
+         self.act_m_redo.setEnabled(self.analysis_db.can_redo)
+         self.ai_dock.set_bugs(self.analysis_db.list_findings())
++        self.ai_dock.set_xrefs(self.analysis_db.xrefs, name_resolver=self._resolve_addr_label)
++        self.graph_widget.set_data(self.analysis_db, self._raw_asm_cache)
+         if self._overlay_enabled:
+             anchor_addr, anchor_line = self._current_asm_anchor()
+             self.asm_editor.setPlainText(self._render_asm_overlay(self._raw_asm_cache))
+             self._restore_asm_anchor(anchor_addr, anchor_line)
+         self._sync_asm_bookmarks()
+ 
++    def _resolve_addr_label(self, addr_hex: str) -> str:
++        fn = self.analysis_db.functions.get(addr_hex)
++        if fn is not None:
++            rn = self.analysis_db.resolve_function_name(addr_hex)
++            if isinstance(rn, dict) and rn.get("name"):
++                return str(rn["name"])
++            return fn.original_name
++        sym = self.analysis_db.symbols.get(addr_hex)
++        if sym is not None:
++            rs = self.analysis_db.resolve_symbol(addr_hex)
++            if isinstance(rs, dict) and rs.get("name"):
++                return str(rs["name"])
++            return sym.original_name
++        return ""
++
+     def _persist_analysis_db(self) -> None:
+         if self.current_project_dir:
+             try:
+@@ -1053,6 +1092,7 @@ class MainWindow(QMainWindow):
+         self.act_m_load_desc.setText(tr("btn_load_device_desc"))
+         self.act_m_load_sigs.setText(tr("btn_load_signatures"))
+         self.act_m_fw_diff.setText(tr("btn_firmware_diff"))
++        self.act_m_rizin_import.setText(tr("btn_rizin_import"))
+         self.act_m_git.setText(tr("btn_open_git"))
+         self.act_m_git_term.setText(tr("btn_git_terminal"))
+ 
+@@ -1088,6 +1128,7 @@ class MainWindow(QMainWindow):
+         self.left_tabs.setTabText(0, tr("tab_asm"))
+         self.left_tabs.setTabText(1, tr("tab_strings"))
+         self.left_tabs.setTabText(2, tr("tab_hex_entropy"))
++        self.left_tabs.setTabText(3, tr("tab_graph"))
+         self.dock_ai.setWindowTitle(tr("dock_ai"))
+         self.btn_toggle_terminal.setToolTip(tr("dock_terminal"))
+         self.btn_toggle_ai.setToolTip(tr("dock_ai"))
+@@ -1137,6 +1178,7 @@ class MainWindow(QMainWindow):
+         self.cpp_highlighter.set_theme(theme_name)
+         self.ai_dock.apply_theme(theme_name)
+         self.dock_terminal.apply_theme(theme_name)
++        self.graph_widget.apply_theme(theme_name)
+ 
+     def open_settings(self):
+         prev_lang = config.get("language")
+@@ -1930,6 +1972,10 @@ class MainWindow(QMainWindow):
+         act_promote.triggered.connect(self._asm_promote_at_cursor)
+ 
+         menu.addSeparator()
++        act_cfg = menu.addAction("Показать CFG функции в графе")
++        act_cfg.setEnabled(addr is not None or kind == "function")
++        act_cfg.triggered.connect(self._asm_show_cfg_at_cursor)
++
+         act_decomp = menu.addAction("Декомпилировать в C (Rizin / rz-ghidra)")
+         orig_fw = self.pm.get_original_firmware_path() if self.current_project_dir else None
+         act_decomp.setEnabled(addr is not None and orig_fw is not None and orig_fw.is_file())
+@@ -2045,6 +2091,54 @@ class MainWindow(QMainWindow):
+         dlg.address_selected.connect(self._jump_to_asm_target)
+         dlg.exec()
+ 
++    def _asm_show_cfg_at_cursor(self) -> None:
++        kind, key, _ = self._resolve_symbol_at_asm_cursor()
++        target = ""
++        if kind == "function" and key in self.analysis_db.functions:
++            target = self.analysis_db.functions[key].address_hex
++        if not target:
++            addr_hex = extract_asm_line_address(self.asm_editor.textCursor().block().text())
++            if addr_hex:
++                addr_int, _ = normalize_address(addr_hex)
++                best = None
++                for fn in self.analysis_db.functions.values():
++                    if fn.address <= addr_int:
++                        if best is None or fn.address > best.address:
++                            best = fn
++                target = best.address_hex if best is not None else addr_hex
++        if not target:
++            self.statusBar().showMessage("Не удалось определить функцию для построения CFG.")
++            return
++        self.graph_widget.set_data(self.analysis_db, self._raw_asm_cache)
++        self.graph_widget.show_function_cfg(target)
++        self.left_tabs.setCurrentWidget(self.graph_widget)
++
++    def action_rizin_import(self) -> None:
++        orig_fw = self.pm.get_original_firmware_path() if self.current_project_dir else None
++        if orig_fw is None or not orig_fw.is_file():
++            QMessageBox.warning(self, "Внимание", "Сначала откройте проект с оригинальной прошивкой.")
++            return
++        ans = QMessageBox.question(
++            self,
++            "Импорт анализа Rizin",
++            "Запустить Rizin (aflj / afvj / axj) и загрузить результаты в слой 'imported'?\n\n"
++            "Также выполнить пакетную декомпиляцию через rz-ghidra (pdg, до 25 функций)?",
++            QMessageBox.StandardButton.Yes
++            | QMessageBox.StandardButton.No
++            | QMessageBox.StandardButton.Cancel,
++            QMessageBox.StandardButton.No,
++        )
++        if ans == QMessageBox.StandardButton.Cancel:
++            return
++        self._start_worker(
++            "rizin_import",
++            "Импорт анализа Rizin (aflj / afvj / axj)...",
++            firmware_path=orig_fw,
++            mcu_type=self.current_mcu,
++            include_decompile=(ans == QMessageBox.StandardButton.Yes),
++            custom_rizin_path=config.get("custom_rizin_path") or None,
++        )
++
+     def _asm_decompile_at_cursor(self) -> None:
+         orig_fw = self.pm.get_original_firmware_path() if self.current_project_dir else None
+         if orig_fw is None or not orig_fw.is_file():
+@@ -2525,6 +2619,28 @@ class MainWindow(QMainWindow):
+                 self.statusBar().showMessage("✗ Найдены ошибки синтаксиса C++.")
+                 QMessageBox.warning(self, "Ошибки синтаксиса C++", err_txt[:3000])
+ 
++        elif w_type == "rizin_import":
++            if res.get("success"):
++                rep = apply_rizin_analysis(self.analysis_db, res, layer="imported")
++                self._refresh_analysis_views()
++                self._persist_analysis_db()
++                if data.get("include_decompile"):
++                    bundle = build_decompiled_bundle(res, db=self.analysis_db)
++                    if bundle.strip():
++                        existing = self.cpp_editor.toPlainText()
++                        if not existing.strip():
++                            self.cpp_editor.setPlainText(bundle)
++                        else:
++                            self.cpp_editor.setPlainText(existing.rstrip() + "\n\n" + bundle)
++                        self._refresh_cpp_outline()
++                self.statusBar().showMessage(
++                    f"Rizin импортирован: ф-ций {rep.functions_registered}, имён {rep.functions_renamed}, "
++                    f"переменных {rep.vars_added}, xrefs {rep.xrefs_added}."
++                )
++                QMessageBox.information(self, "Импорт анализа Rizin", rep.format_summary())
++            else:
++                QMessageBox.warning(self, "Rizin", str(res.get("error") or "Ошибка анализа Rizin."))
++
+         elif w_type == "rizin_decompile":
+             if res.get("success"):
+                 code = str(res.get("code") or "").strip()
+diff --git a/gui/widgets/ai_dock.py b/gui/widgets/ai_dock.py
+index 2ee88cb..c787617 100644
+--- a/gui/widgets/ai_dock.py
++++ b/gui/widgets/ai_dock.py
+@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
+ from core.config_manager import config
+ from core.i18n import tr
+ from gui.theme_manager import get_editor_palette
++from gui.widgets.xrefs_panel import XrefsPanelWidget
+ 
+ _FINDING_ADDR_RE = re.compile(r"@\s*(0x[0-9a-fA-F]+)")
+ 
+@@ -37,6 +38,7 @@ class AIDockWidget(QWidget):
+     promote_symbol_requested = Signal(str)    # symbol_key
+     symbol_activated = Signal(str)            # address_hex or symbol key
+     finding_activated = Signal(str)           # address_hex
++    xref_activated = Signal(str)              # address_hex
+     open_settings_requested = Signal()
+ 
+     def __init__(self, parent=None, theme_name: str = "dark"):
+@@ -207,6 +209,11 @@ class AIDockWidget(QWidget):
+ 
+         self.tabs.addTab(sym_tab, tr("ai_tab_symbols"))
+ 
++        # --- Вкладка 4: Постоянная панель Xrefs ---
++        self.xrefs_panel = XrefsPanelWidget(self, theme_name=theme_name)
++        self.xrefs_panel.address_selected.connect(self.xref_activated.emit)
++        self.tabs.addTab(self.xrefs_panel, tr("ai_tab_xrefs"))
++
+         self.update_ai_mode_banner()
+         self.apply_theme(theme_name)
+ 
+@@ -335,12 +342,14 @@ class AIDockWidget(QWidget):
+         self.v1_sha.setStyleSheet(f"font-size: 10px; color: {self._pal['text_muted']};")
+         self.lbl_history.setStyleSheet(f"font-size: 11px; color: {self._pal['text_muted']};")
+         self.lbl_symbols_count.setStyleSheet(f"font-size: 11px; color: {self._pal['text_muted']};")
++        self.xrefs_panel.apply_theme(theme_name)
+         self.update_ai_mode_banner()
+ 
+     def retranslate_ui(self) -> None:
+         self.tabs.setTabText(0, tr("ai_tab_audit"))
+         self.tabs.setTabText(1, tr("ai_tab_agent"))
+         self.tabs.setTabText(2, tr("ai_tab_symbols"))
++        self.tabs.setTabText(3, tr("ai_tab_xrefs"))
+         self.v1_group.setTitle(tr("v1_title"))
+         self.v2_group.setTitle(tr("v2_title"))
+         self.bugs_group.setTitle(tr("bugs_title"))
+@@ -422,3 +431,10 @@ class AIDockWidget(QWidget):
+     def set_notes(self, notes: str):
+         # Используем setPlainText вместо setText, чтобы исключить HTML/rich-text инъекцию от LLM
+         self.ai_notes.setPlainText(str(notes or ""))
++
++    def set_xrefs(self, xrefs_map: dict[str, list[dict[str, Any]]], name_resolver=None) -> None:
++        self.xrefs_panel.set_xrefs(xrefs_map, name_resolver=name_resolver)
++
++    def focus_xref_target(self, target_addr: str) -> None:
++        self.xrefs_panel.focus_on_target(target_addr)
++        self.tabs.setCurrentWidget(self.xrefs_panel)
+diff --git a/gui/widgets/graph_widget.py b/gui/widgets/graph_widget.py
+new file mode 100644
+index 0000000..45e9521
+--- /dev/null
++++ b/gui/widgets/graph_widget.py
+@@ -0,0 +1,427 @@
++# gui/widgets/graph_widget.py
++"""Интерактивный виджет графа вызовов (Call Graph) и CFG базовых блоков (Stage 6D)."""
++
++from __future__ import annotations
++
++import math
++from pathlib import Path
++from typing import Dict, List, Optional, Tuple
++
++from PySide6.QtCore import QPointF, QRectF, Qt, Signal
++from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QWheelEvent
++from PySide6.QtWidgets import (
++    QCheckBox,
++    QComboBox,
++    QFileDialog,
++    QGraphicsItem,
++    QGraphicsPathItem,
++    QGraphicsRectItem,
++    QGraphicsScene,
++    QGraphicsSimpleTextItem,
++    QGraphicsView,
++    QHBoxLayout,
++    QLabel,
++    QMessageBox,
++    QPushButton,
++    QVBoxLayout,
++    QWidget,
++)
++
++from core.analysis.analysis_db import AnalysisDB
++from core.analysis.call_graph import (
++    GraphData,
++    GraphEdge,
++    GraphNode,
++    build_call_graph,
++    build_cfg_from_asm,
++    filter_call_graph_neighborhood,
++)
++from gui.theme_manager import get_editor_palette
++
++
++class _GraphView(QGraphicsView):
++    """QGraphicsView с плавным масштабированием колёсиком мыши и перетаскиванием."""
++
++    def __init__(self, scene: QGraphicsScene, parent: Optional[QWidget] = None):
++        super().__init__(scene, parent)
++        self.setRenderHint(QPainter.RenderHint.Antialiasing, True)
++        self.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
++        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
++        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
++        self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
++        self._zoom_factor = 1.0
++
++    def wheelEvent(self, event: QWheelEvent) -> None:
++        delta = event.angleDelta().y()
++        if delta == 0:
++            return
++        factor = 1.15 if delta > 0 else (1.0 / 1.15)
++        self.apply_zoom(factor)
++
++    def apply_zoom(self, factor: float) -> None:
++        new_z = self._zoom_factor * factor
++        if 0.12 <= new_z <= 4.5:
++            self._zoom_factor = new_z
++            self.scale(factor, factor)
++
++    def reset_zoom(self) -> None:
++        self.resetTransform()
++        self._zoom_factor = 1.0
++
++
++class _NodeItem(QGraphicsRectItem):
++    """Интерактивный прямоугольный узел графа с двойным кликом."""
++
++    def __init__(
++        self,
++        node: GraphNode,
++        on_activate,
++        on_select,
++    ):
++        super().__init__(0, 0, node.width, node.height)
++        self.node = node
++        self._on_activate = on_activate
++        self._on_select = on_select
++        self.setPos(node.x, node.y)
++        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
++        self.setCursor(Qt.CursorShape.PointingHandCursor)
++        self.setZValue(2)
++        self.setToolTip(f"{node.title}\n{node.subtitle}" if node.subtitle else node.title)
++
++    def mousePressEvent(self, event) -> None:
++        super().mousePressEvent(event)
++        if self._on_select:
++            self._on_select(self.node.node_id)
++
++    def mouseDoubleClickEvent(self, event) -> None:
++        super().mouseDoubleClickEvent(event)
++        if self._on_activate and self.node.address_hex:
++            self._on_activate(self.node.address_hex)
++
++
++class GraphWidget(QWidget):
++    """Панель интерактивного графа вызовов (Call Graph) и CFG функции."""
++
++    address_selected = Signal(str)
++
++    def __init__(self, parent: Optional[QWidget] = None, *, theme_name: str = "dark"):
++        super().__init__(parent)
++        self._db: Optional[AnalysisDB] = None
++        self._raw_asm: str = ""
++        self._theme = theme_name
++        self._pal = get_editor_palette(theme_name)
++        self._full_call_graph: Optional[GraphData] = None
++        self._current_graph: GraphData = GraphData()
++        self._edge_items: List[Tuple[GraphEdge, QGraphicsPathItem]] = []
++        self._selected_node_id: str = ""
++
++        lay = QVBoxLayout(self)
++        lay.setContentsMargins(4, 4, 4, 4)
++        lay.setSpacing(4)
++
++        bar = QHBoxLayout()
++        self.cmb_mode = QComboBox()
++        self.cmb_mode.addItem("Call Graph (вызовы)", "call")
++        self.cmb_mode.addItem("CFG функции", "cfg")
++        self.cmb_mode.currentIndexChanged.connect(self._on_controls_changed)
++
++        self.cmb_func = QComboBox()
++        self.cmb_func.setMinimumWidth(180)
++        self.cmb_func.setEditable(True)
++        self.cmb_func.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
++        self.cmb_func.currentIndexChanged.connect(self._on_controls_changed)
++
++        self.cmb_depth = QComboBox()
++        self.cmb_depth.addItem("Весь граф", 0)
++        self.cmb_depth.addItem("Глубина 1", 1)
++        self.cmb_depth.addItem("Глубина 2", 2)
++        self.cmb_depth.addItem("Глубина 3", 3)
++        self.cmb_depth.setCurrentIndex(2)
++        self.cmb_depth.currentIndexChanged.connect(self._on_controls_changed)
++
++        self.chk_hide_iso = QCheckBox("Скрыть одиночные")
++        self.chk_hide_iso.setChecked(True)
++        self.chk_hide_iso.stateChanged.connect(self._rebuild_and_render)
++
++        self.btn_refresh = QPushButton("Обновить")
++        self.btn_refresh.clicked.connect(self._rebuild_and_render)
++        self.btn_fit = QPushButton("Вписать")
++        self.btn_fit.clicked.connect(self.fit_graph)
++        self.btn_dot = QPushButton(".dot")
++        self.btn_dot.setToolTip("Экспортировать в Graphviz DOT")
++        self.btn_dot.clicked.connect(self.export_dot)
++        self.btn_png = QPushButton("PNG")
++        self.btn_png.setToolTip("Сохранить изображение графа")
++        self.btn_png.clicked.connect(self.export_png)
++
++        bar.addWidget(self.cmb_mode)
++        bar.addWidget(QLabel("Функция:"))
++        bar.addWidget(self.cmb_func, 1)
++        bar.addWidget(self.cmb_depth)
++        bar.addWidget(self.chk_hide_iso)
++        bar.addWidget(self.btn_refresh)
++        bar.addWidget(self.btn_fit)
++        bar.addWidget(self.btn_dot)
++        bar.addWidget(self.btn_png)
++        lay.addLayout(bar)
++
++        self.scene = QGraphicsScene(self)
++        self.view = _GraphView(self.scene, self)
++        lay.addWidget(self.view, 1)
++
++        self.lbl_status = QLabel("Граф пуст. Выполните дизассемблирование и автоанализ.")
++        lay.addWidget(self.lbl_status)
++
++        self.apply_theme(theme_name)
++
++    def apply_theme(self, theme_name: str) -> None:
++        self._theme = theme_name
++        self._pal = get_editor_palette(theme_name)
++        self.scene.setBackgroundBrush(QBrush(QColor(self._pal["editor_bg"])))
++        self.lbl_status.setStyleSheet(f"font-size: 11px; color: {self._pal['text_muted']};")
++        self._render_graph(self._current_graph)
++
++    def set_data(self, db: Optional[AnalysisDB], raw_asm: str) -> None:
++        self._db = db
++        self._raw_asm = raw_asm or ""
++        self._populate_func_combo()
++        self._rebuild_and_render()
++
++    def show_function_cfg(self, func_name_or_addr: str) -> None:
++        """Переключает виджет в режим CFG для указанной функции."""
++        self.cmb_mode.blockSignals(True)
++        self.cmb_mode.setCurrentIndex(1)
++        self.cmb_mode.blockSignals(False)
++        self.cmb_func.blockSignals(True)
++        idx = self.cmb_func.findData(func_name_or_addr)
++        if idx < 0:
++            for i in range(self.cmb_func.count()):
++                if func_name_or_addr in self.cmb_func.itemText(i):
++                    idx = i
++                    break
++        if idx >= 0:
++            self.cmb_func.setCurrentIndex(idx)
++        else:
++            self.cmb_func.setEditText(func_name_or_addr)
++        self.cmb_func.blockSignals(False)
++        self._on_controls_changed()
++
++    def _populate_func_combo(self) -> None:
++        prev = self.cmb_func.currentData() or self.cmb_func.currentText()
++        self.cmb_func.blockSignals(True)
++        self.cmb_func.clear()
++        self.cmb_func.addItem("(все функции)", "")
++        if self._db is not None:
++            for ah, fn in sorted(self._db.functions.items(), key=lambda kv: kv[1].address):
++                rn = self._db.resolve_function_name(ah)
++                eff = str(rn.get("name") or fn.original_name) if isinstance(rn, dict) else fn.original_name
++                self.cmb_func.addItem(f"{eff} ({ah})", ah)
++        if prev:
++            idx = self.cmb_func.findData(prev)
++            if idx >= 0:
++                self.cmb_func.setCurrentIndex(idx)
++        self.cmb_func.blockSignals(False)
++
++    def _rebuild_and_render(self) -> None:
++        self._full_call_graph = None
++        if self._db is not None:
++            self._full_call_graph = build_call_graph(
++                self._db, self._raw_asm, hide_isolated=self.chk_hide_iso.isChecked()
++            )
++            # Если скрытие одиночных оставило пусто, покажем все
++            if not self._full_call_graph.nodes and self._db.functions:
++                self._full_call_graph = build_call_graph(self._db, self._raw_asm, hide_isolated=False)
++        self._on_controls_changed()
++
++    def _on_controls_changed(self) -> None:
++        mode = str(self.cmb_mode.currentData() or "call")
++        is_call = mode == "call"
++        self.cmb_depth.setVisible(is_call)
++        self.chk_hide_iso.setVisible(is_call)
++
++        sel_data = str(self.cmb_func.currentData() or "").strip()
++        sel_text = self.cmb_func.currentText().strip()
++        target = sel_data or ("" if sel_text == "(все функции)" else sel_text.split(" (")[0])
++
++        if is_call:
++            base = self._full_call_graph or GraphData(kind="call")
++            depth = int(self.cmb_depth.currentData() or 0)
++            if target and target in base.nodes and depth > 0:
++                gd = filter_call_graph_neighborhood(base, target, depth=depth)
++            else:
++                gd = base
++        else:
++            if not target and self._db and self._db.functions:
++                first_fn = min(self._db.functions.values(), key=lambda f: f.address)
++                target = first_fn.address_hex
++            gd = build_cfg_from_asm(self._raw_asm, target, db=self._db) if target else GraphData(kind="cfg")
++
++        self._current_graph = gd
++        self._selected_node_id = ""
++        self._render_graph(gd)
++        self.fit_graph()
++
++    def _role_border_color(self, role: str) -> str:
++        return {
++            "entry": self._pal["accent"],
++            "isr": self._pal["hl_warning"],
++            "library": self._pal["text_muted"],
++            "user": self._pal["hl_number"],
++            "bb": self._pal["hl_label"],
++            "normal": self._pal["accent_text"],
++        }.get(role, self._pal["border_strong"])
++
++    def _render_graph(self, gd: GraphData) -> None:
++        self.scene.clear()
++        self._edge_items.clear()
++        if not gd.nodes:
++            self.lbl_status.setText("Нет узлов для отображения.")
++            return
++
++        title_font = QFont("Consolas", 9, QFont.Weight.Bold)
++        sub_font = QFont("Consolas", 8)
++        body_font = QFont("Consolas", 8)
++
++        # 1) Рёбра
++        for ed in gd.edges:
++            u = gd.nodes.get(ed.src)
++            v = gd.nodes.get(ed.dst)
++            if u is None or v is None:
++                continue
++            path, tip, angle = self._edge_path(u, v, ed.is_back_edge)
++            # Стрелка
++            arrow_len = 8.0
++            p1 = QPointF(tip.x() - arrow_len * math.cos(angle - 0.45), tip.y() - arrow_len * math.sin(angle - 0.45))
++            p2 = QPointF(tip.x() - arrow_len * math.cos(angle + 0.45), tip.y() - arrow_len * math.sin(angle + 0.45))
++            path.moveTo(tip)
++            path.lineTo(p1)
++            path.moveTo(tip)
++            path.lineTo(p2)
++
++            pitem = self.scene.addPath(path, self._edge_pen(ed, highlighted=False))
++            pitem.setZValue(1)
++            self._edge_items.append((ed, pitem))
++
++        # 2) Узлы
++        surf_bg = QColor(self._pal["surface_hover"])
++        fg_col = QColor(self._pal["text"])
++        muted_col = QColor(self._pal["text_muted"])
++
++        for nd in gd.nodes.values():
++            rect = _NodeItem(nd, self._activate_addr, self._select_node)
++            rect.setBrush(QBrush(surf_bg))
++            rect.setPen(QPen(QColor(self._role_border_color(nd.role)), 2.0))
++            self.scene.addItem(rect)
++
++            t = QGraphicsSimpleTextItem(nd.title, rect)
++            t.setFont(title_font)
++            t.setBrush(QBrush(fg_col))
++            t.setPos(8, 6)
++
++            y_cur = 22.0
++            if nd.subtitle:
++                st = QGraphicsSimpleTextItem(nd.subtitle, rect)
++                st.setFont(sub_font)
++                st.setBrush(QBrush(muted_col))
++                st.setPos(8, y_cur)
++                y_cur += 14.0
++
++            for bl in nd.body_lines:
++                bi = QGraphicsSimpleTextItem(bl, rect)
++                bi.setFont(body_font)
++                bi.setBrush(QBrush(fg_col))
++                bi.setPos(8, y_cur)
++                y_cur += 15.0
++
++        br = self.scene.itemsBoundingRect().adjusted(-60, -60, 60, 60)
++        self.scene.setSceneRect(br)
++        trunc = " (усечено до лимита)" if gd.truncated else ""
++        self.lbl_status.setText(
++            f"{gd.title} — узлов: {len(gd.nodes)}, рёбер: {len(gd.edges)}{trunc}. "
++            "Двойной клик по узлу → переход в ASM."
++        )
++
++    def _edge_pen(self, ed: GraphEdge, *, highlighted: bool) -> QPen:
++        col_hex = {
++            "true": self._pal["hl_number"],
++            "false": self._pal["hl_warning"],
++            "uncond": self._pal["text_muted"],
++            "call": self._pal["accent_text"],
++        }.get(ed.kind, self._pal["text_muted"])
++        col = QColor(col_hex)
++        if not highlighted and self._selected_node_id:
++            col.setAlpha(65)
++        pen = QPen(col, 2.4 if highlighted else 1.3)
++        if ed.is_back_edge:
++            pen.setStyle(Qt.PenStyle.DashLine)
++        return pen
++
++    @staticmethod
++    def _edge_path(u: GraphNode, v: GraphNode, is_back: bool) -> Tuple[QPainterPath, QPointF, float]:
++        path = QPainterPath()
++        if not is_back:
++            p0 = QPointF(u.x + u.width / 2.0, u.y + u.height)
++            p3 = QPointF(v.x + v.width / 2.0, v.y)
++            dy = max(24.0, (p3.y() - p0.y()) * 0.5)
++            c1 = QPointF(p0.x(), p0.y() + dy)
++            c2 = QPointF(p3.x(), p3.y() - dy)
++            path.moveTo(p0)
++            path.cubicTo(c1, c2, p3)
++            angle = math.atan2(p3.y() - c2.y(), p3.x() - c2.x())
++            return path, p3, angle
++        # Обратное ребро — обходная дуга справа
++        p0 = QPointF(u.x + u.width, u.y + u.height * 0.5)
++        p3 = QPointF(v.x + v.width, v.y + v.height * 0.5)
++        bump = max(36.0, abs(p0.y() - p3.y()) * 0.25)
++        rx = max(p0.x(), p3.x()) + bump
++        c1 = QPointF(rx, p0.y())
++        c2 = QPointF(rx, p3.y())
++        path.moveTo(p0)
++        path.cubicTo(c1, c2, p3)
++        angle = math.atan2(p3.y() - c2.y(), p3.x() - c2.x())
++        return path, p3, angle
++
++    def _select_node(self, node_id: str) -> None:
++        self._selected_node_id = "" if self._selected_node_id == node_id else node_id
++        for ed, pitem in self._edge_items:
++            hl = bool(self._selected_node_id) and (ed.src == self._selected_node_id or ed.dst == self._selected_node_id)
++            pitem.setPen(self._edge_pen(ed, highlighted=hl))
++
++    def _activate_addr(self, addr_hex: str) -> None:
++        self.address_selected.emit(addr_hex)
++
++    def fit_graph(self) -> None:
++        if self.scene.items():
++            self.view.reset_zoom()
++            self.view.fitInView(self.scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
++
++    def export_dot(self) -> None:
++        if not self._current_graph.nodes:
++            return
++        path, _ = QFileDialog.getSaveFileName(self, "Экспорт графа в DOT", "graph.dot", "Graphviz DOT (*.dot);;All (*.*)")
++        if not path:
++            return
++        try:
++            Path(path).write_text(self._current_graph.to_dot(), encoding="utf-8")
++        except OSError as exc:
++            QMessageBox.critical(self, "Ошибка сохранения DOT", str(exc))
++
++    def export_png(self) -> None:
++        if not self._current_graph.nodes:
++            return
++        path, _ = QFileDialog.getSaveFileName(self, "Экспорт графа в PNG", "graph.png", "PNG (*.png);;All (*.*)")
++        if not path:
++            return
++        rect: QRectF = self.scene.sceneRect()
++        w = max(100, min(4096, int(rect.width())))
++        h = max(100, min(4096, int(rect.height())))
++        img = QImage(w, h, QImage.Format.Format_ARGB32)
++        img.fill(QColor(self._pal["editor_bg"]))
++        painter = QPainter(img)
++        try:
++            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
++            self.scene.render(painter, QRectF(0, 0, w, h), rect)
++        finally:
++            painter.end()
++        if not img.save(path, "PNG"):
++            QMessageBox.critical(self, "Ошибка сохранения PNG", f"Не удалось сохранить {path}")
+diff --git a/gui/widgets/xrefs_panel.py b/gui/widgets/xrefs_panel.py
+new file mode 100644
+index 0000000..0f93e16
+--- /dev/null
++++ b/gui/widgets/xrefs_panel.py
+@@ -0,0 +1,207 @@
++# gui/widgets/xrefs_panel.py
++"""Постоянная вкладка перекрёстных ссылок (Xrefs) с поиском и фильтрацией (Stage 6D)."""
++
++from __future__ import annotations
++
++from typing import Any, Callable, Dict, List, Optional
++
++from PySide6.QtCore import QPoint, Qt, Signal
++from PySide6.QtWidgets import (
++    QComboBox,
++    QHBoxLayout,
++    QHeaderView,
++    QLabel,
++    QLineEdit,
++    QMenu,
++    QPushButton,
++    QTreeWidget,
++    QTreeWidgetItem,
++    QVBoxLayout,
++    QWidget,
++)
++
++from gui.theme_manager import get_editor_palette
++
++_MAX_VISIBLE_ROWS = 4000
++
++
++class XrefsPanelWidget(QWidget):
++    """Постоянная панель просмотра, фильтрации и навигации по всем Xrefs."""
++
++    address_selected = Signal(str)
++
++    def __init__(self, parent: Optional[QWidget] = None, *, theme_name: str = "dark"):
++        super().__init__(parent)
++        self._rows: List[Dict[str, str]] = []
++        self._targets_total: int = 0
++        self._focus_target: str = ""
++        self._pal = get_editor_palette(theme_name)
++
++        lay = QVBoxLayout(self)
++        lay.setContentsMargins(4, 4, 4, 4)
++        lay.setSpacing(4)
++
++        top = QHBoxLayout()
++        self.ed_search = QLineEdit()
++        self.ed_search.setPlaceholderText("Фильтр (адрес, функция, цель)...")
++        self.ed_search.textChanged.connect(self._rebuild_tree)
++
++        self.cmb_kind = QComboBox()
++        for lbl, val in (
++            ("Все типы", ""),
++            ("call", "call"),
++            ("jump", "jump"),
++            ("switch", "switch"),
++            ("read", "read"),
++            ("write", "write"),
++            ("data", "data"),
++            ("string", "string"),
++        ):
++            self.cmb_kind.addItem(lbl, val)
++        self.cmb_kind.currentIndexChanged.connect(self._rebuild_tree)
++
++        self.btn_clear = QPushButton("×")
++        self.btn_clear.setFixedWidth(26)
++        self.btn_clear.setToolTip("Сбросить фильтр и фокус")
++        self.btn_clear.clicked.connect(self.clear_filter)
++
++        top.addWidget(self.ed_search, 1)
++        top.addWidget(self.cmb_kind)
++        top.addWidget(self.btn_clear)
++        lay.addLayout(top)
++
++        self.lbl_focus = QLabel("")
++        self.lbl_focus.setVisible(False)
++        lay.addWidget(self.lbl_focus)
++
++        self.tree = QTreeWidget()
++        self.tree.setHeaderLabels(["Откуда", "Функция", "Тип", "Цель", "Имя цели"])
++        self.tree.setRootIsDecorated(False)
++        self.tree.setAlternatingRowColors(True)
++        self.tree.setSortingEnabled(True)
++        hdr = self.tree.header()
++        hdr.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
++        hdr.setStretchLastSection(True)
++        self.tree.itemDoubleClicked.connect(self._on_double_click)
++        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
++        self.tree.customContextMenuRequested.connect(self._on_context_menu)
++        lay.addWidget(self.tree, 1)
++
++        self.lbl_count = QLabel("Ссылок: 0")
++        lay.addWidget(self.lbl_count)
++
++        self.apply_theme(theme_name)
++
++    def apply_theme(self, theme_name: str) -> None:
++        self._pal = get_editor_palette(theme_name)
++        muted = self._pal["text_muted"]
++        acc = self._pal["accent_text"]
++        self.lbl_count.setStyleSheet(f"font-size: 11px; color: {muted};")
++        self.lbl_focus.setStyleSheet(f"font-size: 11px; color: {acc}; font-weight: bold;")
++
++    def set_xrefs(
++        self,
++        xrefs_map: Dict[str, List[Dict[str, Any]]],
++        name_resolver: Optional[Callable[[str], str]] = None,
++    ) -> None:
++        rows: List[Dict[str, str]] = []
++        targets = 0
++        for target_addr, items in sorted((xrefs_map or {}).items()):
++            if not items:
++                continue
++            targets += 1
++            tname = ""
++            if name_resolver is not None:
++                try:
++                    tname = str(name_resolver(target_addr) or "")
++                except Exception:
++                    tname = ""
++            for it in items:
++                rows.append({
++                    "from_addr": str(it.get("from_addr") or ""),
++                    "from_func": str(it.get("from_func") or ""),
++                    "kind": str(it.get("kind") or "").lower(),
++                    "target_addr": str(target_addr),
++                    "target_name": tname,
++                })
++        self._rows = rows
++        self._targets_total = targets
++        self._rebuild_tree()
++
++    def focus_on_target(self, target_addr: str) -> None:
++        self._focus_target = (target_addr or "").strip().lower()
++        if self._focus_target:
++            self.lbl_focus.setText(f"Фокус на цели: {target_addr} (нажмите × для сброса)")
++            self.lbl_focus.setVisible(True)
++        else:
++            self.lbl_focus.setVisible(False)
++        self._rebuild_tree()
++
++    def clear_filter(self) -> None:
++        self._focus_target = ""
++        self.lbl_focus.setVisible(False)
++        self.ed_search.blockSignals(True)
++        self.cmb_kind.blockSignals(True)
++        self.ed_search.clear()
++        self.cmb_kind.setCurrentIndex(0)
++        self.ed_search.blockSignals(False)
++        self.cmb_kind.blockSignals(False)
++        self._rebuild_tree()
++
++    def _rebuild_tree(self) -> None:
++        q = self.ed_search.text().strip().lower()
++        kind_f = str(self.cmb_kind.currentData() or "").lower()
++        foc = self._focus_target
++
++        self.tree.setSortingEnabled(False)
++        self.tree.clear()
++        shown = 0
++        matched = 0
++        for r in self._rows:
++            if foc and r["target_addr"].lower() != foc and r["from_addr"].lower() != foc:
++                continue
++            if kind_f and r["kind"] != kind_f:
++                continue
++            if q and not (
++                q in r["from_addr"].lower()
++                or q in r["from_func"].lower()
++                or q in r["target_addr"].lower()
++                or q in r["target_name"].lower()
++            ):
++                continue
++            matched += 1
++            if shown < _MAX_VISIBLE_ROWS:
++                item = QTreeWidgetItem([
++                    r["from_addr"],
++                    r["from_func"],
++                    r["kind"],
++                    r["target_addr"],
++                    r["target_name"],
++                ])
++                item.setData(0, Qt.ItemDataRole.UserRole, r["from_addr"])
++                item.setData(3, Qt.ItemDataRole.UserRole, r["target_addr"])
++                self.tree.addTopLevelItem(item)
++                shown += 1
++        self.tree.setSortingEnabled(True)
++
++        trunc = f" (показаны первые {shown})" if matched > shown else ""
++        self.lbl_count.setText(f"Ссылок: {matched} / {len(self._rows)} (целей: {self._targets_total}){trunc}")
++
++    def _on_double_click(self, item: QTreeWidgetItem, _col: int) -> None:
++        addr = item.data(0, Qt.ItemDataRole.UserRole) or item.data(3, Qt.ItemDataRole.UserRole)
++        if addr:
++            self.address_selected.emit(str(addr))
++
++    def _on_context_menu(self, pos: QPoint) -> None:
++        item = self.tree.itemAt(pos)
++        if item is None:
++            return
++        src = str(item.data(0, Qt.ItemDataRole.UserRole) or "")
++        dst = str(item.data(3, Qt.ItemDataRole.UserRole) or "")
++        menu = QMenu(self)
++        if src:
++            menu.addAction(f"Перейти к источнику ({src})", lambda: self.address_selected.emit(src))
++        if dst:
++            menu.addAction(f"Перейти к цели ({dst})", lambda: self.address_selected.emit(dst))
++            menu.addAction(f"Фильтровать по {dst}", lambda: self.focus_on_target(dst))
++        menu.exec(self.tree.viewport().mapToGlobal(pos))
+diff --git a/tests/test_stage11_stage6d_rizin_and_graphs.py b/tests/test_stage11_stage6d_rizin_and_graphs.py
+new file mode 100644
+index 0000000..00d04cd
+--- /dev/null
++++ b/tests/test_stage11_stage6d_rizin_and_graphs.py
+@@ -0,0 +1,454 @@
++# tests/test_stage11_stage6d_rizin_and_graphs.py
++"""Тесты Stage 6D: полная интеграция Rizin/rz-ghidra, XrefsPanelWidget, Call Graph / CFG."""
++
++from __future__ import annotations
++
++import os
++import stat
++import sys
++from pathlib import Path
++from unittest.mock import patch
++
++import pytest
++
++ROOT = Path(__file__).resolve().parent.parent
++if str(ROOT) not in sys.path:
++    sys.path.insert(0, str(ROOT))
++
++from core.analysis.analysis_db import AnalysisDB, FunctionRecord, normalize_address
++from core.analysis.call_graph import (
++    GraphNode,
++    build_call_graph,
++    build_cfg_from_asm,
++    build_cfg_from_rizin,
++    filter_call_graph_neighborhood,
++)
++from core.analysis.rizin_importer import (
++    RizinImportReport,
++    apply_rizin_analysis,
++    build_decompiled_bundle,
++)
++from core.backends.rizin_backend import RizinBackend, _parse_tagged_rz_output
++
++SAMPLE_ASM = """\
++.section .text
++reset_handler:
++    call main        ; 0x0000
++    jmp reset_handler ; 0x0004
++
++main:
++    ldi r24, 0x01    ; 0x0010
++    call sub_0028    ; 0x0012
++    and r24, r24     ; 0x0016
++    breq L_zero      ; 0x0018
++    call sub_0040    ; 0x001A
++    rjmp L_done      ; 0x001E
++L_zero:
++    nop              ; 0x0020
++L_done:
++    rjmp main        ; 0x0022
++    ret              ; 0x0024
++
++sub_0028:
++    in r24, 0x00     ; 0x0028
++    ret              ; 0x002A
++
++sub_0040:
++    out 0x0b, r24    ; 0x0040
++    ret              ; 0x0042
++"""
++
++
++def _make_fake_rizin(tmp_path: Path, *, with_ghidra: bool = True) -> Path:
++    """Создаёт исполняемый Python-stub, имитирующий CLI `rizin`."""
++    script = tmp_path / "rizin"
++    log_file = tmp_path / "rizin_args.log"
++    ghidra_line = "ghidra   Ghidra decompiler" if with_ghidra else ""
++    body = f"""#!{sys.executable}
++import json, sys
++args = sys.argv[1:]
++with open({str(log_file)!r}, "a", encoding="utf-8") as f:
++    f.write(" ".join(args) + "\\n")
++if "-v" in args:
++    print("rizin 0.8.1 @ linux-x86-64")
++    sys.exit(0)
++cmd = ""
++if "-c" in args:
++    i = args.index("-c")
++    if i + 1 < len(args):
++        cmd = args[i + 1]
++if cmd.strip() == "Lc":
++    print("Plugins:\\n{ghidra_line}")
++    sys.exit(0)
++
++parts = [p.strip() for p in cmd.split(";") if p.strip()]
++for p in parts:
++    if p.startswith("?e "):
++        print(p[3:].strip())
++    elif p == "pdg":
++        print("int read_sensor(void) {{ return PORTB; }}")
++    elif p.startswith("agfj"):
++        print(json.dumps([{{
++            "name": "main",
++            "offset": 0x10,
++            "blocks": [
++                {{"offset": 0x10, "size": 10, "jump": 0x20, "fail": 0x1a, "ops": [{{"offset": 0x10, "opcode": "ldi r24, 1"}}, {{"offset": 0x18, "opcode": "breq 0x20"}}]}},
++                {{"offset": 0x1a, "size": 6, "jump": 0x22, "ops": [{{"offset": 0x1a, "opcode": "call 0x40"}}]}},
++                {{"offset": 0x20, "size": 2, "jump": 0x22, "ops": [{{"offset": 0x20, "opcode": "nop"}}]}},
++                {{"offset": 0x22, "size": 4, "jump": 0x10, "ops": [{{"offset": 0x22, "opcode": "rjmp 0x10"}}, {{"offset": 0x24, "opcode": "ret"}}]}},
++            ],
++        }}]))
++    elif p == "aflj":
++        print(json.dumps([
++            {{"offset": 0x10, "name": "sym.main_app", "size": 22, "signature": "void main_app(void)"}},
++            {{"offset": 0x28, "name": "sym.read_sensor", "size": 4, "signature": "uint8_t read_sensor(void)"}},
++            {{"offset": 0x40, "name": "fcn.00000040", "size": 4}},
++        ]))
++    elif p == "axj":
++        print(json.dumps([
++            {{"from": 0x12, "to": 0x28, "type": "CALL", "opcode": "call 0x28"}},
++            {{"from": 0x1a, "to": 0x40, "type": "CALL", "opcode": "call 0x40"}},
++            {{"from": 0x28, "to": 0x0025, "type": "DATA"}},
++            {{"from": 0x40, "to": 0x0100, "type": "STRN"}},
++            {{"from": 0x42, "to": 0x0108, "type": "WRITE"}},
++        ]))
++    elif p.startswith("afvj @ "):
++        addr = int(p.split("@", 1)[1].strip(), 0)
++        if addr == 0x10:
++            print(json.dumps({{
++                "reg": [{{"name": "mode", "type": "uint8_t", "kind": "reg", "ref": {{"base": "r24"}}}}],
++                "sp": [{{"name": "buf_idx", "type": "int16_t", "kind": "sp", "ref": {{"base": "SP", "offset": 4}}}}],
++            }}))
++        else:
++            print(json.dumps([{{"name": "raw_val", "type": "uint8_t", "kind": "reg"}}]))
++    elif p.startswith("pdg @ "):
++        addr = int(p.split("@", 1)[1].strip(), 0)
++        print("/* decompiled 0x%04X */\\nvoid fn_%04x(void) {{}}" % (addr, addr))
++"""
++    script.write_text(body, encoding="utf-8")
++    script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
++    return script
++
++
++def test_parse_tagged_rz_output():
++    raw = (
++        "noise\n"
++        "__V__16\n"
++        '[{"name": "x", "type": "uint8_t"}]\n'
++        "__P__40\n"
++        "int f(void) {\n  return 1;\n}\n"
++    )
++    all_vars: dict = {}
++    decompiled: dict = {}
++    _parse_tagged_rz_output(raw, "__V__", "__P__", all_vars, decompiled)
++    assert all_vars == {16: [{"name": "x", "type": "uint8_t"}]}
++    assert "return 1;" in decompiled[40]
++
++
++@pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable stub")
++def test_rizin_backend_analyze_decompile_cfg(tmp_path: Path):
++    stub = _make_fake_rizin(tmp_path, with_ghidra=True)
++    fw = tmp_path / "fw.bin"
++    fw.write_bytes(b"\x00\x00" * 64)
++
++    rz = RizinBackend(custom_rizin_path=str(stub))
++    assert rz.supports_decompile is False  # на классе остаётся False
++
++    dec = rz.decompile_function(fw, 0x28, mcu_type="atmega328p")
++    assert dec["success"] is True, dec
++    assert dec["address_hex"] == "0x0028"
++    assert "read_sensor" in dec["code"]
++
++    cfg = rz.get_function_cfg(fw, 0x10, mcu_type="atmega328p")
++    assert cfg["success"] is True, cfg
++    assert len(cfg["cfg"]["blocks"]) == 4
++
++    res = rz.analyze_firmware(fw, mcu_type="atmega328p", include_decompile=True)
++    assert res["success"] is True, res
++    assert res["has_ghidra"] is True
++    assert len(res["functions"]) == 3
++    assert len(res["xrefs"]) == 5
++    assert 0x10 in res["vars"]
++    assert 0x28 in res["vars"]
++    assert 0x28 in res["decompiled"]
++
++    log_txt = (tmp_path / "rizin_args.log").read_text(encoding="utf-8")
++    assert "cfg.sandbox=true" in log_txt
++    assert "-N" in log_txt
++    assert "-q" in log_txt
++
++    # Без rz-ghidra — предупреждение, но анализ функций/xrefs успешен
++    ng_dir = tmp_path / "ng"
++    ng_dir.mkdir()
++    stub_ng = _make_fake_rizin(ng_dir, with_ghidra=False)
++    rz_ng = RizinBackend(custom_rizin_path=str(stub_ng))
++    res_ng = rz_ng.analyze_firmware(fw, mcu_type="atmega328p", include_decompile=True)
++    assert res_ng["success"] is True
++    assert res_ng["has_ghidra"] is False
++    assert res_ng["decompiled"] == {}
++    assert any("rz-ghidra" in w for w in res_ng["warnings"])
++
++
++def test_apply_rizin_analysis_layers_and_undo():
++    db = AnalysisDB()
++    _, ah10 = normalize_address(0x10)
++    _, ah28 = normalize_address(0x28)
++    _, ah40 = normalize_address(0x40)
++    db.functions[ah10] = FunctionRecord(address=0x10, address_hex=ah10, original_name="main")
++    db.functions[ah28] = FunctionRecord(address=0x28, address_hex=ah28, original_name="sub_0028")
++    db.functions[ah40] = FunctionRecord(address=0x40, address_hex=ah40, original_name="sub_0040")
++    db.set_function_name(ah10, "my_user_main", layer="user")
++    db.set_xrefs({ah28: [{"from_addr": "0x0002", "from_func": "reset_handler", "kind": "call"}]})
++
++    analysis_res = {
++        "success": True,
++        "mcu_type": "atmega328p",
++        "version": "rizin 0.8.1",
++        "has_ghidra": True,
++        "functions": [
++            {"offset": 0x10, "name": "sym.rz_main", "size": 22, "signature": "void rz_main(void)"},
++            {"offset": 0x28, "name": "sym.read_sensor", "size": 4, "signature": "uint8_t read_sensor(void)"},
++            {"offset": 0x40, "name": "fcn.00000040", "size": 4},  # генерик — не переименовывать
++            {"offset": 0x60, "name": "sym.new_helper", "size": 8},
++        ],
++        "vars": {
++            0x10: {
++                "reg": [{"name": "mode", "type": "uint8_t", "kind": "reg", "ref": {"base": "r24"}}],
++                "sp": [{"name": "buf_idx", "type": "int16_t", "kind": "sp", "ref": {"base": "SP", "offset": 4}}],
++            },
++            0x28: [{"name": "raw_val", "type": "uint8_t", "kind": "reg"}],
++        },
++        "xrefs": [
++            {"from": 0x12, "to": 0x28, "type": "CALL"},
++            {"from": 0x02, "to": 0x28, "type": "CALL"},  # дубль
++            {"from": 0x40, "to": 0x100, "type": "STRN"},
++            {"from": 0x42, "to": 0x108, "type": "WRITE"},
++        ],
++        "decompiled": {
++            0x28: "uint8_t read_sensor(void) { return 42; }",
++        },
++        "warnings": [],
++    }
++
++    rep = apply_rizin_analysis(db, analysis_res, layer="imported")
++    assert isinstance(rep, RizinImportReport)
++    assert rep.functions_registered == 1  # 0x60
++    assert rep.functions_renamed == 3     # 0x10, 0x28, 0x60 (fcn.00000040 пропущена)
++    assert rep.shadowed_by_user == 1      # 0x10 перекрыта слоем user
++    assert rep.prototypes_added == 2
++    assert rep.vars_added == 3
++    assert rep.xrefs_added == 3           # 1 дубль отброшен
++    assert rep.decompiled_count == 1
++    assert "Rizin" in rep.format_summary()
++
++    # user побеждает imported
++    assert db.resolve_function_name(ah10)["name"] == "my_user_main"
++    assert db.resolve_function_name(ah28)["name"] == "read_sensor"
++    assert db.resolve_function_name(ah40)["name"] == "sub_0040"
++    assert db.resolve_function_name("0x0060")["name"] == "new_helper"
++
++    # Xrefs объединены и типы смаплены
++    x28 = db.get_xrefs(ah28)
++    assert len(x28) == 2
++    assert db.get_xrefs("0x0100")[0]["kind"] == "string"
++    assert db.get_xrefs("0x0108")[0]["kind"] == "write"
++
++    bundle = build_decompiled_bundle(analysis_res, db=db)
++    assert "read_sensor" in bundle
++    assert "return 42" in bundle
++
++    # Undo откатывает транзакцию
++    assert db.can_undo is True
++    db.undo()
++    assert db.resolve_function_name(ah28)["name"] == "sub_0028"
++
++
++def test_call_graph_cfg_and_layout():
++    db = AnalysisDB()
++    for addr, name, callees in [
++        (0x00, "reset_handler", ["main"]),
++        (0x10, "main", ["0x0028", "0x0040"]),
++        (0x28, "sub_0028", []),
++        (0x40, "sub_0040", ["0x0028"]),
++        (0x80, "sub_0080", []),  # изолированная
++    ]:
++        _, ah = normalize_address(addr)
++        db.functions[ah] = FunctionRecord(address=addr, address_hex=ah, original_name=name, callees=list(callees))
++
++    cg = build_call_graph(db, SAMPLE_ASM, hide_isolated=True)
++    assert "0x0080" not in cg.nodes
++    assert len(cg.nodes) == 4
++    assert len(cg.edges) >= 4
++    assert cg.nodes["0x0000"].role == "entry"
++    dot = cg.to_dot()
++    assert dot.startswith("digraph")
++    assert "->" in dot
++
++    # Нет перекрытий по X в одном Y-ряду
++    by_y: dict[float, list[GraphNode]] = {}
++    for nd in cg.nodes.values():
++        by_y.setdefault(nd.y, []).append(nd)
++    for row in by_y.values():
++        row.sort(key=lambda n: n.x)
++        for a, b in zip(row, row[1:]):
++            assert a.x + a.width <= b.x
++
++    sub = filter_call_graph_neighborhood(cg, "0x0010", depth=1)
++    assert set(sub.nodes.keys()) == {"0x0000", "0x0010", "0x0028", "0x0040"}
++
++    # Fallback: пустые callees → сбор call/rcall из ASM
++    db_asm = AnalysisDB()
++    cg_asm = build_call_graph(db_asm, SAMPLE_ASM, hide_isolated=True)
++    assert len(cg_asm.nodes) >= 3
++    assert len(cg_asm.edges) >= 2
++
++    cfg = build_cfg_from_asm(SAMPLE_ASM, "main", db=db)
++    assert cfg.kind == "cfg"
++    assert len(cfg.nodes) >= 3
++    assert any(e.is_back_edge for e in cfg.edges)
++    assert "digraph" in cfg.to_dot()
++
++    # build_cfg_from_rizin
++    agfj = {
++        "name": "main",
++        "offset": 0x10,
++        "blocks": [
++            {"offset": 0x10, "jump": 0x20, "fail": 0x18, "ops": [{"offset": 0x10, "opcode": "breq 0x20"}]},
++            {"offset": 0x18, "jump": 0x20, "ops": [{"offset": 0x18, "opcode": "nop"}]},
++            {"offset": 0x20, "jump": 0x10, "ops": [{"offset": 0x20, "opcode": "rjmp 0x10"}]},
++        ],
++    }
++    rcfg = build_cfg_from_rizin(agfj)
++    assert len(rcfg.nodes) == 3
++    assert any(e.kind == "true" for e in rcfg.edges)
++    assert any(e.kind == "false" for e in rcfg.edges)
++    assert any(e.is_back_edge for e in rcfg.edges)
++
++
++def test_gui_xrefs_graph_and_mainwindow(tmp_path: Path):
++    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
++    from PySide6.QtWidgets import QApplication, QMessageBox
++
++    from core.config_manager import DEFAULT_SETTINGS, config
++    from core.toolchain_finder import ToolchainPaths
++    from gui.main_window import MainWindow
++    from gui.widgets.graph_widget import GraphWidget
++    from gui.widgets.xrefs_panel import XrefsPanelWidget
++
++    app = QApplication.instance() or QApplication([])
++
++    # 1) XrefsPanelWidget
++    xp = XrefsPanelWidget(theme_name="dark")
++    xp.set_xrefs(
++        {
++            "0x0028": [
++                {"from_addr": "0x0012", "from_func": "main", "kind": "call"},
++                {"from_addr": "0x0040", "from_func": "helper", "kind": "jump"},
++            ],
++            "0x0100": [{"from_addr": "0x0044", "from_func": "helper", "kind": "string"}],
++        },
++        name_resolver=lambda a: "read_sensor" if a == "0x0028" else "",
++    )
++    assert xp.tree.topLevelItemCount() == 3
++    xp.cmb_kind.setCurrentIndex(xp.cmb_kind.findData("call"))
++    assert xp.tree.topLevelItemCount() == 1
++    xp.clear_filter()
++    xp.ed_search.setText("read_sensor")
++    assert xp.tree.topLevelItemCount() == 2
++    xp.clear_filter()
++    xp.focus_on_target("0x0100")
++    assert xp.tree.topLevelItemCount() == 1
++    assert xp.lbl_focus.isVisibleTo(xp)
++    got_addrs: list[str] = []
++    xp.address_selected.connect(got_addrs.append)
++    xp._on_double_click(xp.tree.topLevelItem(0), 0)
++    assert got_addrs == ["0x0044"]
++    xp.apply_theme("light")
++    xp.deleteLater()
++
++    # 2) GraphWidget
++    db = AnalysisDB()
++    for addr, name, callees in [(0x10, "main", ["0x0028"]), (0x28, "sub_0028", [])]:
++        _, ah = normalize_address(addr)
++        db.functions[ah] = FunctionRecord(address=addr, address_hex=ah, original_name=name, callees=callees)
++    gw = GraphWidget(theme_name="dark")
++    gw.set_data(db, SAMPLE_ASM)
++    assert gw.scene.items()
++    gw.show_function_cfg("0x0010")
++    assert gw.cmb_mode.currentData() == "cfg"
++    assert gw._current_graph.kind == "cfg"
++    assert len(gw._current_graph.nodes) >= 3
++    dot_path = tmp_path / "g.dot"
++    png_path = tmp_path / "g.png"
++    with patch("PySide6.QtWidgets.QFileDialog.getSaveFileName", return_value=(str(dot_path), "")):
++        gw.export_dot()
++    with patch("PySide6.QtWidgets.QFileDialog.getSaveFileName", return_value=(str(png_path), "")):
++        gw.export_png()
++    assert dot_path.is_file() and "digraph" in dot_path.read_text(encoding="utf-8")
++    assert png_path.is_file() and png_path.stat().st_size > 100
++    gw.apply_theme("matrix")
++    gw.deleteLater()
++
++    # 3) MainWindow интеграция
++    orig_path = config.config_path
++    orig_settings = dict(config.settings)
++    try:
++        config.config_path = tmp_path / "settings.json"
++        config.settings = dict(DEFAULT_SETTINGS)
++        config.save()
++
++        win = MainWindow(toolchain=ToolchainPaths(), workspace_dir=tmp_path / "ws")
++        assert win.left_tabs.count() == 4
++        assert win.ai_dock.tabs.count() == 4
++        assert hasattr(win, "act_m_rizin_import")
++        assert win.graph_widget is not None
++        assert win.ai_dock.xrefs_panel is not None
++
++        win._set_raw_asm(SAMPLE_ASM)
++        with patch.object(QMessageBox, "information"):
++            win._on_worker_finished({
++                "type": "rizin_import",
++                "include_decompile": True,
++                "result": {
++                    "success": True,
++                    "version": "rizin 0.8.1",
++                    "has_ghidra": True,
++                    "mcu_type": "atmega328p",
++                    "functions": [
++                        {"offset": 0x10, "name": "sym.main", "size": 22},
++                        {"offset": 0x28, "name": "sym.read_sensor", "size": 4},
++                    ],
++                    "vars": {},
++                    "xrefs": [{"from": 0x12, "to": 0x28, "type": "CALL"}],
++                    "decompiled": {0x28: "uint8_t read_sensor(void) { return 1; }"},
++                    "warnings": [],
++                },
++            })
++        assert win.ai_dock.xrefs_panel.tree.topLevelItemCount() == 1
++        assert "read_sensor" in win.cpp_editor.toPlainText()
++
++        # Проверка rizin_decompile без None в заголовке
++        win._on_worker_finished({
++            "type": "rizin_decompile",
++            "result": {"success": True, "address_hex": "0x0040", "code": "void f40(void) {}"},
++        })
++        assert "@ 0x0040" in win.cpp_editor.toPlainText()
++        assert "@ None" not in win.cpp_editor.toPlainText()
++
++        # Активация Xref возвращает на вкладку ASM (0)
++        win.left_tabs.setCurrentWidget(win.graph_widget)
++        win.ai_dock.xref_activated.emit("0x0028")
++        assert win.left_tabs.currentIndex() == 0
++
++        config.set("language", "en")
++        win.retranslate_ui()
++        assert "Graph" in win.left_tabs.tabText(3)
++        config.set("theme", "light")
++        win.apply_theme()
++
++        win.close()
++        win.deleteLater()
++        app.processEvents()
++    finally:
++        config.config_path = orig_path
++        config.settings = orig_settings
+diff --git a/tests/test_stage5_agent_and_multiarch.py b/tests/test_stage5_agent_and_multiarch.py
+index 72e86e2..4993149 100644
+--- a/tests/test_stage5_agent_and_multiarch.py
++++ b/tests/test_stage5_agent_and_multiarch.py
+@@ -490,7 +490,7 @@ def test_gui_stage3_agent_undo_overlay_and_multi_mcu(tmp_path: Path):
+         config.update({"language": "ru", "theme": "dark", "default_mcu": "atmega328p"})
+ 
+         win = MainWindow(toolchain=ToolchainPaths(), workspace_dir=tmp_path / "ws")
+-        assert win.ai_dock.tabs.count() == 3
++        assert win.ai_dock.tabs.count() == 4
+         assert win.git_window is not None
+         assert win.git_widget is win.git_window.git_widget
+         assert win.mcu_selector.count() == len(MCU_PROFILES)
+diff --git a/tests/test_stage6_agent_v2_inspector_git.py b/tests/test_stage6_agent_v2_inspector_git.py
+index e718eb2..217861d 100644
+--- a/tests/test_stage6_agent_v2_inspector_git.py
++++ b/tests/test_stage6_agent_v2_inspector_git.py
+@@ -314,8 +314,8 @@ def test_gui_stage4_widgets_and_mainwindow_integration(tmp_path: Path):
+         config.save()
+ 
+         win = MainWindow(toolchain=ToolchainPaths(), workspace_dir=tmp_path / "ws")
+-        assert win.left_tabs.count() == 3
+-        assert win.ai_dock.tabs.count() == 3
++        assert win.left_tabs.count() == 4
++        assert win.ai_dock.tabs.count() == 4
+         assert win.git_window is not None
+ 
+         proj_dir = win.pm.create_project("Stage4Test", "atmega328p")
+diff --git a/tests/test_stage8_static_analysis_and_editors.py b/tests/test_stage8_static_analysis_and_editors.py
+index 2aaca4d..7d06f60 100644
+--- a/tests/test_stage8_static_analysis_and_editors.py
++++ b/tests/test_stage8_static_analysis_and_editors.py
+@@ -385,7 +385,7 @@ def test_gui_stage6a_smoke(tmp_path):
+         config.save()
+ 
+         win = MainWindow(toolchain=ToolchainPaths(), workspace_dir=tmp_path / "ws")
+-        assert win.ai_dock.tabs.count() == 3
++        assert win.ai_dock.tabs.count() == 4
+         assert "OFFLINE" in win.ai_dock.lbl_ai_mode_banner.text()
+         assert win.git_window is not None
+ 
+diff --git a/verify_real_boards.py b/verify_real_boards.py
+index baae90e..45f587a 100644
+--- a/verify_real_boards.py
++++ b/verify_real_boards.py
+@@ -1166,7 +1166,9 @@ def run_board_suite(
+             win.hex_entropy_widget.goto_address(first_addr)
+             win.left_tabs.setCurrentIndex(1)
+             win.left_tabs.setCurrentIndex(2)
++            win.left_tabs.setCurrentIndex(3)
+             win.ai_dock.tabs.setCurrentIndex(2)
++            win.ai_dock.tabs.setCurrentIndex(3)
+             win.action_open_git_window()
+             qapp.processEvents()
+             win.git_window.hide()
+@@ -1191,8 +1193,8 @@ def run_board_suite(
+                 win.current_mcu == mcu
+                 and win.current_f_cpu == f_cpu
+                 and win.binary_inspector is not None
+-                and win.left_tabs.count() == 3
+-                and win.ai_dock.tabs.count() == 3
++                and win.left_tabs.count() == 4
++                and win.ai_dock.tabs.count() == 4
+                 and win.git_window is not None
+                 and dd_ok
+                 and fd_ok
+-- 
+2.47.3
+

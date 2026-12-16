@@ -45,7 +45,7 @@
 - `core/behavioral_verifier.py` — `BehavioralVerifier` (`compare_executions`, `run_full_verification`, `verify_io_equivalence`).
 - `core/hardware_manager.py` — обёртка над `avrdude` (чтение lock/fuse-битов вкл. UPDI `fuse0..fuse8`, Flash, EEPROM, запись Flash с защитой бутлоадера, 1200-bps touch для 32U4/Nano Every, динамические таймауты).
 - `core/terminal/serial_client.py` — `SerialClient` (`open_port` / `close_port`, не перекрывать `QObject.connect` / `disconnect`).
-- `gui/` — окно `MainWindow`, доки (`AIDockWidget` с 3 вкладками: Аудит/AI-Агент/Символы, `SerialDockWidget`), отдельное немодальное окно Git (`GitWindow` + безопасный `GitTerminalDialog`), редактор `CodeEditor` + `FindReplaceBar`, диалог `XrefsDialog`, подсветка, темы, диалоги.
+- `gui/` — окно `MainWindow` (левые вкладки: ASM, Строки, Hex & Энтропия, Граф Call/CFG `GraphWidget`), доки (`AIDockWidget` с 4 вкладками: Аудит/AI-Агент/Символы/Xrefs `XrefsPanelWidget`, `SerialDockWidget`), отдельное немодальное окно Git (`GitWindow` + безопасный `GitTerminalDialog`), редактор `CodeEditor` + `FindReplaceBar`, диалоги `XrefsDialog` и `FirmwareDiffDialog`, подсветка, темы.
 
 ## 3. Обязательные правила безопасности и качества
 

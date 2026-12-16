@@ -385,7 +385,7 @@ def test_gui_stage6a_smoke(tmp_path):
         config.save()
 
         win = MainWindow(toolchain=ToolchainPaths(), workspace_dir=tmp_path / "ws")
-        assert win.ai_dock.tabs.count() == 3
+        assert win.ai_dock.tabs.count() == 4
         assert "OFFLINE" in win.ai_dock.lbl_ai_mode_banner.text()
         assert win.git_window is not None
 

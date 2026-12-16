@@ -314,8 +314,8 @@ def test_gui_stage4_widgets_and_mainwindow_integration(tmp_path: Path):
         config.save()
 
         win = MainWindow(toolchain=ToolchainPaths(), workspace_dir=tmp_path / "ws")
-        assert win.left_tabs.count() == 3
-        assert win.ai_dock.tabs.count() == 3
+        assert win.left_tabs.count() == 4
+        assert win.ai_dock.tabs.count() == 4
         assert win.git_window is not None
 
         proj_dir = win.pm.create_project("Stage4Test", "atmega328p")

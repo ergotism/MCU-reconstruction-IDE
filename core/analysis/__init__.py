@@ -23,6 +23,16 @@ from core.analysis.binary_inspector import (
     shannon_entropy,
 )
 from core.analysis.c_skeleton import generate_c_skeleton
+from core.analysis.call_graph import (
+    GraphData,
+    GraphEdge,
+    GraphNode,
+    build_call_graph,
+    build_cfg_from_asm,
+    build_cfg_from_rizin,
+    filter_call_graph_neighborhood,
+    layout_layered_graph,
+)
 from core.analysis.chunker import CodeChunk, chunk_asm_by_functions, chunk_text
 from core.analysis.code_tools import (
     extract_asm_label,
@@ -58,6 +68,11 @@ from core.analysis.firmware_diff import (
     diff_firmware_files,
     diff_firmware_images,
     fingerprint_asm_functions,
+)
+from core.analysis.rizin_importer import (
+    RizinImportReport,
+    apply_rizin_analysis,
+    build_decompiled_bundle,
 )
 from core.analysis.signatures import (
     FunctionSignatureRule,
@@ -111,6 +126,9 @@ __all__ = [
     "FunctionRecord",
     "FunctionSignature",
     "FunctionSignatureRule",
+    "GraphData",
+    "GraphEdge",
+    "GraphNode",
     "HardwareDefs",
     "ImportedSymbol",
     "InterruptDesc",
@@ -118,6 +136,7 @@ __all__ = [
     "MemoryRegion",
     "RegisterDesc",
     "RegisterInfo",
+    "RizinImportReport",
     "SignatureDatabase",
     "SignatureMatch",
     "SignatureMatchPass",
@@ -128,7 +147,12 @@ __all__ = [
     "SymbolImportReport",
     "analyze_function_dataflow",
     "apply_imported_symbols",
+    "apply_rizin_analysis",
     "apply_subtraction_to_db",
+    "build_call_graph",
+    "build_cfg_from_asm",
+    "build_cfg_from_rizin",
+    "build_decompiled_bundle",
     "chunk_asm_by_functions",
     "chunk_text",
     "detect_symbol_format",
@@ -138,6 +162,7 @@ __all__ = [
     "extract_asm_label",
     "extract_asm_line_address",
     "extract_cpp_outline",
+    "filter_call_graph_neighborhood",
     "find_asm_symbol_line",
     "find_cpp_definition",
     "fingerprint_asm_functions",
@@ -147,6 +172,7 @@ __all__ = [
     "import_symbols_file",
     "infer_function_signature",
     "is_valid_identifier",
+    "layout_layered_graph",
     "load_device_description",
     "normalize_address",
     "parse_atdf",

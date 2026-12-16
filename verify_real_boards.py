@@ -1166,7 +1166,9 @@ def run_board_suite(
             win.hex_entropy_widget.goto_address(first_addr)
             win.left_tabs.setCurrentIndex(1)
             win.left_tabs.setCurrentIndex(2)
+            win.left_tabs.setCurrentIndex(3)
             win.ai_dock.tabs.setCurrentIndex(2)
+            win.ai_dock.tabs.setCurrentIndex(3)
             win.action_open_git_window()
             qapp.processEvents()
             win.git_window.hide()
@@ -1191,8 +1193,8 @@ def run_board_suite(
                 win.current_mcu == mcu
                 and win.current_f_cpu == f_cpu
                 and win.binary_inspector is not None
-                and win.left_tabs.count() == 3
-                and win.ai_dock.tabs.count() == 3
+                and win.left_tabs.count() == 4
+                and win.ai_dock.tabs.count() == 4
                 and win.git_window is not None
                 and dd_ok
                 and fd_ok

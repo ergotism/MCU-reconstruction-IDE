@@ -37,6 +37,7 @@ from core.analysis.code_tools import (
 )
 from core.analysis.device_desc import DeviceDescription, load_device_description
 from core.analysis.firmware_diff import FunctionDiffReport, apply_subtraction_to_db
+from core.analysis.rizin_importer import apply_rizin_analysis, build_decompiled_bundle
 from core.analysis.signatures import SignatureDatabase
 from core.analysis.static_analyzer import StaticAnalysisPipeline
 from core.analysis.symbol_importer import apply_imported_symbols, import_symbols_file
@@ -64,6 +65,7 @@ from gui.widgets.dump_mcu_dialog import DumpMcuDialog
 from gui.widgets.firmware_diff_dialog import FirmwareDiffDialog
 from gui.widgets.flash_mcu_dialog import FlashMcuDialog
 from gui.widgets.git_window import GitWindow
+from gui.widgets.graph_widget import GraphWidget
 from gui.widgets.help_dialog import HelpDialog
 from gui.widgets.hex_entropy_widget import HexEntropyWidget
 from gui.widgets.serial_dock import SerialDockWidget
@@ -193,6 +195,21 @@ class PipelineWorker(QThread):
                     mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
                 )
                 self.result_ready.emit({"type": "rizin_decompile", "result": res})
+
+            elif self.action_name == "rizin_import":
+                rz = RizinBackend(custom_rizin_path=self.kwargs.get("custom_rizin_path"))
+                res = rz.analyze_firmware(
+                    self.kwargs["firmware_path"],
+                    mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
+                    include_vars=True,
+                    include_xrefs=True,
+                    include_decompile=bool(self.kwargs.get("include_decompile", False)),
+                )
+                self.result_ready.emit({
+                    "type": "rizin_import",
+                    "result": res,
+                    "include_decompile": bool(self.kwargs.get("include_decompile", False)),
+                })
 
             elif self.action_name == "compile_cpp":
                 compiler = self.kwargs["compiler"]
@@ -481,6 +498,7 @@ class MainWindow(QMainWindow):
         self.act_m_load_desc = self.tools_menu.addAction(tr("btn_load_device_desc"), self.action_load_device_desc)
         self.act_m_load_sigs = self.tools_menu.addAction(tr("btn_load_signatures"), self.action_load_signatures)
         self.act_m_fw_diff = self.tools_menu.addAction(tr("btn_firmware_diff"), self.action_firmware_diff)
+        self.act_m_rizin_import = self.tools_menu.addAction(tr("btn_rizin_import"), self.action_rizin_import)
         self.tools_menu.addSeparator()
         self.act_m_git = self.tools_menu.addAction(tr("btn_open_git"), self.action_open_git_window)
         self.act_m_git.setShortcut(QKeySequence("Ctrl+Shift+G"))
@@ -603,11 +621,14 @@ class MainWindow(QMainWindow):
         self.strings_widget = StringsWidget(self)
         self.strings_widget.string_selected.connect(self._jump_to_hex)
         self.hex_entropy_widget = HexEntropyWidget(self)
+        self.graph_widget = GraphWidget(self, theme_name=theme_name)
+        self.graph_widget.address_selected.connect(self._jump_to_asm_target)
 
         self.left_tabs = QTabWidget(self)
         self.left_tabs.addTab(asm_container, tr("tab_asm"))
         self.left_tabs.addTab(self.strings_widget, tr("tab_strings"))
         self.left_tabs.addTab(self.hex_entropy_widget, tr("tab_hex_entropy"))
+        self.left_tabs.addTab(self.graph_widget, tr("tab_graph"))
         splitter.addWidget(self.left_tabs)
 
         cpp_container = QWidget()
@@ -679,6 +700,7 @@ class MainWindow(QMainWindow):
         self.ai_dock.promote_symbol_requested.connect(self.action_promote_symbol)
         self.ai_dock.symbol_activated.connect(self._jump_to_asm_target)
         self.ai_dock.finding_activated.connect(self._jump_to_asm_target)
+        self.ai_dock.xref_activated.connect(self._jump_to_asm_target)
 
         self.dock_ai = QDockWidget(tr("dock_ai"), self)
         self.dock_ai.setWidget(self.ai_dock)
@@ -897,11 +919,28 @@ class MainWindow(QMainWindow):
         self.act_m_undo.setEnabled(self.analysis_db.can_undo)
         self.act_m_redo.setEnabled(self.analysis_db.can_redo)
         self.ai_dock.set_bugs(self.analysis_db.list_findings())
+        self.ai_dock.set_xrefs(self.analysis_db.xrefs, name_resolver=self._resolve_addr_label)
+        self.graph_widget.set_data(self.analysis_db, self._raw_asm_cache)
         if self._overlay_enabled:
             anchor_addr, anchor_line = self._current_asm_anchor()
             self.asm_editor.setPlainText(self._render_asm_overlay(self._raw_asm_cache))
             self._restore_asm_anchor(anchor_addr, anchor_line)
         self._sync_asm_bookmarks()
+
+    def _resolve_addr_label(self, addr_hex: str) -> str:
+        fn = self.analysis_db.functions.get(addr_hex)
+        if fn is not None:
+            rn = self.analysis_db.resolve_function_name(addr_hex)
+            if isinstance(rn, dict) and rn.get("name"):
+                return str(rn["name"])
+            return fn.original_name
+        sym = self.analysis_db.symbols.get(addr_hex)
+        if sym is not None:
+            rs = self.analysis_db.resolve_symbol(addr_hex)
+            if isinstance(rs, dict) and rs.get("name"):
+                return str(rs["name"])
+            return sym.original_name
+        return ""
 
     def _persist_analysis_db(self) -> None:
         if self.current_project_dir:
@@ -1053,6 +1092,7 @@ class MainWindow(QMainWindow):
         self.act_m_load_desc.setText(tr("btn_load_device_desc"))
         self.act_m_load_sigs.setText(tr("btn_load_signatures"))
         self.act_m_fw_diff.setText(tr("btn_firmware_diff"))
+        self.act_m_rizin_import.setText(tr("btn_rizin_import"))
         self.act_m_git.setText(tr("btn_open_git"))
         self.act_m_git_term.setText(tr("btn_git_terminal"))
 
@@ -1088,6 +1128,7 @@ class MainWindow(QMainWindow):
         self.left_tabs.setTabText(0, tr("tab_asm"))
         self.left_tabs.setTabText(1, tr("tab_strings"))
         self.left_tabs.setTabText(2, tr("tab_hex_entropy"))
+        self.left_tabs.setTabText(3, tr("tab_graph"))
         self.dock_ai.setWindowTitle(tr("dock_ai"))
         self.btn_toggle_terminal.setToolTip(tr("dock_terminal"))
         self.btn_toggle_ai.setToolTip(tr("dock_ai"))
@@ -1137,6 +1178,7 @@ class MainWindow(QMainWindow):
         self.cpp_highlighter.set_theme(theme_name)
         self.ai_dock.apply_theme(theme_name)
         self.dock_terminal.apply_theme(theme_name)
+        self.graph_widget.apply_theme(theme_name)
 
     def open_settings(self):
         prev_lang = config.get("language")
@@ -1930,6 +1972,10 @@ class MainWindow(QMainWindow):
         act_promote.triggered.connect(self._asm_promote_at_cursor)
 
         menu.addSeparator()
+        act_cfg = menu.addAction("Показать CFG функции в графе")
+        act_cfg.setEnabled(addr is not None or kind == "function")
+        act_cfg.triggered.connect(self._asm_show_cfg_at_cursor)
+
         act_decomp = menu.addAction("Декомпилировать в C (Rizin / rz-ghidra)")
         orig_fw = self.pm.get_original_firmware_path() if self.current_project_dir else None
         act_decomp.setEnabled(addr is not None and orig_fw is not None and orig_fw.is_file())
@@ -2044,6 +2090,54 @@ class MainWindow(QMainWindow):
         dlg = XrefsDialog(disp or target_addr, target_addr, xrefs, parent=self)
         dlg.address_selected.connect(self._jump_to_asm_target)
         dlg.exec()
+
+    def _asm_show_cfg_at_cursor(self) -> None:
+        kind, key, _ = self._resolve_symbol_at_asm_cursor()
+        target = ""
+        if kind == "function" and key in self.analysis_db.functions:
+            target = self.analysis_db.functions[key].address_hex
+        if not target:
+            addr_hex = extract_asm_line_address(self.asm_editor.textCursor().block().text())
+            if addr_hex:
+                addr_int, _ = normalize_address(addr_hex)
+                best = None
+                for fn in self.analysis_db.functions.values():
+                    if fn.address <= addr_int:
+                        if best is None or fn.address > best.address:
+                            best = fn
+                target = best.address_hex if best is not None else addr_hex
+        if not target:
+            self.statusBar().showMessage("Не удалось определить функцию для построения CFG.")
+            return
+        self.graph_widget.set_data(self.analysis_db, self._raw_asm_cache)
+        self.graph_widget.show_function_cfg(target)
+        self.left_tabs.setCurrentWidget(self.graph_widget)
+
+    def action_rizin_import(self) -> None:
+        orig_fw = self.pm.get_original_firmware_path() if self.current_project_dir else None
+        if orig_fw is None or not orig_fw.is_file():
+            QMessageBox.warning(self, "Внимание", "Сначала откройте проект с оригинальной прошивкой.")
+            return
+        ans = QMessageBox.question(
+            self,
+            "Импорт анализа Rizin",
+            "Запустить Rizin (aflj / afvj / axj) и загрузить результаты в слой 'imported'?\n\n"
+            "Также выполнить пакетную декомпиляцию через rz-ghidra (pdg, до 25 функций)?",
+            QMessageBox.StandardButton.Yes
+            | QMessageBox.StandardButton.No
+            | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Cancel:
+            return
+        self._start_worker(
+            "rizin_import",
+            "Импорт анализа Rizin (aflj / afvj / axj)...",
+            firmware_path=orig_fw,
+            mcu_type=self.current_mcu,
+            include_decompile=(ans == QMessageBox.StandardButton.Yes),
+            custom_rizin_path=config.get("custom_rizin_path") or None,
+        )
 
     def _asm_decompile_at_cursor(self) -> None:
         orig_fw = self.pm.get_original_firmware_path() if self.current_project_dir else None
@@ -2524,6 +2618,28 @@ class MainWindow(QMainWindow):
                 err_txt = str(res.get("error") or "Ошибки синтаксиса")
                 self.statusBar().showMessage("✗ Найдены ошибки синтаксиса C++.")
                 QMessageBox.warning(self, "Ошибки синтаксиса C++", err_txt[:3000])
+
+        elif w_type == "rizin_import":
+            if res.get("success"):
+                rep = apply_rizin_analysis(self.analysis_db, res, layer="imported")
+                self._refresh_analysis_views()
+                self._persist_analysis_db()
+                if data.get("include_decompile"):
+                    bundle = build_decompiled_bundle(res, db=self.analysis_db)
+                    if bundle.strip():
+                        existing = self.cpp_editor.toPlainText()
+                        if not existing.strip():
+                            self.cpp_editor.setPlainText(bundle)
+                        else:
+                            self.cpp_editor.setPlainText(existing.rstrip() + "\n\n" + bundle)
+                        self._refresh_cpp_outline()
+                self.statusBar().showMessage(
+                    f"Rizin импортирован: ф-ций {rep.functions_registered}, имён {rep.functions_renamed}, "
+                    f"переменных {rep.vars_added}, xrefs {rep.xrefs_added}."
+                )
+                QMessageBox.information(self, "Импорт анализа Rizin", rep.format_summary())
+            else:
+                QMessageBox.warning(self, "Rizin", str(res.get("error") or "Ошибка анализа Rizin."))
 
         elif w_type == "rizin_decompile":
             if res.get("success"):

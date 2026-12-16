@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 from core.config_manager import config
 from core.i18n import tr
 from gui.theme_manager import get_editor_palette
+from gui.widgets.xrefs_panel import XrefsPanelWidget
 
 _FINDING_ADDR_RE = re.compile(r"@\s*(0x[0-9a-fA-F]+)")
 
@@ -37,6 +38,7 @@ class AIDockWidget(QWidget):
     promote_symbol_requested = Signal(str)    # symbol_key
     symbol_activated = Signal(str)            # address_hex or symbol key
     finding_activated = Signal(str)           # address_hex
+    xref_activated = Signal(str)              # address_hex
     open_settings_requested = Signal()
 
     def __init__(self, parent=None, theme_name: str = "dark"):
@@ -207,6 +209,11 @@ class AIDockWidget(QWidget):
 
         self.tabs.addTab(sym_tab, tr("ai_tab_symbols"))
 
+        # --- Вкладка 4: Постоянная панель Xrefs ---
+        self.xrefs_panel = XrefsPanelWidget(self, theme_name=theme_name)
+        self.xrefs_panel.address_selected.connect(self.xref_activated.emit)
+        self.tabs.addTab(self.xrefs_panel, tr("ai_tab_xrefs"))
+
         self.update_ai_mode_banner()
         self.apply_theme(theme_name)
 
@@ -335,12 +342,14 @@ class AIDockWidget(QWidget):
         self.v1_sha.setStyleSheet(f"font-size: 10px; color: {self._pal['text_muted']};")
         self.lbl_history.setStyleSheet(f"font-size: 11px; color: {self._pal['text_muted']};")
         self.lbl_symbols_count.setStyleSheet(f"font-size: 11px; color: {self._pal['text_muted']};")
+        self.xrefs_panel.apply_theme(theme_name)
         self.update_ai_mode_banner()
 
     def retranslate_ui(self) -> None:
         self.tabs.setTabText(0, tr("ai_tab_audit"))
         self.tabs.setTabText(1, tr("ai_tab_agent"))
         self.tabs.setTabText(2, tr("ai_tab_symbols"))
+        self.tabs.setTabText(3, tr("ai_tab_xrefs"))
         self.v1_group.setTitle(tr("v1_title"))
         self.v2_group.setTitle(tr("v2_title"))
         self.bugs_group.setTitle(tr("bugs_title"))
@@ -422,3 +431,10 @@ class AIDockWidget(QWidget):
     def set_notes(self, notes: str):
         # Используем setPlainText вместо setText, чтобы исключить HTML/rich-text инъекцию от LLM
         self.ai_notes.setPlainText(str(notes or ""))
+
+    def set_xrefs(self, xrefs_map: dict[str, list[dict[str, Any]]], name_resolver=None) -> None:
+        self.xrefs_panel.set_xrefs(xrefs_map, name_resolver=name_resolver)
+
+    def focus_xref_target(self, target_addr: str) -> None:
+        self.xrefs_panel.focus_on_target(target_addr)
+        self.tabs.setCurrentWidget(self.xrefs_panel)
