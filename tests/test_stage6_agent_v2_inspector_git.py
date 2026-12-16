@@ -314,8 +314,9 @@ def test_gui_stage4_widgets_and_mainwindow_integration(tmp_path: Path):
         config.save()
 
         win = MainWindow(toolchain=ToolchainPaths(), workspace_dir=tmp_path / "ws")
-        assert win.left_tabs.count() == 3
+        assert win.left_tabs.count() == 4
         assert win.ai_dock.tabs.count() == 4
+        assert win.git_window is not None
 
         proj_dir = win.pm.create_project("Stage4Test", "atmega328p")
         win.current_project_dir = proj_dir
@@ -364,9 +365,9 @@ def test_gui_stage4_widgets_and_mainwindow_integration(tmp_path: Path):
         win.action_clear_agent_chat()
         assert win.agent_history == []
 
-        # Проверка GitWidget + восстановление ASM в MainWindow
+        # Проверка GitWidget в отдельном GitWindow + восстановление ASM в MainWindow
         if shutil.which("git") is not None:
-            win.ai_dock.git_widget._on_init()
+            win.git_widget._on_init()
             assert win.git_tracker is not None and win.git_tracker.is_initialized()
             c_first = win.git_tracker.log()[0].hash
             win.asm_editor.setPlainText("; modified\nret\n")

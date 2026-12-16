@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QTreeWidget,
     QTreeWidgetItem,
@@ -41,11 +42,12 @@ class StringsWidget(QWidget):
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(6)
 
-        bar = QHBoxLayout()
+        bar1 = QHBoxLayout()
+        bar1.setSpacing(4)
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Поиск по строкам или адресу...")
         self.search_input.textChanged.connect(self._apply_filter)
-        bar.addWidget(self.search_input, stretch=2)
+        bar1.addWidget(self.search_input, stretch=1)
 
         self.enc_combo = QComboBox()
         self.enc_combo.addItem("Все", "all")
@@ -53,29 +55,35 @@ class StringsWidget(QWidget):
         self.enc_combo.addItem("UTF-16LE", "utf-16le")
         self.enc_combo.addItem("UTF-16BE", "utf-16be")
         self.enc_combo.currentIndexChanged.connect(self._reload_strings)
-        bar.addWidget(self.enc_combo)
+        bar1.addWidget(self.enc_combo)
+        layout.addLayout(bar1)
 
-        bar.addWidget(QLabel("Мин. длина:"))
+        bar2 = QHBoxLayout()
+        bar2.setSpacing(4)
+        bar2.addWidget(QLabel("Мин.:"))
         self.min_len_spin = QSpinBox()
         self.min_len_spin.setRange(2, 32)
         self.min_len_spin.setValue(4)
+        self.min_len_spin.setToolTip("Минимальная длина строки")
         self.min_len_spin.valueChanged.connect(self._reload_strings)
-        bar.addWidget(self.min_len_spin)
+        bar2.addWidget(self.min_len_spin)
 
-        btn_refresh = QPushButton("Обновить")
+        btn_refresh = QPushButton("Обнов.")
+        btn_refresh.setStyleSheet("padding: 2px 6px; font-size: 11px;")
         btn_refresh.clicked.connect(self._reload_strings)
-        bar.addWidget(btn_refresh)
+        bar2.addWidget(btn_refresh)
 
-        btn_copy = QPushButton("Копировать")
+        btn_copy = QPushButton("Копир.")
+        btn_copy.setStyleSheet("padding: 2px 6px; font-size: 11px;")
         btn_copy.setToolTip("Скопировать выбранную строку")
         btn_copy.clicked.connect(self._copy_selected)
-        bar.addWidget(btn_copy)
+        bar2.addWidget(btn_copy)
 
+        bar2.addStretch()
         self.count_label = QLabel("Строк: 0")
         self.count_label.setStyleSheet("color: #9e9e9e; font-size: 11px;")
-        bar.addWidget(self.count_label)
-
-        layout.addLayout(bar)
+        bar2.addWidget(self.count_label)
+        layout.addLayout(bar2)
 
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(["Адрес", "Кодировка", "Длина", "Секция", "Текст"])
@@ -99,6 +107,8 @@ class StringsWidget(QWidget):
 
         hint = QLabel("Двойной клик по строке откроет её адрес во вкладке Hex & Энтропия.")
         hint.setStyleSheet("color: #888; font-size: 11px;")
+        hint.setWordWrap(True)
+        hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout.addWidget(hint)
 
     def set_inspector(self, inspector: Optional[BinaryInspector]) -> None:

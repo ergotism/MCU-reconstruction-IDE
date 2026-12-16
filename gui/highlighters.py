@@ -56,6 +56,27 @@ class AsmHighlighter(QSyntaxHighlighter):
         self.rules.append((re.compile(r"/\*.*?\*/"), self.comment_fmt))
         self.rules.append((re.compile(r";[^\n]*"), self.comment_fmt))
 
+        # Выделяем теги слоёв AnalysisDB внутри комментариев
+        tag_user = QTextCharFormat()
+        tag_user.setForeground(QColor(pal.get("term_ok", "#4ADE80")))
+        tag_user.setFontWeight(QFont.Weight.Bold)
+        self.rules.append((re.compile(r"\[USER(?:\s+RENAME)?\]"), tag_user))
+
+        tag_auto = QTextCharFormat()
+        tag_auto.setForeground(QColor(pal.get("hl_label", "#38BDF8")))
+        tag_auto.setFontWeight(QFont.Weight.Bold)
+        self.rules.append((re.compile(r"\[AUTO(?:\s+RENAME)?\]"), tag_auto))
+
+        tag_ai = QTextCharFormat()
+        tag_ai.setForeground(QColor(pal.get("hl_directive", "#C084FC")))
+        tag_ai.setFontWeight(QFont.Weight.Bold)
+        self.rules.append((re.compile(r"\[(?:AI|IMPORTED)(?:\s+RENAME)?\]"), tag_ai))
+
+        tag_meta = QTextCharFormat()
+        tag_meta.setForeground(QColor(pal.get("hl_number", "#FBBF24")))
+        tag_meta.setFontWeight(QFont.Weight.Bold)
+        self.rules.append((re.compile(r"\[(?:PROTO|TAGS)\]"), tag_meta))
+
         self.rehighlight()
 
     def highlightBlock(self, text: str):

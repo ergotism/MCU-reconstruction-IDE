@@ -423,12 +423,21 @@ def test_rizin_and_ghidra_and_capstone_backends(tmp_path: Path):
     )
     rz = RizinBackend(custom_rizin_path=fake_rz)
     captured = []
-    def fake_rz_run(cmd, **_kw):
+    captured_env = []
+    def fake_rz_run(cmd, **kw):
         captured.append(cmd)
+        captured_env.append(kw.get("env") or {})
         return subprocess.CompletedProcess(cmd, 0, stdout=rz_out, stderr="")
     with patch("core.backends.rizin_backend.subprocess.run", side_effect=fake_rz_run):
         res = rz.disassemble(fw, mcu_type="mpc5554_ecu")
-    assert "-N" in captured[0] and "cfg.sandbox=true" in captured[0] and "cfg.bigendian=true" in captured[0]
+    argv = captured[0]
+    assert "-N" in argv and "-n" in argv and "cfg.sandbox=true" in argv
+    e_idx = argv.index("-E")
+    assert argv[e_idx + 1] == "big"
+    assert not any("cfg.bigendian" in tok for tok in argv)
+    c_str = argv[argv.index("-c") + 1]
+    assert "echo __MCU_IDE_SPLIT__" in c_str and "?e " not in c_str and "aa; aac" in c_str
+    assert captured_env[0].get("RZ_LOGCOLORS") == "0"
     assert res["architecture"] == "ppc"
     assert res["stats"]["instructions"] == 1
 
@@ -491,6 +500,8 @@ def test_gui_stage3_agent_undo_overlay_and_multi_mcu(tmp_path: Path):
 
         win = MainWindow(toolchain=ToolchainPaths(), workspace_dir=tmp_path / "ws")
         assert win.ai_dock.tabs.count() == 4
+        assert win.git_window is not None
+        assert win.git_widget is win.git_window.git_widget
         assert win.mcu_selector.count() == len(MCU_PROFILES)
 
         # Переключение MCU на STM32 обновляет backend и статусбар

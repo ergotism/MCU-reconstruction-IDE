@@ -19,10 +19,13 @@ LEGACY_CONFIG_PATH = ROOT_DIR / "settings.json"
 DEFAULT_SETTINGS: dict[str, Any] = {
     "language": "ru",             # "ru" или "en"
     "theme": "dark",              # "dark", "midnight_blue", "matrix", "light"
-    "ai_provider": "openai",      # "openai", "anthropic", "deepseek", "ollama"
+    "ai_provider": "offline",     # "offline", "openai", "anthropic", "deepseek", "ollama"
     "ai_model": "gpt-4o-mini",
     "ai_timeout": 60,             # таймаут запроса к LLM в секундах
     "local_only": False,          # строгий запрет отправки данных на внешние URL
+    "analysis_verbosity": "compact",        # "compact" или "verbose"
+    "analysis_substitute_operands": False,  # подменять SFR/имена в overlay ASM
+    "analysis_hide_auto": False,            # скрывать слой [AUTO] в overlay ASM
     "openai_api_key": "",
     "anthropic_api_key": "",
     "deepseek_api_key": "",
@@ -61,6 +64,21 @@ def get_default_config_dir() -> Path:
     if xdg:
         return Path(xdg) / "mcu-reconstruction-ide"
     return Path.home() / ".config" / "mcu-reconstruction-ide"
+
+
+def get_default_tools_dir() -> Path:
+    """Возвращает каталог локально установленных внешних утилит (Rizin/rz-ghidra и др.)."""
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+        if local_app:
+            return Path(local_app) / APP_CONFIG_DIR_NAME / "tools"
+        return Path.home() / "AppData" / "Local" / APP_CONFIG_DIR_NAME / "tools"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / APP_CONFIG_DIR_NAME / "tools"
+    xdg_data = os.environ.get("XDG_DATA_HOME")
+    if xdg_data:
+        return Path(xdg_data) / "mcu-reconstruction-ide" / "tools"
+    return Path.home() / ".local" / "share" / "mcu-reconstruction-ide" / "tools"
 
 
 class ConfigManager:
