@@ -1,153 +1,226 @@
 # core/hardware_manager.py
+import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
+from typing import Union
+
 import serial.tools.list_ports
+
+from core.hex_utils import DEFAULT_MAX_SPAN_BYTES, load_intel_hex
 from core.mcu_profiles import MCU_PROFILES
 
+_SAFE_CLI_TOKEN_RE = re.compile(r"^[A-Za-z0-9_./:\\-]+$")
+
+
+def _win_creation_flags() -> int:
+    return 0x08000000 if sys.platform == "win32" else 0
+
+
+def _validate_cli_arg(value: str, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Параметр '{field_name}' не может быть пустым.")
+    cleaned = value.strip()
+    if cleaned.startswith("-"):
+        raise ValueError(f"Параметр '{field_name}' не может начинаться с '-' ({cleaned!r}).")
+    if not _SAFE_CLI_TOKEN_RE.match(cleaned):
+        raise ValueError(f"Параметр '{field_name}' содержит недопустимые символы ({cleaned!r}).")
+    return cleaned
+
+
+def _validate_avrdude_file_path(path: Path) -> Path:
+    """Проверяет, что путь не содержит двоеточий внутри имени (кроме диска Windows C:\\)."""
+    resolved = path.resolve()
+    raw = str(resolved)
+    # На Windows пропускаем ведущую букву диска вроде 'C:'
+    tail = raw[2:] if (len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":") else raw
+    if ":" in tail or "\x00" in raw:
+        raise ValueError(
+            f"Путь '{raw}' содержит двоеточие или NUL-байт, что конфликтует с синтаксисом avrdude -U."
+        )
+    return resolved
+
+
 class HardwareManager:
-    def __init__(self, avrdude_path: str = "avrdude"):
-        self.avrdude_path = avrdude_path
+    def __init__(
+        self,
+        avrdude_path: Union[str, Path] = "avrdude",
+        avrdude_conf: Union[str, Path, None] = None,
+    ):
+        self.avrdude_path = str(avrdude_path)
+        self.avrdude_conf = str(avrdude_conf) if avrdude_conf else None
+
+    def _base_cmd(self, part: str, programmer: str, port: str, baudrate: int) -> list[str]:
+        safe_part = _validate_cli_arg(part, "mcu_part")
+        safe_prog = _validate_cli_arg(programmer, "programmer")
+        safe_port = _validate_cli_arg(port, "port")
+        baud = int(baudrate)
+        if baud <= 0:
+            raise ValueError("Скорость baudrate должна быть положительным числом.")
+
+        cmd = [self.avrdude_path]
+        if self.avrdude_conf:
+            cmd.extend(["-C", self.avrdude_conf])
+        cmd.extend(["-p", safe_part, "-c", safe_prog, "-P", safe_port, "-b", str(baud)])
+        return cmd
 
     @staticmethod
     def list_serial_ports() -> list[dict]:
-        """Возвращает список доступных COM-портов с описанием"""
+        """Возвращает список доступных COM-портов с описанием."""
         ports = serial.tools.list_ports.comports()
         result = []
         for p in ports:
+            desc = p.description or ""
             result.append({
                 "port": p.device,
-                "description": p.description,
+                "description": desc,
                 "hwid": p.hwid,
-                "is_arduino": any(mark in p.description for mark in ["Arduino", "CH340", "FTDI", "CP210", "USB Serial"])
+                "is_arduino": any(
+                    mark in desc for mark in ["Arduino", "CH340", "FTDI", "CP210", "USB Serial"]
+                ),
             })
         return result
 
-    def read_mcu_security_and_fuses(self, port: str, mcu_type: str = "atmega328p", programmer: str = "arduino", baudrate: int = 115200) -> dict:
+    def read_mcu_security_and_fuses(
+        self,
+        port: str,
+        mcu_type: str = "atmega328p",
+        programmer: str = "arduino",
+        baudrate: int = 115200,
+    ) -> dict:
         """
-        Считывает Lock-биты и Fuse-биты без чтения всей памяти.
+        Считывает Lock-биты без чтения всей памяти.
+        Примечание: через бутлоадер Arduino (Optiboot) реальные lock-биты могут не читаться
+        (возвращается 0x00) — для точной проверки нужен ISP-программатор.
         """
         profile = MCU_PROFILES.get(mcu_type)
         if not profile:
             raise ValueError(f"Неизвестный тип MCU: {mcu_type}")
 
         part = profile["avrdude_part"]
-        
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            lock_file = Path(tmp_dir) / "lock.hex"
-            
-            # На Windows используем прямой путь
-            cmd = [
-                self.avrdude_path,
-                "-p", part,
-                "-c", programmer,
-                "-P", port,
-                "-b", str(baudrate),
-                "-U", f"lock:r:{lock_file.resolve()}:h"
-            ]
 
-            creation_flags = 0x08000000 if subprocess._mswindows else 0
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            lock_file = _validate_avrdude_file_path(Path(tmp_dir) / "lock.hex")
+            try:
+                cmd = self._base_cmd(part, programmer, port, baudrate)
+            except ValueError as exc:
+                return {"success": False, "error": str(exc)}
+            cmd.extend(["-U", f"lock:r:{lock_file}:h"])
 
             try:
                 result = subprocess.run(
-                    cmd, 
-                    stdout=subprocess.PIPE, 
-                    stderr=subprocess.PIPE, 
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     text=True,
-                    creationflags=creation_flags,
-                    timeout=15
+                    errors="replace",
+                    creationflags=_win_creation_flags(),
+                    timeout=15,
                 )
             except FileNotFoundError:
                 return {"success": False, "error": "avrdude не установлен или не найден в PATH."}
+            except subprocess.TimeoutExpired:
+                return {"success": False, "error": "Таймаут ожидания ответа от avrdude (15 с)."}
+            except OSError as exc:
+                return {"success": False, "error": f"Ошибка запуска avrdude: {exc}"}
 
             if result.returncode != 0:
-                return {
-                    "success": False,
-                    "error": f"Ошибка связи с МК: {result.stderr.strip()}"
-                }
+                return {"success": False, "error": f"Ошибка связи с МК: {result.stderr.strip()}"}
 
             if not lock_file.exists():
                 return {"success": False, "error": "Файл lock-битов не был создан утилитой avrdude."}
 
             try:
-                with open(lock_file, "r", encoding="utf-8") as f:
-                    raw_hex = f.read().strip()
+                raw_hex = lock_file.read_text(encoding="utf-8").strip()
                 lock_val = int(raw_hex, 16)
                 security_info = profile["lock_bit_parser"](lock_val)
-                
-                return {
-                    "success": True,
-                    "security_info": security_info
-                }
+                return {"success": True, "security_info": security_info}
             except Exception as e:
-                return {"success": False, "error": f"Не удалось распарсить lock-бит: {str(e)}"}
+                return {"success": False, "error": f"Не удалось распарсить lock-бит: {e}"}
 
-    def dump_flash(self, port: str, output_path: Path, mcu_type: str = "atmega328p", programmer: str = "arduino", baudrate: int = 115200) -> dict:
-        """
-        Вычитывает всю Flash-память МК в .hex файл и проверяет ее валидность.
-        """
+    def dump_flash(
+        self,
+        port: str,
+        output_path: Union[str, Path],
+        mcu_type: str = "atmega328p",
+        programmer: str = "arduino",
+        baudrate: int = 115200,
+    ) -> dict:
+        """Вычитывает Flash-память МК в .hex файл и проверяет её валидность."""
         profile = MCU_PROFILES.get(mcu_type)
+        if not profile:
+            return {"success": False, "error": f"Неизвестный тип MCU: {mcu_type}"}
+
         part = profile["avrdude_part"]
-        output_path = Path(output_path).resolve()
+        try:
+            safe_out = _validate_avrdude_file_path(Path(output_path))
+            cmd = self._base_cmd(part, programmer, port, baudrate)
+        except ValueError as exc:
+            return {"success": False, "error": str(exc)}
 
-        cmd = [
-            self.avrdude_path,
-            "-p", part,
-            "-c", programmer,
-            "-P", port,
-            "-b", str(baudrate),
-            "-U", f"flash:r:{output_path}:i"
-        ]
-
-        creation_flags = 0x08000000 if subprocess._mswindows else 0
+        safe_out.parent.mkdir(parents=True, exist_ok=True)
+        cmd.extend(["-U", f"flash:r:{safe_out}:i"])
 
         try:
             result = subprocess.run(
-                cmd, 
-                stdout=subprocess.PIPE, 
-                stderr=subprocess.PIPE, 
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                creationflags=creation_flags,
-                timeout=30
+                errors="replace",
+                creationflags=_win_creation_flags(),
+                timeout=30,
             )
         except FileNotFoundError:
             return {"success": False, "error": "avrdude не найден в PATH."}
+        except subprocess.TimeoutExpired:
+            return {"success": False, "error": "Таймаут чтения Flash через avrdude (30 с)."}
+        except OSError as exc:
+            return {"success": False, "error": f"Ошибка запуска avrdude: {exc}"}
 
         if result.returncode != 0:
             return {"success": False, "error": result.stderr.strip()}
 
-        dump_validity = self._validate_dump(output_path)
+        dump_validity = self._validate_dump(safe_out)
         if not dump_validity["is_valid"]:
             return {
                 "success": False,
-                "error": f"Дамп признан невалидным: {dump_validity['reason']}"
+                "error": f"Дамп признан невалидным: {dump_validity['reason']}",
             }
 
-        return {"success": True, "file_path": output_path}
+        return {"success": True, "file_path": safe_out}
 
     @staticmethod
-    def _validate_dump(hex_path: Path) -> dict:
+    def _validate_dump(
+        hex_path: Union[str, Path],
+        max_span_bytes: int = DEFAULT_MAX_SPAN_BYTES,
+    ) -> dict:
         """
-        Проверяет дамп на целостность Intel HEX и отсутствие аппаратной защиты (сплошные 0x00 / 0xFF).
+        Проверяет дамп на целостность Intel HEX, защиту от OOM на разреженных файлах
+        и отсутствие полностью стёртой/обнулённой памяти (0xFF / 0x00).
         """
-        from intelhex import IntelHex
-        ih = IntelHex()
         try:
-            ih.loadhex(str(hex_path))
+            ih, segments = load_intel_hex(hex_path, max_span_bytes=max_span_bytes)
         except Exception as e:
-            return {"is_valid": False, "reason": f"Поврежденный Intel HEX файл: {e}"}
+            return {"is_valid": False, "reason": f"Повреждённый или слишком разреженный Intel HEX: {e}"}
 
-        bin_data = ih.tobinarray()
-        total = len(bin_data)
+        if not segments:
+            return {"is_valid": False, "reason": "Дамп пустой (0 байт)."}
+
+        raw_dict = ih.todict()
+        values = [int(v) for k, v in raw_dict.items() if isinstance(k, int)]
+        total = len(values)
         if total == 0:
             return {"is_valid": False, "reason": "Дамп пустой (0 байт)."}
 
-        count_ff = bin_data.count(0xFF)
-        count_00 = bin_data.count(0x00)
+        count_ff = values.count(0xFF)
+        count_00 = values.count(0x00)
 
-        if (count_ff / total) > 0.95:
-            return {"is_valid": False, "reason": "Flash стерт или заблокирован (более 95% 0xFF)."}
-        if (count_00 / total) > 0.95:
-            return {"is_valid": False, "reason": "Flash заблокирован защитой (более 95% 0x00)."}
+        # Порог 99.5% не бракует валидные короткие прошивки (например Blink ~1.4 КБ в 32 КБ = 95.5% 0xFF)
+        if count_ff == total or (count_ff / total) > 0.995:
+            return {"is_valid": False, "reason": "Flash стёрт или заблокирован (более 99.5% 0xFF)."}
+        if count_00 == total or (count_00 / total) > 0.995:
+            return {"is_valid": False, "reason": "Flash заблокирован защитой (более 99.5% 0x00)."}
 
         return {"is_valid": True, "reason": "OK"}

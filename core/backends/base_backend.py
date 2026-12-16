@@ -8,29 +8,33 @@ class BaseBackend(ABC):
 
     @abstractmethod
     def check_tools(self) -> tuple[bool, list[str]]:
-        """Проверяет доступность необходимых CLI-утилит."""
+        """Проверяет доступность необходимых CLI-утилит: (ok, missing_tools)."""
 
     @abstractmethod
-    def disassemble(self, input_firmware: Path, output_asm: Path, mcu_type: str) -> dict:
-        """Дизассемблирует прошивку (.hex/.bin) в собираемый .asm + метаданные."""
+    def disassemble(
+        self,
+        input_firmware: Path,
+        output_asm: Path | None = None,
+        mcu_type: str = "atmega328p",
+    ) -> dict:
+        """Дизассемблирует прошивку (.hex/.bin) в собираемый .asm и структурированные метаданные."""
 
     @abstractmethod
     def assemble(
         self,
         asm_path: Path,
-        output_hex: Path,
-        mcu_type: str,
+        output_path: Path,
+        mcu_type: str = "atmega328p",
         segments: list[dict] | None = None,
     ) -> dict:
-        """Собирает .asm обратно в .hex для верификации бит-в-бит."""
+        """Собирает .asm обратно в .hex или .bin для верификации бит-в-бит."""
 
     @abstractmethod
     def round_trip_verify(
         self,
         original_firmware: Path,
         asm_output: Path,
-        reassembled_hex: Path,
-        mcu_type: str,
+        reassembled_output: Path,
+        mcu_type: str = "atmega328p",
     ) -> dict:
         """Полный цикл: дизассемблирование -> обратная сборка -> битовая верификация."""
-        

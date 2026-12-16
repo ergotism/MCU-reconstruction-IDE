@@ -328,6 +328,12 @@ def audit_emulator_and_verifier(work_dir: Path) -> None:
             "ЛОЖНАЯ ЭКВИВАЛЕНТНОСТЬ: эмулятор показал совпадение для двух разных бинарников!",
             "Причина: встроенный harness работает в режиме заглушки (эхо). Нужен simavr для потактового исполнения.",
         )
+    elif cmp_res.get("is_mock") is True:
+        add(
+            "PASS",
+            "emulator",
+            "Эмулятор без simavr честно отклоняет проверку (нет ложной эквивалентности)",
+        )
     else:
         add("PASS", "emulator", "Эмулятор корректно различает разные бинарники")
 
@@ -347,4 +353,62 @@ def audit_serial_client() -> None:
 
 def audit_gui_headless() -> None:
     section("8. Headless GUI Smoke-тест (PySide6 offscreen)")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    try:
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication(["audit", "-platform", "offscreen"])
+
+        from core.toolchain_finder import ToolchainPaths
+        from gui.main_window import MainWindow
+        from gui.widgets.ai_dock import AIDockWidget
+        from gui.widgets.settings_dialog import SettingsDialog
+
+        with tempfile.TemporaryDirectory(prefix="mcu_gui_audit_") as tmp_ws:
+            win = MainWindow(toolchain=ToolchainPaths(), workspace_dir=tmp_ws)
+            dock = AIDockWidget()
+            dock.set_notes("<b>plain-only</b>")
+            if "<b>" not in dock.ai_notes.toPlainText():
+                add("FAIL", "gui", "AIDockWidget.set_notes не сохранил исходный plain text")
+            elif "<b>plain-only</b>" in dock.ai_notes.toHtml():
+                add("VULN", "gui", "AIDockWidget.set_notes интерпретирует HTML вместо plain text")
+            else:
+                add("PASS", "gui", "AIDockWidget.set_notes безопасно отображает plain text")
+
+            dlg = SettingsDialog(win)
+            dlg.close()
+            win.close()
+            app.processEvents()
+        add("PASS", "gui", "MainWindow, SettingsDialog и AIDockWidget инициализируются и закрываются без ошибок")
+    except Exception as e:
+        add("FAIL", "gui", "Ошибка Headless GUI Smoke-теста", f"{type(e).__name__}: {e}")
+
+
+def run_all_audits() -> int:
+    FINDINGS.clear()
+    work_dir = Path(tempfile.mkdtemp(prefix="mcu_audit_"))
+    try:
+        audit_static_ast()
+        audit_imports_and_stage_tests()
+        audit_toolchain()
+        audit_intel_hex_fuzzing(work_dir)
+        audit_project_and_readonly(work_dir)
+        audit_emulator_and_verifier(work_dir)
+        audit_serial_client()
+        audit_gui_headless()
+    finally:
+        for p in work_dir.rglob("*"):
+            try:
+                p.chmod(0o777)
+            except Exception:
+                pass
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+    section("ИТОГ АУДИТА")
+    counts = {s: sum(1 for f in FINDINGS if f.status == s) for s in ("PASS", "WARN", "FAIL", "VULN", "SKIP")}
+    print(" ", " | ".join(f"{k}: {v}" for k, v in counts.items()), flush=True)
+    return 1 if (counts["FAIL"] > 0 or counts["VULN"] > 0) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(run_all_audits())
     

@@ -1,6 +1,5 @@
 # main.py
 import sys
-import time
 from pathlib import Path
 
 # Гарантируем, что корень проекта добавлен в sys.path ПЕРВЫМ
@@ -9,8 +8,8 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from PySide6.QtWidgets import QApplication
-from gui.splash_screen import AppSplashScreen
 from gui.icons import create_app_icon
+from gui.splash_screen import AppSplashScreen
 
 
 def main():
@@ -18,33 +17,21 @@ def main():
     app.setApplicationName("MCU Reconstruction IDE")
     app.setWindowIcon(create_app_icon(128))
 
-    # 1. Показываем экран заставки (Splash Screen)
     splash = AppSplashScreen()
     splash.show()
-    app.processEvents()
+    splash.set_progress(15, "Загрузка конфигурации...")
 
-    # 2. Поэтапная инициализация подсистем
-    splash.set_message("Загрузка конфигурации...")
-    app.processEvents()
-    time.sleep(0.1)
+    from core.config_manager import config
 
-    splash.set_message("Проверка AVR toolchain...")
+    splash.set_progress(45, "Проверка AVR toolchain...")
     from core.toolchain_finder import check_avr_toolchain
-    check_avr_toolchain()
-    app.processEvents()
-    time.sleep(0.1)
+    toolchain = check_avr_toolchain(config.get("custom_toolchain_dir") or None)
 
-    splash.set_message("Построение интерфейса...")
+    splash.set_progress(75, "Построение интерфейса...")
     from gui.main_window import MainWindow
-    window = MainWindow()
-    app.processEvents()
-    time.sleep(0.15)
+    window = MainWindow(toolchain=toolchain)
 
-    splash.set_message("Готово к работе!")
-    app.processEvents()
-    time.sleep(0.15)
-
-    # 3. Открываем главное окно
+    splash.set_progress(100, "Готово к работе!")
     window.show()
     splash.finish(window)
 

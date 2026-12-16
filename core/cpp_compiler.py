@@ -1,15 +1,70 @@
 # core/cpp_compiler.py
+import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-ROOT_DIR = Path(__file__).parent.parent
+ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from core.toolchain_finder import find_tool
 from core.mcu_profiles import MCU_PROFILES
+from core.toolchain_finder import find_tool
+
+_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]', re.IGNORECASE)
+_FORBIDDEN_PP_RE = re.compile(r"^\s*#\s*(?:include_next|embed)\b", re.IGNORECASE)
+_WINDOWS_DRIVE_RE = re.compile(r"^[a-zA-Z]:[\\/]")
+_INLINE_ASM_INC_RE = re.compile(r'(?:^|["\s;])\.(?:incbin|include)\b', re.IGNORECASE)
+_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+
+_COMPILE_TIMEOUT_SEC = 30
+_OBJCOPY_TIMEOUT_SEC = 30
+
+
+def check_cpp_safety(cpp_code: str) -> str | None:
+    """
+    Базовая статическая проверка C/C++ перед передачей в локальный компилятор.
+    Блокирует #include с абсолютными путями / '..', #include_next, #embed и .incbin/.include.
+    Учитывает склейку строк через '\\' и многострочные блоки inline-asm.
+    """
+    # Склеиваем backslash-newline (фаза 2 препроцессора C/C++)
+    logical_code = cpp_code.replace("\r\n", "\n").replace("\\\n", "")
+    # Удаляем блочные комментарии /* ... */, сохраняя переводы строк
+    stripped_code = _BLOCK_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), logical_code)
+    has_asm = bool(re.search(r"\b(?:__asm__|__asm|asm)\b", stripped_code))
+
+    for lineno, line in enumerate(stripped_code.splitlines(), start=1):
+        code_part = line.split("//", 1)[0]
+        if _FORBIDDEN_PP_RE.match(code_part):
+            return (
+                f"Строка {lineno}: директива #include_next / #embed запрещена "
+                "при компиляции недоверенного кода."
+            )
+
+        m_inc = _INCLUDE_RE.match(code_part)
+        if m_inc:
+            inc_path = m_inc.group(2).strip()
+            normalized = inc_path.replace("\\", "/")
+            if (
+                not inc_path
+                or normalized.startswith("/")
+                or normalized.startswith("~")
+                or _WINDOWS_DRIVE_RE.match(inc_path)
+                or ".." in normalized.split("/")
+                or "\x00" in inc_path
+            ):
+                return (
+                    f"Строка {lineno}: небезопасный путь в #include ({inc_path!r}). "
+                    "Абсолютные пути и '..' запрещены."
+                )
+
+        if has_asm and _INLINE_ASM_INC_RE.search(code_part):
+            return (
+                f"Строка {lineno}: .incbin / .include внутри inline-ассемблера запрещены."
+            )
+
+    return None
 
 
 class CppCompiler:
@@ -28,6 +83,10 @@ class CppCompiler:
         mcu_type: str = "atmega328p",
         f_cpu: int = 16000000,
     ) -> dict:
+        safety_err = check_cpp_safety(cpp_code)
+        if safety_err:
+            return {"success": False, "stage": "security_check", "error": safety_err}
+
         if not self.check_tools():
             return {"success": False, "error": "avr-gcc / avr-g++ не найден в системе."}
 
@@ -38,6 +97,7 @@ class CppCompiler:
 
         output_hex = Path(output_hex).resolve()
         output_hex.parent.mkdir(parents=True, exist_ok=True)
+        flags = 0x08000000 if sys.platform == "win32" else 0
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             src_file = Path(tmp_dir) / "reconstructed.cpp"
@@ -46,9 +106,9 @@ class CppCompiler:
             src_file.write_text(cpp_code, encoding="utf-8")
 
             cmd_compile = [
-                compiler,
+                str(compiler),
                 f"-mmcu={gcc_mcu_name}",
-                f"-DF_CPU={f_cpu}UL",
+                f"-DF_CPU={int(f_cpu)}UL",
                 "-Os",
                 "-Wall",
                 "-std=c++14",
@@ -56,15 +116,28 @@ class CppCompiler:
                 str(src_file),
             ]
 
-            flags = 0x08000000 if sys.platform == "win32" else 0
-            res = subprocess.run(
-                cmd_compile,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                creationflags=flags,
-                timeout=30,
-            )
+            try:
+                res = subprocess.run(
+                    cmd_compile,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    errors="replace",
+                    creationflags=flags,
+                    timeout=_COMPILE_TIMEOUT_SEC,
+                )
+            except subprocess.TimeoutExpired:
+                return {
+                    "success": False,
+                    "stage": "compilation",
+                    "error": f"Компиляция превысила таймаут ({_COMPILE_TIMEOUT_SEC} с).",
+                }
+            except OSError as exc:
+                return {
+                    "success": False,
+                    "stage": "compilation",
+                    "error": f"Не удалось запустить компилятор: {exc}",
+                }
 
             if res.returncode != 0:
                 return {
@@ -78,20 +151,36 @@ class CppCompiler:
                 return {"success": False, "error": "avr-objcopy не найден."}
 
             cmd_copy = [
-                objcopy,
+                str(objcopy),
                 "-O", "ihex",
                 "-R", ".eeprom",
                 str(elf_file),
                 str(output_hex),
             ]
-            res_copy = subprocess.run(
-                cmd_copy,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                creationflags=flags,
-            )
+            try:
+                res_copy = subprocess.run(
+                    cmd_copy,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    errors="replace",
+                    creationflags=flags,
+                    timeout=_OBJCOPY_TIMEOUT_SEC,
+                )
+            except subprocess.TimeoutExpired:
+                return {
+                    "success": False,
+                    "stage": "objcopy",
+                    "error": f"avr-objcopy превысил таймаут ({_OBJCOPY_TIMEOUT_SEC} с).",
+                }
+            except OSError as exc:
+                return {
+                    "success": False,
+                    "stage": "objcopy",
+                    "error": f"Не удалось запустить avr-objcopy: {exc}",
+                }
+
             if res_copy.returncode != 0:
-                return {"success": False, "error": res_copy.stderr.strip()}
+                return {"success": False, "stage": "objcopy", "error": res_copy.stderr.strip()}
 
         return {"success": True, "hex_path": output_hex}

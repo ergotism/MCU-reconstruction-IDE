@@ -13,16 +13,15 @@ while _root.parent != _root:
         break
     _root = _root.parent
 
+from PySide6.QtCore import Qt, Slot
+from PySide6.QtGui import QColor, QFont, QTextCursor
 from PySide6.QtWidgets import (
-    QDockWidget, QWidget, QVBoxLayout, QHBoxLayout,
-    QComboBox, QPushButton, QTextEdit, QLineEdit,
-    QCheckBox, QLabel, QSplitter
+    QCheckBox, QComboBox, QDockWidget, QHBoxLayout,
+    QLabel, QLineEdit, QPushButton, QTextEdit, QVBoxLayout, QWidget,
 )
-from PySide6.QtCore import Qt, Signal, Slot
-from PySide6.QtGui import QTextCursor, QFont, QColor
 
-from core.terminal.serial_client import SerialClient, SerialConfig
 from core.i18n import tr
+from core.terminal.serial_client import SerialClient, SerialConfig
 
 
 class SerialDockWidget(QDockWidget):
@@ -31,11 +30,14 @@ class SerialDockWidget(QDockWidget):
     def __init__(self, parent=None):
         super().__init__(tr("serial_terminal_title"), parent)
         self.setObjectName("SerialDockWidget")
-        self.setAllowedAreas(Qt.DockWidgetArea.BottomDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
+        self.setAllowedAreas(
+            Qt.DockWidgetArea.BottomDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea
+        )
 
-        self.serial_client = SerialClient()
+        self.serial_client = SerialClient(self)
         self.serial_client.data_received.connect(self._on_data_received)
         self.serial_client.error_occurred.connect(self._on_error)
+        self.serial_client.connection_changed.connect(self._on_connection_changed)
 
         self._setup_ui()
         self.refresh_ports()
@@ -46,7 +48,6 @@ class SerialDockWidget(QDockWidget):
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(4)
 
-        # Верхняя панель: выбор порта, скорости и кнопка подключения
         top_bar = QHBoxLayout()
         top_bar.setSpacing(6)
 
@@ -63,14 +64,14 @@ class SerialDockWidget(QDockWidget):
             self.baud_combo.addItem(baud)
         self.baud_combo.setCurrentText("115200")
 
-        self.connect_btn = QPushButton(tr("Connect"))
+        self.connect_btn = QPushButton(tr("btn_connect"))
         self.connect_btn.clicked.connect(self.toggle_connection)
 
-        self.hex_view_chk = QCheckBox(tr("Check HEX view"))
-        self.autoscroll_chk = QCheckBox(tr("Check autoscroll"))
+        self.hex_view_chk = QCheckBox(tr("chk_hex_view"))
+        self.autoscroll_chk = QCheckBox(tr("chk_autoscroll"))
         self.autoscroll_chk.setChecked(True)
 
-        self.clear_btn = QPushButton(tr("Clear"))
+        self.clear_btn = QPushButton(tr("btn_clear"))
         self.clear_btn.clicked.connect(self.clear_terminal)
 
         top_bar.addWidget(QLabel("Port:"))
@@ -86,13 +87,11 @@ class SerialDockWidget(QDockWidget):
 
         layout.addLayout(top_bar)
 
-        # Окно терминала (консольный вывод)
         self.terminal_view = QTextEdit()
         self.terminal_view.setReadOnly(True)
         self.terminal_view.setFont(QFont("Consolas", 10))
         layout.addWidget(self.terminal_view)
 
-        # Нижняя панель: ввод команды (ASCII / HEX)
         bottom_bar = QHBoxLayout()
         self.send_input = QLineEdit()
         self.send_input.setPlaceholderText("Введите текст или HEX байты (напр. AA BB 01 FF)...")
@@ -100,7 +99,7 @@ class SerialDockWidget(QDockWidget):
 
         self.hex_send_chk = QCheckBox("HEX Send")
 
-        self.send_btn = QPushButton(tr("Send"))
+        self.send_btn = QPushButton(tr("btn_send"))
         self.send_btn.clicked.connect(self.send_data)
 
         bottom_bar.addWidget(self.send_input)
@@ -114,8 +113,7 @@ class SerialDockWidget(QDockWidget):
         """Сканирование доступных COM-портов в системе."""
         current = self.port_combo.currentText()
         self.port_combo.clear()
-        ports = SerialClient.list_available_ports()
-        for p in ports:
+        for p in SerialClient.list_available_ports():
             self.port_combo.addItem(p)
         if current:
             idx = self.port_combo.findText(current)
@@ -125,9 +123,7 @@ class SerialDockWidget(QDockWidget):
     def toggle_connection(self):
         """Подключение / отключение от выбранного порта."""
         if self.serial_client.is_connected:
-            self.serial_client.disconnect()
-            self.connect_btn.setText(tr("btn_connect"))
-            self.connect_btn.setStyleSheet("")
+            self.serial_client.close_port()
             self._append_log("[INFO] Disconnected.\n", color="#888888")
         else:
             port = self.port_combo.currentText()
@@ -136,10 +132,8 @@ class SerialDockWidget(QDockWidget):
                 return
             baud = int(self.baud_combo.currentText())
             cfg = SerialConfig(port=port, baudrate=baud)
-            success, err = self.serial_client.connect(cfg)
+            success, err = self.serial_client.open_port(cfg)
             if success:
-                self.connect_btn.setText(tr("btn_disconnect"))
-                self.connect_btn.setStyleSheet("background-color: #2E7D32; color: white;")
                 self._append_log(f"[INFO] Connected to {port} @ {baud} bps\n", color="#55FF55")
             else:
                 self._append_log(f"[ERROR] Failed to connect: {err}\n", color="#FF5555")
@@ -152,19 +146,33 @@ class SerialDockWidget(QDockWidget):
 
         if self.hex_send_chk.isChecked():
             try:
-                clean_hex = text.replace("0x", "").replace(" ", "").replace(",", "")
+                clean_hex = text.replace("0x", "").replace("0X", "").replace(" ", "").replace(",", "")
                 payload = bytes.fromhex(clean_hex)
-                self.serial_client.send_bytes(payload)
-                self._append_log(f"[TX HEX] {payload.hex(' ').upper()}\n", color="#81D4FA")
             except ValueError:
                 self._append_log("[ERROR] Некорректный HEX формат!\n", color="#FF5555")
                 return
+            if not self.serial_client.send_bytes(payload):
+                return
+            self._append_log(f"[TX HEX] {payload.hex(' ').upper()}\n", color="#81D4FA")
         else:
-            payload = (text + "\r\n").encode("utf-8")
-            self.serial_client.send_bytes(payload)
+            if not self.serial_client.send_text(text):
+                return
             self._append_log(f"[TX] {text}\n", color="#81D4FA")
 
         self.send_input.clear()
+
+    def shutdown(self) -> None:
+        """Безопасно закрывает порт и останавливает фоновый поток при выходе."""
+        self.serial_client.close_port()
+
+    @Slot(bool)
+    def _on_connection_changed(self, connected: bool):
+        if connected:
+            self.connect_btn.setText(tr("btn_disconnect"))
+            self.connect_btn.setStyleSheet("background-color: #2E7D32; color: white;")
+        else:
+            self.connect_btn.setText(tr("btn_connect"))
+            self.connect_btn.setStyleSheet("")
 
     @Slot(bytes)
     def _on_data_received(self, data: bytes):
@@ -178,12 +186,9 @@ class SerialDockWidget(QDockWidget):
     @Slot(str)
     def _on_error(self, err_msg: str):
         self._append_log(f"\n[SERIAL ERROR] {err_msg}\n", color="#FF5252")
-        self.connect_btn.setText(tr("btn_connect"))
-        self.connect_btn.setStyleSheet("")
 
     def _append_log(self, text: str, color: str = "#E0E0E0"):
         cursor = self.terminal_view.textCursor()
-        # ИСПРАВЛЕНИЕ: Корректный вызов Enum в PySide6
         cursor.movePosition(QTextCursor.MoveOperation.End)
         self.terminal_view.setTextCursor(cursor)
         self.terminal_view.setTextColor(QColor(color))

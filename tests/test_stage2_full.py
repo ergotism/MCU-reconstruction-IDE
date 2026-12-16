@@ -131,7 +131,7 @@ class TestStage2Core(unittest.TestCase):
 
     # 3. ТЕСТ: Реальный полный цикл Round-Trip (если установлен AVR тулчейн)
     def test_real_avr_round_trip(self):
-        ok, missing = check_avr_toolchain()
+        ok, missing = self.backend.check_tools()
         if not ok:
             self.skipTest(
                 f"AVR-тулчейн не найден (отсутствуют: {', '.join(missing)}). "
@@ -159,7 +159,7 @@ class TestStage2Core(unittest.TestCase):
 if __name__ == "__main__":
     tools = find_avr_toolchain()
     print("=== ОБНАРУЖЕНИЕ AVR-ТУЛЧЕЙНА ===")
-    for name, path in tools.items():
+    for name, path in vars(tools).items():
         print(f"  {name:<12}: {path or 'НЕ НАЙДЕН'}")
     print("=" * 34)
     unittest.main(verbosity=2)

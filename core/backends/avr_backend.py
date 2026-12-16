@@ -1,19 +1,22 @@
 """
-Бэкенд дизассемблирования и ассемблирования прошивок AVR (ATmega328P / Arduino).
-Выполняет:
-1. Двухпроходный парсинг avr-objdump в чистый, пересобираемый GNU Assembly (.S).
-2. Разметку таблицы векторов прерываний (Vector Table).
-3. Восстановление меток переходов (JMP/RJMP/CALL/BRxx) для Bit-Exact компиляции.
-4. Сборку обратно в бинарный код через avr-as / avr-gcc / avr-objcopy для Bit-Exact верификации.
+Бэкенд дизассемблирования и ассемблирования прошивок AVR (ATmega328P / Arduino и др.).
+Реализует контракт BaseBackend:
+1. Безопасная загрузка Intel HEX / BIN через core.hex_utils (защита от OOM).
+2. Двухпроходный парсинг avr-objdump (-D -z) в пересобираемый GNU Assembly (.S)
+   с сохранением данных (.word/unknown -> .byte) и восстановлением меток.
+3. Сборка обратно в .hex или .bin через avr-as + avr-gcc/avr-ld + avr-objcopy
+   с таймаутами и блокировкой .incbin/.include.
+4. Полный цикл round_trip_verify через BinaryVerifier.compare_files.
 """
 
-import sys
-import os
+from __future__ import annotations
+
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
-from typing import Tuple, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 _root = Path(__file__).resolve()
 while _root.parent != _root:
@@ -23,277 +26,661 @@ while _root.parent != _root:
         break
     _root = _root.parent
 
-from core.toolchain_finder import ToolchainFinder, ToolchainPaths
+from core.backends.base_backend import BaseBackend
+from core.binary_verifier import BinaryVerifier
+from core.hex_utils import (
+    DEFAULT_MAX_FILE_BYTES,
+    DEFAULT_MAX_SPAN_BYTES,
+    check_file_size,
+    hex_to_flat_bytes,
+    is_hex_path,
+)
 from core.mcu_profiles import MCU_PROFILES
+from core.toolchain_finder import ToolchainFinder, ToolchainPaths
 
-try:
-    from intelhex import IntelHex
-    HAS_INTELHEX = True
-except ImportError:
-    HAS_INTELHEX = False
+_INST_PATTERN = re.compile(
+    r"^\s*([0-9a-fA-F]+):\s+([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s+(\S+)(?:\s+(.*))?$"
+)
+_ELIDED_ZEROS_PATTERN = re.compile(r"^\s*\.\.\.\s*$")
+_HEX_ADDR_PATTERN = re.compile(r"0x([0-9a-fA-F]+)")
+_REL_OFFSET_PATTERN = re.compile(r"\.\s*([+-]\s*\d+)")
+_DANGEROUS_ASM_DIRECTIVE_PATTERN = re.compile(r"(?im)^\s*\.(?:incbin|include)\b")
+
+_UNCONDITIONAL_CF = frozenset({"jmp", "call", "rjmp", "rcall"})
+_SUBPROCESS_TIMEOUT_SEC = 60
 
 
-class AVRBackend:
+def _win_creation_flags() -> int:
+    return 0x08000000 if sys.platform == "win32" else 0
+
+
+def _is_branch_or_jump(mnem: str) -> bool:
+    if mnem in _UNCONDITIONAL_CF:
+        return True
+    # В AVR инструкция `break` не является ветвлением
+    return mnem.startswith("br") and mnem != "break"
+
+
+def _extract_target_addr(
+    addr: int,
+    byte_len: int,
+    mnem: str,
+    ops: str,
+    comment: str,
+) -> Optional[int]:
+    """Извлекает абсолютный целевой адрес перехода из операндов или комментария objdump."""
+    # Для относительных переходов (rjmp/rcall/br*) objdump печатает абсолютный адрес после ';'
+    if mnem in ("rjmp", "rcall") or (mnem.startswith("br") and mnem != "break"):
+        m_comment = _HEX_ADDR_PATTERN.search(comment)
+        if m_comment:
+            return int(m_comment.group(1), 16)
+        m_rel = _REL_OFFSET_PATTERN.search(ops)
+        if m_rel:
+            delta = int(m_rel.group(1).replace(" ", ""))
+            return addr + byte_len + delta
+        return None
+
+    # Для абсолютных jmp/call сначала смотрим операнд, затем комментарий
+    m_ops = _HEX_ADDR_PATTERN.search(ops)
+    if m_ops:
+        return int(m_ops.group(1), 16)
+    m_comment = _HEX_ADDR_PATTERN.search(comment)
+    if m_comment:
+        return int(m_comment.group(1), 16)
+    return None
+
+
+def _check_asm_safety(asm_text: str) -> Optional[str]:
+    """Запрещает директивы .include / .incbin для защиты от чтения локальных файлов."""
+    for lineno, line in enumerate(asm_text.splitlines(), start=1):
+        code_part = line.split(";", 1)[0]
+        if _DANGEROUS_ASM_DIRECTIVE_PATTERN.match(code_part):
+            return (
+                f"Строка {lineno}: директивы .include / .incbin запрещены при сборке "
+                "из соображений безопасности."
+            )
+    return None
+
+
+class AVRBackend(BaseBackend):
     """Бэкенд дизассемблирования и сборки прошивок для микроконтроллеров AVR."""
 
-    def __init__(self, toolchain: Optional[ToolchainPaths] = None, profile: Optional[dict] = None, custom_bin_dir: Optional[str] = None):
-        if custom_bin_dir:
+    def __init__(
+        self,
+        toolchain: Optional[ToolchainPaths] = None,
+        profile: Optional[dict] = None,
+        custom_bin_dir: Optional[str] = None,
+    ):
+        if toolchain is not None and not custom_bin_dir:
+            self.tools = toolchain
+        elif custom_bin_dir:
             self.tools = ToolchainFinder.find_all_tools(custom_bin_dir)
         else:
-            self.tools = toolchain or ToolchainFinder.find_all_tools()
-        self.profile = profile or MCU_PROFILES.get("atmega328p", {"gcc_mcu": "atmega328p", "arch": "avr5"})
+            self.tools = ToolchainFinder.find_all_tools()
+        self.profile = profile or MCU_PROFILES.get(
+            "atmega328p",
+            {"gcc_mcu": "atmega328p", "avr_arch": "avr5", "ld_emulation": "avr5"},
+        )
 
-    def _ensure_bin_file(self, hex_or_bin_path: Union[str, Path], temp_dir: Path) -> Path:
-        """Конвертирует Intel HEX в сырой BIN при необходимости."""
-        p = Path(hex_or_bin_path)
-        if p.suffix.lower() in (".hex", ".ihx"):
-            if not HAS_INTELHEX:
-                raise RuntimeError("Библиотека intelhex не установлена.")
-            bin_path = temp_dir / f"{p.stem}_converted.bin"
-            ih = IntelHex()
-            ih.loadhex(str(p))
-            ih.tobinfile(str(bin_path))
-            return bin_path
-        return p
+    def _get_profile(self, mcu_type: Optional[str] = None) -> dict:
+        if mcu_type and mcu_type in MCU_PROFILES:
+            return MCU_PROFILES[mcu_type]
+        return self.profile
 
-    def disassemble(self, firmware_path: Union[str, Path]) -> Tuple[str, Dict[int, str], List[Tuple[str, str]]]:
-        """
-        Главный метод дизассемблирования.
-        Возвращает: (asm_code, vector_table_dict, call_graph_list)
-        """
-        p = Path(firmware_path)
-        if not p.exists():
+    @staticmethod
+    def _get_avr_arch(profile: dict) -> str:
+        return str(profile.get("avr_arch") or profile.get("arch") or "avr5")
+
+    def check_tools(self) -> tuple[bool, list[str]]:
+        missing: list[str] = []
+        if not self.tools.avr_as:
+            missing.append("avr-as")
+        if not self.tools.avr_objdump:
+            missing.append("avr-objdump")
+        if not self.tools.avr_objcopy:
+            missing.append("avr-objcopy")
+        if not self.tools.avr_gcc and not self.tools.avr_ld:
+            missing.append("avr-gcc (или avr-ld)")
+        return (len(missing) == 0), missing
+
+    def _prepare_binary(
+        self,
+        firmware_path: Path,
+        temp_dir: Path,
+        max_span_bytes: int = DEFAULT_MAX_SPAN_BYTES,
+    ) -> Tuple[Path, int, List[Dict[str, int]]]:
+        """Подготавливает плоский бинарник для avr-objdump, безопасно проверяя лимиты."""
+        if is_hex_path(firmware_path):
+            flat, base_addr, seg_tuples = hex_to_flat_bytes(
+                firmware_path,
+                max_file_bytes=DEFAULT_MAX_FILE_BYTES,
+                max_span_bytes=max_span_bytes,
+            )
+            bin_path = temp_dir / f"{firmware_path.stem}_converted.bin"
+            bin_path.write_bytes(flat)
+            segments = [{"start": s, "end": e} for s, e in seg_tuples]
+            return bin_path, base_addr, segments
+
+        size = check_file_size(firmware_path, max_file_bytes=max_span_bytes)
+        segments = [{"start": 0, "end": size}] if size > 0 else []
+        return firmware_path, 0, segments
+
+    def disassemble(
+        self,
+        input_firmware: Union[str, Path],
+        output_asm: Optional[Union[str, Path]] = None,
+        mcu_type: str = "atmega328p",
+        max_span_bytes: int = DEFAULT_MAX_SPAN_BYTES,
+    ) -> dict[str, Any]:
+        """Дизассемблирует прошивку (.hex/.bin) в собираемый GNU ASM + метаданные."""
+        p = Path(input_firmware)
+        if not p.is_file():
             raise FileNotFoundError(f"Файл прошивки не найден: {p}")
 
         if not self.tools.avr_objdump:
-            return (
-                "; [MOCK DISASSEMBLY - avr-objdump not found]\n"
-                ".global reset_handler\n"
-                "reset_handler:\n"
-                "    cli\n"
-                "    rjmp reset_handler\n",
-                {0x0000: "reset_handler"},
-                [("reset_handler", "reset_handler")]
+            raise RuntimeError(
+                "Утилита avr-objdump не найдена. Установите AVR toolchain (или Arduino IDE) "
+                "и укажите путь в настройках."
             )
+
+        profile = self._get_profile(mcu_type)
+        avr_arch = self._get_avr_arch(profile)
 
         with tempfile.TemporaryDirectory(prefix="mcu_disasm_") as tmp:
             tmp_path = Path(tmp)
-            bin_file = self._ensure_bin_file(p, tmp_path)
+            bin_file, base_addr, segments = self._prepare_binary(
+                p, tmp_path, max_span_bytes=max_span_bytes
+            )
 
-            # Корректный вызов avr-objdump без ложного флага -p
+            if not segments:
+                raise ValueError(f"Файл прошивки пуст: {p}")
+
             cmd = [
                 str(self.tools.avr_objdump),
-                "-m", "avr",
+                "-m", avr_arch,
                 "-D",
+                "-z",  # не сворачивать нулевые блоки в '...'
                 "-b", "binary",
-                str(bin_file)
+                f"--adjust-vma=0x{base_addr:x}",
+                str(bin_file),
             ]
 
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    errors="replace",
+                    creationflags=_win_creation_flags(),
+                    timeout=_SUBPROCESS_TIMEOUT_SEC,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"avr-objdump превысил таймаут ({_SUBPROCESS_TIMEOUT_SEC} с)."
+                ) from exc
+
             if proc.returncode != 0:
-                raise RuntimeError(f"avr-objdump вернул ошибку: {proc.stderr}")
+                raise RuntimeError(f"avr-objdump вернул ошибку: {proc.stderr.strip()}")
 
-            return self._parse_objdump_output(proc.stdout)
+            parsed = self.parse_objdump_to_asm(
+                objdump_text=proc.stdout,
+                mcu_type=mcu_type,
+                source_name=p.name,
+            )
 
-    # Алиас для обратной совместимости
-    def disassemble_to_gnu_asm(self, firmware_path: Union[str, Path]) -> Tuple[str, Dict[int, str], List[Tuple[str, str]]]:
-        return self.disassemble(firmware_path)
+        parsed["base_addr"] = base_addr
+        parsed["segments"] = segments
 
-    def _parse_objdump_output(self, raw_dump: str) -> Tuple[str, Dict[int, str], List[Tuple[str, str]]]:
-        """Двухпроходный парсинг листинга objdump в чистый GNU ASM с метками и векторной таблицей."""
-        lines = raw_dump.splitlines()
+        if output_asm is not None:
+            out_p = Path(output_asm)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(parsed["asm_text"], encoding="utf-8")
+            parsed["asm_path"] = out_p
 
-        inst_pattern = re.compile(r"^\s*([0-9a-fA-F]+):\s+([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s+(\w+)(?:\s+(.*))?$")
+        return parsed
 
-        instructions = []
-        target_addresses = set()
+    # Алиас для обратной совместимости (возвращает кортеж)
+    def disassemble_to_gnu_asm(
+        self,
+        firmware_path: Union[str, Path],
+        mcu_type: str = "atmega328p",
+    ) -> Tuple[str, Dict[int, str], List[Tuple[str, str]]]:
+        parsed = self.disassemble(firmware_path, mcu_type=mcu_type)
+        return parsed["asm_text"], parsed["vector_table"], parsed["call_graph"]
 
-        vector_names = {
-            0x00: "reset_handler",
-            0x04: "ISR_INT0",
-            0x08: "ISR_INT1",
-            0x0C: "ISR_PCINT0",
-            0x10: "ISR_PCINT1",
-            0x14: "ISR_PCINT2",
-            0x18: "ISR_WDT",
-            0x1C: "ISR_TIMER2_COMPA",
-            0x20: "ISR_TIMER2_COMPB",
-            0x24: "ISR_TIMER2_OVF",
-            0x28: "ISR_TIMER1_CAPT",
-            0x2C: "ISR_TIMER1_COMPA",
-            0x30: "ISR_TIMER1_COMPB",
-            0x34: "ISR_TIMER1_OVF",
-            0x38: "ISR_TIMER0_COMPA",
-            0x3C: "ISR_TIMER0_COMPB",
-            0x40: "ISR_TIMER0_OVF",
-            0x44: "ISR_SPI_STC",
-            0x48: "ISR_USART_RX",
-            0x4C: "ISR_USART_UDRE",
-            0x50: "ISR_USART_TX",
-            0x54: "ISR_ADC",
-            0x58: "ISR_EE_READY",
-            0x5C: "ISR_ANALOG_COMP",
-            0x60: "ISR_TWI",
-            0x64: "ISR_SPM_READY"
-        }
+    def parse_objdump_to_asm(
+        self,
+        objdump_text: str,
+        mcu_type: str = "atmega328p",
+        source_name: str = "",
+    ) -> dict[str, Any]:
+        """Двухпроходный парсинг вывода avr-objdump в собираемый GNU ASM + метаданные."""
+        profile = self._get_profile(mcu_type)
+        vectors_cfg: Dict[int, str] = dict(profile.get("vectors", {}))
+        gcc_mcu = str(profile.get("gcc_mcu", mcu_type))
+        avr_arch = self._get_avr_arch(profile)
 
-        vtable = {}
-        call_graph = []
+        # (addr, raw_bytes_list, mnem, ops, comment, is_raw_data)
+        instructions: List[Tuple[int, List[str], str, str, str, bool]] = []
+        known_addrs: set[int] = set()
+        raw_data_words = 0
 
-        # Первый проход: собираем все адреса инструкций и адреса переходов
-        for line in lines:
-            m = inst_pattern.match(line)
+        for line in objdump_text.splitlines():
+            if _ELIDED_ZEROS_PATTERN.match(line):
+                raise ValueError(
+                    "Обнаружена строка '...' (свёрнутые нулевые байты) в выводе objdump. "
+                    "Передайте флаг -z в avr-objdump, чтобы сохранить побитовую точность."
+                )
+            m = _INST_PATTERN.match(line)
             if not m:
                 continue
+
             addr = int(m.group(1), 16)
-            hex_bytes = m.group(2).strip()
+            byte_tokens = [b.lower() for b in m.group(2).split()]
             mnem = m.group(3).lower()
-            ops_raw = m.group(4).strip() if m.group(4) else ""
+            ops_raw = (m.group(4) or "").strip()
 
             ops = ops_raw
             comment = ""
             if ";" in ops_raw:
-                parts = ops_raw.split(";", 1)
-                ops = parts[0].strip()
-                comment = parts[1].strip()
+                ops, comment = (part.strip() for part in ops_raw.split(";", 1))
 
-            instructions.append((addr, hex_bytes, mnem, ops, comment))
+            is_raw_data = mnem.startswith(".") or mnem == "unknown"
+            if is_raw_data:
+                raw_data_words += 1
 
-            # Поиск целевых адресов для ветвлений и вызовов
-            if mnem in ("jmp", "call", "rjmp", "rcall") or mnem.startswith("br"):
-                # Ищем адрес в операндах или в комментарии (objdump выводит абсолютный адрес после ;)
-                target_match = re.search(r"0x([0-9a-fA-F]+)", ops) or re.search(r"0x([0-9a-fA-F]+)", comment)
-                if target_match:
-                    t_addr = int(target_match.group(1), 16)
-                    target_addresses.add(t_addr)
-                    if mnem in ("call", "rcall"):
-                        call_graph.append((f"sub_{addr:04x}", f"sub_{t_addr:04x}"))
-                elif ".+" in ops or ".-" in ops:
-                    try:
-                        delta = int(ops.replace(".", "").strip())
-                        target_addresses.add(addr + 2 + delta)
-                    except ValueError:
-                        pass
+            instructions.append((addr, byte_tokens, mnem, ops, comment, is_raw_data))
+            known_addrs.add(addr)
 
-        # Второй проход: генерация ассемблерного кода
-        asm_out = [
+        # Определяем реальную границу таблицы векторов по цели вектора RESET (на 0x0000),
+        # чтобы в коротких bare-metal прошивках (где код начинается раньше 0x0068)
+        # инструкции внутри reset_handler не размечались как векторы прерываний.
+        insn_by_addr = {item[0]: item for item in instructions}
+        vector_table_end = 0
+        if 0x0000 in vectors_cfg and 0x0000 in insn_by_addr:
+            r_addr, r_bytes, r_mnem, r_ops, r_comment, r_raw = insn_by_addr[0x0000]
+            if not r_raw and r_mnem in ("jmp", "rjmp"):
+                r_target = _extract_target_addr(r_addr, len(r_bytes), r_mnem, r_ops, r_comment)
+                if r_target is not None and r_target > 0x0000:
+                    vector_table_end = r_target
+                else:
+                    vector_table_end = r_addr + len(r_bytes)
+
+        active_vectors: Dict[int, str] = {
+            a: nm for a, nm in vectors_cfg.items() if a < vector_table_end and a in known_addrs
+        }
+
+        # Первый проход: сбор целевых адресов векторов, вызовов и переходов
+        vector_targets: List[Tuple[int, str, int]] = []  # (vec_addr, vec_name, target)
+        call_targets: Dict[int, List[int]] = {}          # target -> [caller_insn_addr, ...]
+        jump_targets: set[int] = set()
+        resolved_targets: Dict[int, int] = {}            # insn_addr -> target_addr
+
+        for addr, byte_tokens, mnem, ops, comment, is_raw_data in instructions:
+            if is_raw_data or not _is_branch_or_jump(mnem):
+                continue
+
+            target = _extract_target_addr(addr, len(byte_tokens), mnem, ops, comment)
+            if target is None or target not in known_addrs:
+                continue
+
+            resolved_targets[addr] = target
+
+            if addr in active_vectors and mnem in ("jmp", "rjmp"):
+                vector_targets.append((addr, active_vectors[addr], target))
+            elif mnem in ("call", "rcall"):
+                call_targets.setdefault(target, []).append(addr)
+            else:
+                jump_targets.add(target)
+
+        # Назначение меток по приоритету (гарантируем уникальность имени для адреса)
+        labels: Dict[int, str] = {}
+        used_names: set[str] = set()
+
+        def assign_label(addr: int, name: str) -> None:
+            if addr in labels or addr not in known_addrs:
+                return
+            candidate = name
+            if candidate in used_names:
+                candidate = f"{name}_{addr:04x}"
+            labels[addr] = candidate
+            used_names.add(candidate)
+
+        # 1. Вектор RESET -> reset_handler
+        for vec_addr, vec_name, target in vector_targets:
+            if vec_name == "RESET":
+                assign_label(target, "reset_handler")
+
+        # 2. Остальные векторы прерываний -> ISR_<NAME>
+        for vec_addr, vec_name, target in vector_targets:
+            if vec_name != "RESET":
+                assign_label(target, f"ISR_{vec_name}")
+
+        # 3. Цели call/rcall -> sub_xxxx
+        for target in sorted(call_targets):
+            assign_label(target, f"sub_{target:04x}")
+
+        # 4. Начало таблицы векторов (0x0000), если туда есть переход и метка ещё не задана
+        if 0x0000 in known_addrs and 0x0000 not in labels:
+            assign_label(0x0000, "__vectors_start")
+
+        # 5. Остальные переходы -> loc_xxxx
+        for target in sorted(jump_targets):
+            assign_label(target, f"loc_{target:04x}")
+
+        # Вычисляем метаданные функций (sub_*) и граф вызовов
+        # Определяем принадлежность инструкции к функции по ближайшему предыдущему entry-label
+        entry_addrs = sorted(
+            a for a, nm in labels.items()
+            if nm == "reset_handler" or nm.startswith(("ISR_", "sub_"))
+        )
+
+        def enclosing_func_name(insn_addr: int) -> str:
+            owner = None
+            for ea in entry_addrs:
+                if ea <= insn_addr:
+                    owner = labels[ea]
+                else:
+                    break
+            return owner or f"addr_{insn_addr:04x}"
+
+        call_graph: List[Tuple[str, str]] = []
+        callees_by_func: Dict[str, List[str]] = {}
+        for target, callers in sorted(call_targets.items()):
+            callee_name = labels.get(target, f"sub_{target:04x}")
+            for caller_addr in callers:
+                caller_name = enclosing_func_name(caller_addr)
+                call_graph.append((caller_name, callee_name))
+                lst = callees_by_func.setdefault(caller_name, [])
+                if callee_name not in lst:
+                    lst.append(callee_name)
+
+        functions: List[Dict[str, Any]] = []
+        for target in sorted(call_targets):
+            fn_name = labels[target]
+            if not fn_name.startswith("sub_"):
+                continue
+            functions.append({
+                "name": fn_name,
+                "address": target,
+                "address_hex": f"0x{target:04X}",
+                "callers": [f"0x{c:04X}" for c in call_targets[target]],
+                "callees": callees_by_func.get(fn_name, []),
+            })
+
+        vtable: Dict[int, str] = dict(sorted(active_vectors.items()))
+
+        # Второй проход: генерация чистого GNU ASM
+        asm_out: List[str] = [
             "; ==========================================================================",
             "; RECONSTRUCTED GNU ASSEMBLY DUMP (MCU RECONSTRUCTION IDE)",
-            f"; Target Architecture: {self.profile.get('gcc_mcu', 'atmega328p').upper()}",
-            "; Verification: 100% Bit-Exact Reassemblable",
-            "; ==========================================================================\n",
-            ".text",
+            f"; Source: {source_name or 'memory'}",
+            f"; Target: {gcc_mcu.upper()} ({avr_arch})",
+            "; ==========================================================================",
+            '.section .text,"ax",@progbits',
             ".global __vectors",
-            ".global reset_handler\n",
-            "__vectors:"
         ]
+        if "reset_handler" in used_names:
+            asm_out.append(".global reset_handler")
+        asm_out.append("")
+        asm_out.append("__vectors:")
 
-        first_handler_addr = 0x68
+        for addr, byte_tokens, mnem, ops, comment, is_raw_data in instructions:
+            if addr in labels:
+                asm_out.append(f"\n{labels[addr]}:")
 
-        for addr, hex_b, mnem, ops, comment in instructions:
-            if addr in vector_names and addr < first_handler_addr:
-                vtable[addr] = vector_names[addr]
-                if addr == 0x00:
-                    asm_out.append("/* Vector 0x00: RESET */")
+            vec_note = f"  ; Vector 0x{addr:04X}: {active_vectors[addr]}" if addr in active_vectors else ""
 
-            # Вставляем метку
-            if addr in target_addresses or addr in vector_names.keys():
-                if addr == 0x00:
-                    label_name = "__vectors_start"
-                elif addr == 0x68:
-                    label_name = "reset_handler"
-                else:
-                    label_name = vector_names.get(addr, f"loc_{addr:04x}")
-                asm_out.append(f"\n{label_name}:")
+            if is_raw_data:
+                byte_csv = ", ".join(f"0x{b}" for b in byte_tokens)
+                asm_out.append(f"    .byte {byte_csv}  ; 0x{addr:04X}: raw data ({mnem}){vec_note}")
+                continue
 
-            # Замена абсолютных и относительных смещений на точные имена меток
             formatted_ops = ops
-            if mnem in ("jmp", "call", "rjmp", "rcall") or mnem.startswith("br"):
-                target_match = re.search(r"0x([0-9a-fA-F]+)", ops) or re.search(r"0x([0-9a-fA-F]+)", comment)
-                if target_match:
-                    t_addr = int(target_match.group(1), 16)
-                    t_label = "reset_handler" if t_addr == 0x68 else vector_names.get(t_addr, f"loc_{t_addr:04x}")
-                    if "," in ops:
-                        # Пример: brne .+4
-                        reg_part = ops.split(",")[0].strip()
-                        formatted_ops = f"{reg_part}, {t_label}"
-                    else:
-                        formatted_ops = t_label
+            if addr in resolved_targets:
+                t_label = labels[resolved_targets[addr]]
+                if "," in ops and mnem.startswith("br"):
+                    bit_part = ops.split(",", 1)[0].strip()
+                    formatted_ops = f"{bit_part}, {t_label}"
+                else:
+                    formatted_ops = t_label
 
+            raw_hex = " ".join(byte_tokens)
             if formatted_ops:
-                asm_out.append(f"    {mnem:<8} {formatted_ops}")
+                asm_out.append(f"    {mnem} {formatted_ops}  ; 0x{addr:04X}: {raw_hex}{vec_note}")
             else:
-                asm_out.append(f"    {mnem}")
+                asm_out.append(f"    {mnem}  ; 0x{addr:04X}: {raw_hex}{vec_note}")
 
-        return "\n".join(asm_out), vtable, call_graph
+        asm_text = "\n".join(asm_out) + "\n"
+        return {
+            "asm_text": asm_text,
+            "vector_table": vtable,
+            "labels": {f"0x{a:04X}": nm for a, nm in sorted(labels.items())},
+            "functions": functions,
+            "entry_points": [
+                {"name": labels[a], "address": a, "address_hex": f"0x{a:04X}"}
+                for a in entry_addrs
+            ],
+            "call_graph": call_graph,
+            "stats": {
+                "instructions": len(instructions) - raw_data_words,
+                "raw_data_words": raw_data_words,
+                "total_entries": len(instructions),
+                "vectors_found": len(vtable),
+                "functions_found": len(functions),
+            },
+        }
 
-    def assemble_and_link(self, asm_file_path: Union[str, Path], output_bin_path: Union[str, Path]) -> Tuple[bool, str]:
-        """
-        Собирает GNU Assembly файл в плоский сырой бинарник (.bin) через avr-as, avr-gcc / avr-ld, avr-objcopy.
-        """
-        asm_p = Path(asm_file_path)
-        out_p = Path(output_bin_path)
+    def assemble(
+        self,
+        asm_path: Union[str, Path],
+        output_path: Union[str, Path],
+        mcu_type: str = "atmega328p",
+        segments: Optional[List[dict]] = None,
+        allow_includes: bool = False,
+    ) -> dict[str, Any]:
+        """Собирает GNU ASM файл в .hex или .bin через avr-as, avr-gcc/avr-ld, avr-objcopy."""
+        asm_p = Path(asm_path)
+        out_p = Path(output_path)
+
+        if not asm_p.is_file():
+            return {"success": False, "output_path": None, "error": f"ASM файл не найден: {asm_p}"}
 
         if not self.tools.avr_as or not self.tools.avr_objcopy:
-            return False, "Утилиты avr-as или avr-objcopy не найдены в тулчейне."
+            return {
+                "success": False,
+                "output_path": None,
+                "error": "Утилиты avr-as или avr-objcopy не найдены в тулчейне.",
+            }
+        if not self.tools.avr_gcc and not self.tools.avr_ld:
+            return {
+                "success": False,
+                "output_path": None,
+                "error": "Ни avr-gcc, ни avr-ld не найдены в тулчейне.",
+            }
+
+        if not allow_includes:
+            try:
+                asm_text = asm_p.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                return {"success": False, "output_path": None, "error": f"Ошибка чтения ASM: {exc}"}
+            safety_err = _check_asm_safety(asm_text)
+            if safety_err:
+                return {"success": False, "output_path": None, "error": safety_err}
+
+        profile = self._get_profile(mcu_type)
+        avr_arch = self._get_avr_arch(profile)
+        gcc_mcu = str(profile.get("gcc_mcu", mcu_type))
+        ld_emul = str(profile.get("ld_emulation", avr_arch))
+
+        text_base = 0
+        if segments:
+            first = segments[0]
+            if isinstance(first, dict) and "start" in first:
+                text_base = int(first["start"])
+
+        flags = _win_creation_flags()
 
         with tempfile.TemporaryDirectory(prefix="mcu_asm_build_") as tmp:
             tmp_p = Path(tmp)
             obj_file = tmp_p / "output.o"
             elf_file = tmp_p / "output.elf"
 
-            mcu_arch = self.profile.get("arch", "avr5")
-            gcc_mcu = self.profile.get("gcc_mcu", "atmega328p")
-
-            # 1. Ассемблирование (avr-as)
             cmd_as = [
                 str(self.tools.avr_as),
-                f"-mmcu={mcu_arch}",
+                f"-mmcu={avr_arch}",
                 "-o", str(obj_file),
-                str(asm_p)
+                str(asm_p),
             ]
-            p_as = subprocess.run(cmd_as, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
-            if p_as.returncode != 0:
-                return False, f"Ошибка avr-as:\n{p_as.stderr}"
+            try:
+                p_as = subprocess.run(
+                    cmd_as,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    errors="replace",
+                    creationflags=flags,
+                    timeout=_SUBPROCESS_TIMEOUT_SEC,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                return {"success": False, "output_path": None, "error": f"Ошибка запуска avr-as: {exc}"}
 
-            # 2. Линковка (через avr-gcc -nostdlib для надежности)
+            if p_as.returncode != 0:
+                return {"success": False, "output_path": None, "error": f"Ошибка avr-as:\n{p_as.stderr}"}
+
             if self.tools.avr_gcc:
                 cmd_ld = [
                     str(self.tools.avr_gcc),
                     f"-mmcu={gcc_mcu}",
                     "-nostdlib",
-                    "-Wl,-Ttext=0x0000",
+                    f"-Wl,-Ttext=0x{text_base:x}",
                     "-o", str(elf_file),
-                    str(obj_file)
+                    str(obj_file),
                 ]
             else:
                 cmd_ld = [
                     str(self.tools.avr_ld),
-                    "-Ttext=0x0000",
+                    "-m", ld_emul,
+                    f"-Ttext=0x{text_base:x}",
                     "-o", str(elf_file),
-                    str(obj_file)
+                    str(obj_file),
                 ]
 
-            p_ld = subprocess.run(cmd_ld, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
-            if p_ld.returncode != 0:
-                return False, f"Ошибка линковки:\n{p_ld.stderr}"
+            try:
+                p_ld = subprocess.run(
+                    cmd_ld,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    errors="replace",
+                    creationflags=flags,
+                    timeout=_SUBPROCESS_TIMEOUT_SEC,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                return {"success": False, "output_path": None, "error": f"Ошибка линковки: {exc}"}
 
-            # 3. Извлечение чистого бинарного образа .text (avr-objcopy)
+            if p_ld.returncode != 0:
+                return {"success": False, "output_path": None, "error": f"Ошибка линковки:\n{p_ld.stderr}"}
+
+            out_format = "ihex" if is_hex_path(out_p) else "binary"
             out_p.parent.mkdir(parents=True, exist_ok=True)
             cmd_copy = [
                 str(self.tools.avr_objcopy),
-                "-O", "binary",
+                "-O", out_format,
                 "-j", ".text",
                 "-j", ".data",
                 str(elf_file),
-                str(out_p)
+                str(out_p),
             ]
-            p_copy = subprocess.run(cmd_copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+            try:
+                p_copy = subprocess.run(
+                    cmd_copy,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    errors="replace",
+                    creationflags=flags,
+                    timeout=_SUBPROCESS_TIMEOUT_SEC,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                return {"success": False, "output_path": None, "error": f"Ошибка avr-objcopy: {exc}"}
+
             if p_copy.returncode != 0:
-                return False, f"Ошибка avr-objcopy:\n{p_copy.stderr}"
+                return {"success": False, "output_path": None, "error": f"Ошибка avr-objcopy:\n{p_copy.stderr}"}
 
-        return True, ""
+        return {"success": True, "output_path": out_p, "error": ""}
 
-    def assemble(self, asm_file_path: Union[str, Path], output_bin_path: Union[str, Path]) -> Tuple[bool, str]:
-        """Алиас для assemble_and_link."""
-        return self.assemble_and_link(asm_file_path, output_bin_path)
+    # Алиас для обратной совместимости (возвращает кортеж)
+    def assemble_and_link(
+        self,
+        asm_file_path: Union[str, Path],
+        output_bin_path: Union[str, Path],
+        mcu_type: str = "atmega328p",
+    ) -> Tuple[bool, str]:
+        res = self.assemble(asm_file_path, output_bin_path, mcu_type=mcu_type)
+        return bool(res["success"]), str(res.get("error", ""))
+
+    def round_trip_verify(
+        self,
+        original_firmware: Union[str, Path],
+        asm_output: Union[str, Path],
+        reassembled_output: Union[str, Path],
+        mcu_type: str = "atmega328p",
+    ) -> dict[str, Any]:
+        """Полный цикл: дизассемблирование -> обратная сборка -> битовая верификация."""
+        orig_p = Path(original_firmware)
+        asm_p = Path(asm_output)
+        reasm_p = Path(reassembled_output)
+
+        ok, missing = self.check_tools()
+        if not ok:
+            return {
+                "success": False,
+                "is_verified": False,
+                "error": f"Отсутствуют утилиты AVR toolchain: {', '.join(missing)}",
+            }
+
+        try:
+            disasm = self.disassemble(orig_p, output_asm=asm_p, mcu_type=mcu_type)
+        except Exception as exc:
+            return {
+                "success": False,
+                "is_verified": False,
+                "stage": "disassemble",
+                "error": str(exc),
+            }
+
+        asm_res = self.assemble(
+            asm_p,
+            reasm_p,
+            mcu_type=mcu_type,
+            segments=disasm.get("segments"),
+        )
+        if not asm_res["success"]:
+            return {
+                "success": False,
+                "is_verified": False,
+                "stage": "assemble",
+                "disassembly": disasm,
+                "error": asm_res.get("error", "Ошибка обратной сборки."),
+            }
+
+        try:
+            verification = BinaryVerifier.compare_files(orig_p, reasm_p)
+        except Exception as exc:
+            return {
+                "success": False,
+                "is_verified": False,
+                "stage": "verify",
+                "disassembly": disasm,
+                "error": f"Ошибка побитовой верификации: {exc}",
+            }
+
+        return {
+            "success": True,
+            "is_verified": bool(verification["is_exact_match"]),
+            "disassembly": disasm,
+            "assembly": asm_res,
+            "verification": verification,
+        }

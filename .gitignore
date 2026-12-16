@@ -1,2 +1,28 @@
-/settings.json
+# Конфигурация и секреты (API-ключи)
+settings.json
+**/settings.json
+.env
+.env.*
+
+# Локальная папка автора
 /ПРИЛОЖЕНИЕ
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+build/
+dist/
+
+# Рабочие проекты, прошивки и артефакты тестов
+workspace/
+test_report.txt
+*.log
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage

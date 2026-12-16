@@ -1,6 +1,7 @@
 # gui/widgets/ai_dock.py
 import sys
 from pathlib import Path
+from typing import Any
 
 _root = Path(__file__).resolve()
 while _root.parent != _root:
@@ -12,7 +13,7 @@ while _root.parent != _root:
 
 from PySide6.QtWidgets import (
     QGroupBox, QLabel, QListWidget, QListWidgetItem,
-    QProgressBar, QTextEdit, QVBoxLayout, QWidget
+    QProgressBar, QTextEdit, QVBoxLayout, QWidget,
 )
 from core.i18n import tr
 
@@ -39,7 +40,9 @@ class AIDockWidget(QWidget):
         v2_lay = QVBoxLayout(v2_group)
         self.v2_status = QLabel("Status: Not Verified")
         self.v2_status.setStyleSheet("font-weight: bold; color: #7F848E;")
+        self.v2_status.setWordWrap(True)
         self.v2_bar = QProgressBar()
+        self.v2_bar.setRange(0, 100)
         self.v2_bar.setValue(0)
         v2_lay.addWidget(self.v2_status)
         v2_lay.addWidget(self.v2_bar)
@@ -53,7 +56,7 @@ class AIDockWidget(QWidget):
         bugs_lay.addWidget(self.bugs_list)
         layout.addWidget(bugs_group)
 
-        # 4. Лог AI рассуждений
+        # 4. Лог AI рассуждений и сводка аннотаций (строго plain text!)
         notes_group = QGroupBox(tr("notes_title"))
         notes_lay = QVBoxLayout(notes_group)
         self.ai_notes = QTextEdit()
@@ -63,34 +66,56 @@ class AIDockWidget(QWidget):
         layout.addWidget(notes_group)
 
     def set_v1_status(self, is_exact: bool, match_pct: float, sha256_val: str):
+        pct = max(0.0, min(100.0, float(match_pct)))
         if is_exact:
-            self.v1_status.setText(f"Status: EXACT MATCH ({match_pct:.2f}%)")
+            self.v1_status.setText(f"Status: EXACT MATCH ({pct:.2f}%)")
             self.v1_status.setStyleSheet("font-weight: bold; color: #98C379;")
         else:
-            self.v1_status.setText(f"Status: MISMATCH ({match_pct:.2f}%)")
+            self.v1_status.setText(f"Status: MISMATCH ({pct:.2f}%)")
             self.v1_status.setStyleSheet("font-weight: bold; color: #E06C75;")
-        self.v1_sha.setText(f"SHA-256: {sha256_val[:16]}...")
+        sha_str = str(sha256_val or "")
+        self.v1_sha.setText(f"SHA-256: {sha_str[:16]}..." if sha_str else "SHA-256: ---")
 
-    def set_v2_status(self, is_match: bool, match_pct: float):
-        self.v2_bar.setValue(int(match_pct))
-        if is_match:
+    def set_v2_status(
+        self,
+        is_match: bool,
+        match_pct: float,
+        *,
+        is_mock: bool = False,
+        inconclusive: bool = False,
+        reason: str = "",
+    ):
+        pct = max(0.0, min(100.0, float(match_pct)))
+        self.v2_bar.setValue(int(pct))
+        if is_mock:
+            self.v2_status.setText("Status: NOT VERIFIED (simavr не установлен)")
+            self.v2_status.setStyleSheet("font-weight: bold; color: #7F848E;")
+        elif is_match:
             self.v2_status.setText("Status: 100% I/O EQUIVALENCE")
             self.v2_status.setStyleSheet("font-weight: bold; color: #98C379;")
-        else:
-            self.v2_status.setText(f"Status: DIFF DETECTED ({match_pct:.1f}%)")
+        elif inconclusive:
+            self.v2_status.setText("Status: INCONCLUSIVE (нет данных I/O)")
             self.v2_status.setStyleSheet("font-weight: bold; color: #E5C07B;")
+        else:
+            self.v2_status.setText(f"Status: DIFF DETECTED ({pct:.1f}%)")
+            self.v2_status.setStyleSheet("font-weight: bold; color: #E06C75;")
+        self.v2_status.setToolTip(str(reason or ""))
 
-    def set_bugs(self, bugs: list[dict]):
+    def set_bugs(self, bugs: list[Any]):
         self.bugs_list.clear()
         if not bugs:
             self.bugs_list.addItem(QListWidgetItem("No critical security bugs detected."))
             return
         for b in bugs:
-            sev = b.get("severity", "INFO")
-            addr = b.get("line_or_address", "")
-            desc = b.get("description", "")
-            item = QListWidgetItem(f"[{sev}] @ {addr}: {desc}")
-            self.bugs_list.addItem(item)
+            if isinstance(b, dict):
+                sev = str(b.get("severity", "INFO"))
+                addr = str(b.get("line_or_address", ""))
+                desc = str(b.get("description", ""))
+                text = f"[{sev}] @ {addr}: {desc}" if addr else f"[{sev}]: {desc}"
+            else:
+                text = f"[INFO]: {b}"
+            self.bugs_list.addItem(QListWidgetItem(text))
 
     def set_notes(self, notes: str):
-        self.ai_notes.setText(notes)
+        # Используем setPlainText вместо setText, чтобы исключить HTML/rich-text инъекцию от LLM
+        self.ai_notes.setPlainText(str(notes or ""))

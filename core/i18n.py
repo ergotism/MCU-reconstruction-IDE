@@ -22,6 +22,7 @@ TRANSLATIONS = {
         "menu_help": "Справка",
         
         "btn_new_project": "Новый проект",
+        "btn_open_project": "Открыть проект",
         "btn_open_hex": "Открыть .HEX / .BIN",
         "btn_dump_mcu": "Считать с платы",
         "btn_disasm_verify": "Дизассемблировать (Бит-в-бит)",
@@ -48,7 +49,17 @@ TRANSLATIONS = {
         "msg_proj_created": "Проект успешно создан в папке:",
         "msg_backup_ok": "Оригинал прошивки заблокирован от перезаписи (Read-Only)!\nSHA-256:",
         "msg_v1_ok": "Верификация #1 пройдена: 100.00% побитовое совпадение с оригиналом!",
+        "msg_v1_fail": "Верификация #1 не пройдена: обнаружены расхождения с оригиналом!",
         "msg_v2_ok": "Верификация #2 пройдена: 100% поведенческая эквивалентность!",
+        "msg_v2_unavailable": "Верификация #2 недоступна: simavr не установлен.",
+
+        "serial_terminal_title": "Аппаратный терминал (UART)",
+        "btn_connect": "Подключить",
+        "btn_disconnect": "Отключить",
+        "chk_hex_view": "HEX вывод",
+        "chk_autoscroll": "Автопрокрутка",
+        "btn_clear": "Очистить",
+        "btn_send": "Отправить",
     },
     "en": {
         "app_title": "MCU Reverse & Verification IDE — Firmware Reconstruction & Audit",
@@ -58,6 +69,7 @@ TRANSLATIONS = {
         "menu_help": "Help",
         
         "btn_new_project": "New Project",
+        "btn_open_project": "Open Project",
         "btn_open_hex": "Open .HEX / .BIN",
         "btn_dump_mcu": "Dump from Board",
         "btn_disasm_verify": "Disasm & Verify Bit-Exact",
@@ -84,7 +96,17 @@ TRANSLATIONS = {
         "msg_proj_created": "Project successfully created in:",
         "msg_backup_ok": "Original firmware locked (Read-Only)!\nSHA-256:",
         "msg_v1_ok": "Verification #1 PASSED: 100.00% bit-exact match with original!",
+        "msg_v1_fail": "Verification #1 FAILED: bit-level mismatches detected!",
         "msg_v2_ok": "Verification #2 PASSED: 100% behavioral equivalence!",
+        "msg_v2_unavailable": "Verification #2 unavailable: simavr is not installed.",
+
+        "serial_terminal_title": "Serial Terminal (UART)",
+        "btn_connect": "Connect",
+        "btn_disconnect": "Disconnect",
+        "chk_hex_view": "HEX view",
+        "chk_autoscroll": "Autoscroll",
+        "btn_clear": "Clear",
+        "btn_send": "Send",
     }
 }
 

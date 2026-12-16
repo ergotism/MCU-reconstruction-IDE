@@ -2,7 +2,6 @@
 import sys
 from pathlib import Path
 
-# Автопоиск корня проекта
 _root = Path(__file__).resolve()
 while _root.parent != _root:
     if (_root / "core").exists():
@@ -12,18 +11,19 @@ while _root.parent != _root:
     _root = _root.parent
 
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QFileDialog, QFormLayout,
-    QHBoxLayout, QLineEdit, QPushButton, QTabWidget,
-    QVBoxLayout, QWidget
+    QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
+    QHBoxLayout, QLineEdit, QMessageBox, QPushButton, QTabWidget,
+    QVBoxLayout, QWidget,
 )
 from core.config_manager import config
+from gui.theme_manager import THEMES
 
 
 class SettingsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Настройки / Settings")
-        self.resize(600, 420)
+        self.resize(620, 460)
 
         main_lay = QVBoxLayout(self)
         tabs = QTabWidget()
@@ -32,28 +32,36 @@ class SettingsDialog(QDialog):
         ai_tab = QWidget()
         ai_lay = QFormLayout(ai_tab)
 
+        self.local_only_chk = QCheckBox(
+            "Только локально (блокировать отправку прошивок во внешние API)"
+        )
+        self.local_only_chk.setChecked(bool(config.get("local_only", False)))
+        ai_lay.addRow("Приватность:", self.local_only_chk)
+
         self.ai_prov_combo = QComboBox()
         self.ai_prov_combo.addItems(["openai", "anthropic", "deepseek", "ollama"])
-        self.ai_prov_combo.setCurrentText(config.get("ai_provider", "openai"))
+        self.ai_prov_combo.setCurrentText(str(config.get("ai_provider", "openai")))
         ai_lay.addRow("AI Provider:", self.ai_prov_combo)
 
-        self.ai_model_input = QLineEdit(config.get("ai_model", "gpt-4o-mini"))
+        self.ai_model_input = QLineEdit(str(config.get("ai_model", "gpt-4o-mini")))
         ai_lay.addRow("Model Name:", self.ai_model_input)
 
-        self.openai_key = QLineEdit(config.get("openai_api_key", ""))
-        self.openai_key.setEchoMode(QLineEdit.Password)
+        self.openai_key = QLineEdit(str(config.get("openai_api_key", "")))
+        self.openai_key.setEchoMode(QLineEdit.EchoMode.Password)
         ai_lay.addRow("OpenAI API Key:", self.openai_key)
 
-        self.anthropic_key = QLineEdit(config.get("anthropic_api_key", ""))
-        self.anthropic_key.setEchoMode(QLineEdit.Password)
+        self.anthropic_key = QLineEdit(str(config.get("anthropic_api_key", "")))
+        self.anthropic_key.setEchoMode(QLineEdit.EchoMode.Password)
         ai_lay.addRow("Anthropic API Key:", self.anthropic_key)
 
-        self.deepseek_key = QLineEdit(config.get("deepseek_api_key", ""))
-        self.deepseek_key.setEchoMode(QLineEdit.Password)
+        self.deepseek_key = QLineEdit(str(config.get("deepseek_api_key", "")))
+        self.deepseek_key.setEchoMode(QLineEdit.EchoMode.Password)
         ai_lay.addRow("DeepSeek API Key:", self.deepseek_key)
 
-        self.api_base_input = QLineEdit(config.get("custom_api_base", ""))
-        self.api_base_input.setPlaceholderText("http://localhost:11434 (для Ollama / локальных)")
+        self.api_base_input = QLineEdit(str(config.get("custom_api_base", "")))
+        self.api_base_input.setPlaceholderText(
+            "http://localhost:11434 (для Ollama / локального сервера; для облака — HTTPS)"
+        )
         ai_lay.addRow("Custom API Base:", self.api_base_input)
         tabs.addTab(ai_tab, "AI & LLM")
 
@@ -61,7 +69,7 @@ class SettingsDialog(QDialog):
         tools_tab = QWidget()
         tools_lay = QFormLayout(tools_tab)
 
-        self.toolchain_dir = QLineEdit(config.get("custom_toolchain_dir", ""))
+        self.toolchain_dir = QLineEdit(str(config.get("custom_toolchain_dir", "")))
         btn_browse_tc = QPushButton("Обзор...")
         btn_browse_tc.clicked.connect(lambda: self._browse_dir(self.toolchain_dir))
         h1 = QHBoxLayout()
@@ -78,15 +86,18 @@ class SettingsDialog(QDialog):
         self.lang_combo = QComboBox()
         self.lang_combo.addItem("Русский (Russian)", "ru")
         self.lang_combo.addItem("English", "en")
-        idx = 0 if config.get("language") == "ru" else 1
-        self.lang_combo.setCurrentIndex(idx)
+        lang_idx = self.lang_combo.findData(config.get("language", "ru"))
+        self.lang_combo.setCurrentIndex(lang_idx if lang_idx >= 0 else 0)
         ui_lay.addRow("Язык / Language:", self.lang_combo)
 
         self.theme_combo = QComboBox()
-        self.theme_combo.addItem("One Dark (По умолчанию)", "one_dark")
-        self.theme_combo.addItem("Cyberpunk Matrix (Неон)", "matrix")
-        self.theme_combo.addItem("Clean Light (Светлая)", "light")
-        self.theme_combo.setCurrentText(config.get("theme", "one_dark"))
+        for theme_key, theme_label in THEMES.items():
+            self.theme_combo.addItem(theme_label, theme_key)
+        saved_theme = str(config.get("theme", "dark"))
+        if saved_theme == "one_dark":
+            saved_theme = "dark"
+        theme_idx = self.theme_combo.findData(saved_theme)
+        self.theme_combo.setCurrentIndex(theme_idx if theme_idx >= 0 else 0)
         ui_lay.addRow("Тема оформления:", self.theme_combo)
 
         tabs.addTab(ui_tab, "Интерфейс")
@@ -109,13 +120,23 @@ class SettingsDialog(QDialog):
             line_edit.setText(d)
 
     def save_and_close(self):
-        config.set("ai_provider", self.ai_prov_combo.currentText())
-        config.set("ai_model", self.ai_model_input.text().strip())
-        config.set("openai_api_key", self.openai_key.text().strip())
-        config.set("anthropic_api_key", self.anthropic_key.text().strip())
-        config.set("deepseek_api_key", self.deepseek_key.text().strip())
-        config.set("custom_api_base", self.api_base_input.text().strip())
-        config.set("custom_toolchain_dir", self.toolchain_dir.text().strip())
-        config.set("language", self.lang_combo.currentData())
-        config.set("theme", self.theme_combo.currentData())
+        ok = config.update({
+            "local_only": self.local_only_chk.isChecked(),
+            "ai_provider": self.ai_prov_combo.currentText(),
+            "ai_model": self.ai_model_input.text().strip(),
+            "openai_api_key": self.openai_key.text().strip(),
+            "anthropic_api_key": self.anthropic_key.text().strip(),
+            "deepseek_api_key": self.deepseek_key.text().strip(),
+            "custom_api_base": self.api_base_input.text().strip(),
+            "custom_toolchain_dir": self.toolchain_dir.text().strip(),
+            "language": self.lang_combo.currentData(),
+            "theme": self.theme_combo.currentData(),
+        })
+        if not ok:
+            QMessageBox.warning(
+                self,
+                "Ошибка сохранения",
+                f"Не удалось записать файл настроек:\n{config.config_path}",
+            )
+            return
         self.accept()

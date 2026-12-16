@@ -1,11 +1,13 @@
 # tests/test_stage4_full.py
+import os
 import shutil
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from intelhex import IntelHex
 
@@ -13,9 +15,9 @@ sys.path.append(str(Path(__file__).parent.parent))
 
 from core.behavioral_verifier import BehavioralVerifier
 from core.emulator.emulator_engine import EmulatorEngine
-from core.terminal.serial_client import SerialClient
+from core.terminal.serial_client import SerialClient, SerialConfig
+from core.toolchain_finder import ToolchainPaths
 
-# Образцы прошивок
 DUMMY_ORIGINAL_BYTES = bytes([0x0C, 0x94, 0x04, 0x00, 0x11, 0x24, 0x08, 0x95])
 DUMMY_RECONSTRUCTED_BYTES = bytes([0x0C, 0x94, 0x04, 0x00, 0x11, 0x24, 0x08, 0x95])
 
@@ -23,10 +25,15 @@ DUMMY_RECONSTRUCTED_BYTES = bytes([0x0C, 0x94, 0x04, 0x00, 0x11, 0x24, 0x08, 0x9
 class TestStage4BehavioralAndSerial(unittest.TestCase):
     def setUp(self):
         self.test_dir = Path(tempfile.mkdtemp())
-        self.emulator = EmulatorEngine()
-        self.verifier = BehavioralVerifier(self.emulator)
+        self.fake_simavr = self.test_dir / "simavr"
+        self.fake_simavr.write_bytes(b"")
 
-        # Создаем тестовые HEX файлы
+        self.emulator_no_sim = EmulatorEngine(toolchain=ToolchainPaths())
+        self.verifier_no_sim = BehavioralVerifier(self.emulator_no_sim)
+
+        self.emulator_with_sim = EmulatorEngine(toolchain=ToolchainPaths(simavr=self.fake_simavr))
+        self.verifier_with_sim = BehavioralVerifier(self.emulator_with_sim)
+
         self.orig_hex = self.test_dir / "original.hex"
         self.rec_hex = self.test_dir / "reconstructed.hex"
 
@@ -41,8 +48,8 @@ class TestStage4BehavioralAndSerial(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.test_dir, ignore_errors=True)
 
-    # 1. ТЕСТ: Serial Client (отправка ASCII и HEX строк)
-    @patch("serial.Serial")
+    # 1. ТЕСТ: Serial Client (open_port / close_port, отправка ASCII и HEX строк)
+    @patch("core.terminal.serial_client.serial.Serial")
     def test_serial_client_text_and_hex(self, mock_serial_cls):
         mock_port = MagicMock()
         mock_port.is_open = True
@@ -50,45 +57,67 @@ class TestStage4BehavioralAndSerial(unittest.TestCase):
         mock_serial_cls.return_value = mock_port
 
         client = SerialClient()
-        success = client.connect("COM3", 115200)
-        self.assertTrue(success)
-        self.assertTrue(client.is_connected)
+        try:
+            success, err = client.open_port(SerialConfig(port="COM3", baudrate=115200))
+            self.assertTrue(success, msg=f"Ошибка открытия порта: {err}")
+            self.assertTrue(client.is_connected)
 
-        # Отправка текста
-        client.send_text("PING")
-        mock_port.write.assert_called_with(b"PING\r\n")
+            self.assertTrue(client.send_text("PING"))
+            mock_port.write.assert_called_with(b"PING\r\n")
 
-        # Отправка HEX последовательности
-        client.send_hex("AA BB 01 FF")
-        mock_port.write.assert_called_with(bytes([0xAA, 0xBB, 0x01, 0xFF]))
-
-        client.disconnect()
+            self.assertTrue(client.send_hex("AA BB 01 FF"))
+            mock_port.write.assert_called_with(bytes([0xAA, 0xBB, 0x01, 0xFF]))
+        finally:
+            client.close_port()
         self.assertFalse(client.is_connected)
 
-    # 2. ТЕСТ: Эмулятор и запись трассы
-    def test_emulator_engine_run(self):
+    # 2. ТЕСТ: Без simavr эмулятор честно сообщает о недоступности (без ложного PASS)
+    def test_emulator_unavailable_without_simavr(self):
         test_stimuli = [
             {"name": "Init", "input": "START", "delay_ms": 10},
             {"name": "Query", "input": "GET_TEMP", "delay_ms": 10},
         ]
-        res = self.emulator.run_firmware_test(self.orig_hex, test_stimuli, "atmega328p")
-        self.assertTrue(res["success"])
-        self.assertIn("engine", res)
+        res = self.emulator_no_sim.run_firmware_test(self.orig_hex, test_stimuli, "atmega328p")
+        self.assertFalse(res["success"])
+        self.assertTrue(res["is_mock"])
+        self.assertEqual(res["engine"], "unavailable")
 
-    # 3. ТЕСТ: Поведенческая верификация (I/O Matching)
-    def test_behavioral_verifier_matching(self):
+        report = self.verifier_no_sim.verify_io_equivalence(
+            original_hex=self.orig_hex,
+            reconstructed_hex=self.rec_hex,
+            test_suite=test_stimuli,
+            mcu_type="atmega328p",
+        )
+        self.assertFalse(report["is_io_match"])
+        self.assertTrue(report["is_mock"])
+        self.assertEqual(report["match_percent"], 0.0)
+
+    # 3. ТЕСТ: Поведенческая верификация с simavr (мокированный subprocess)
+    @patch("core.emulator.emulator_engine.subprocess.run")
+    def test_behavioral_verifier_matching_with_simavr(self, mock_run):
+        def fake_sim(cmd, **kwargs):
+            proc = MagicMock()
+            proc.returncode = 0
+            proc.stdout = b"RESP:" + (kwargs.get("input") or b"")
+            proc.stderr = b""
+            return proc
+
+        mock_run.side_effect = fake_sim
+
         test_suite = [
-            {"name": "Ping", "input": "PING\n", "delay_ms": 20},
-            {"name": "Data Request", "input": "READ\n", "delay_ms": 20},
+            {"name": "Ping", "input": "PING\n"},
+            {"name": "Data Request", "input": "READ\n"},
         ]
 
-        report = self.verifier.verify_io_equivalence(
+        report = self.verifier_with_sim.verify_io_equivalence(
             original_hex=self.orig_hex,
             reconstructed_hex=self.rec_hex,
             test_suite=test_suite,
             mcu_type="atmega328p",
         )
 
+        self.assertTrue(report["success"])
+        self.assertFalse(report["is_mock"])
         self.assertTrue(report["is_io_match"])
         self.assertEqual(report["match_percent"], 100.0)
         self.assertEqual(len(report["diff_report"]), 0)
