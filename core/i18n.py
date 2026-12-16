@@ -32,8 +32,8 @@ TRANSLATIONS = {
         "btn_verify_io": "Верификация Вход/Выход",
         "btn_settings": "Настройки",
 
-        "tab_asm": "Ассемблерный листинг с комментариями (GNU ASM)",
-        "tab_cpp": "Реконструированный C/C++",
+        "tab_asm": "ASM (GNU)",
+        "tab_cpp": "C/C++",
         "dock_terminal": "Аппаратный терминал & Тестер",
         "dock_ai": "Панель анализа, аудита и AI",
 
@@ -105,7 +105,7 @@ TRANSLATIONS = {
         "status_static_progress": "Выполняется статический автоанализ (без AI)...",
         "btn_open_git": "Git проекта",
         "btn_git_terminal": "Терминал Git",
-        "btn_check_syntax": "Проверить синтаксис",
+        "btn_check_syntax": "Синтаксис",
         "btn_c_skeleton": "C-скелет",
         "btn_import_symbols": "Импорт символов (.elf/.map/.sym)...",
         "btn_load_device_desc": "Загрузить описание МК (ATDF/SVD)...",
@@ -137,8 +137,8 @@ TRANSLATIONS = {
         "btn_verify_io": "Run I/O Verification",
         "btn_settings": "Settings",
 
-        "tab_asm": "Disassembled & Verified ASM (GNU Syntax)",
-        "tab_cpp": "Reconstructed C/C++",
+        "tab_asm": "ASM (GNU)",
+        "tab_cpp": "C/C++",
         "dock_terminal": "Hardware Terminal & Tester",
         "dock_ai": "Analysis, Audit & AI Panel",
 
@@ -210,7 +210,7 @@ TRANSLATIONS = {
         "status_static_progress": "Running static auto-analysis (no AI)...",
         "btn_open_git": "Project Git",
         "btn_git_terminal": "Git Terminal",
-        "btn_check_syntax": "Check Syntax",
+        "btn_check_syntax": "Syntax",
         "btn_c_skeleton": "C Skeleton",
         "btn_import_symbols": "Import Symbols (.elf/.map/.sym)...",
         "btn_load_device_desc": "Load Device Desc (ATDF/SVD)...",

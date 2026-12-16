@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QPushButton,
+    QSizePolicy,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -58,6 +59,8 @@ class XrefsPanelWidget(QWidget):
             ("string", "string"),
         ):
             self.cmb_kind.addItem(lbl, val)
+        self.cmb_kind.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_kind.setMinimumContentsLength(6)
         self.cmb_kind.currentIndexChanged.connect(self._rebuild_tree)
 
         self.btn_clear = QPushButton("×")
@@ -71,6 +74,8 @@ class XrefsPanelWidget(QWidget):
         lay.addLayout(top)
 
         self.lbl_focus = QLabel("")
+        self.lbl_focus.setWordWrap(True)
+        self.lbl_focus.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.lbl_focus.setVisible(False)
         lay.addWidget(self.lbl_focus)
 
@@ -88,6 +93,8 @@ class XrefsPanelWidget(QWidget):
         lay.addWidget(self.tree, 1)
 
         self.lbl_count = QLabel("Ссылок: 0")
+        self.lbl_count.setWordWrap(True)
+        self.lbl_count.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         lay.addWidget(self.lbl_count)
 
         self.apply_theme(theme_name)

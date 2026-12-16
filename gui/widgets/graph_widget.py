@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -115,61 +116,80 @@ class GraphWidget(QWidget):
         self._edge_items: List[Tuple[GraphEdge, QGraphicsPathItem]] = []
         self._selected_node_id: str = ""
 
+        self.setMinimumWidth(260)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(4, 4, 4, 4)
         lay.setSpacing(4)
 
-        bar = QHBoxLayout()
+        _btn_css = "padding: 2px 6px; font-size: 11px;"
+        bar1 = QHBoxLayout()
+        bar1.setSpacing(4)
         self.cmb_mode = QComboBox()
-        self.cmb_mode.addItem("Call Graph (вызовы)", "call")
+        self.cmb_mode.addItem("Call Graph", "call")
         self.cmb_mode.addItem("CFG функции", "cfg")
         self.cmb_mode.currentIndexChanged.connect(self._on_controls_changed)
 
         self.cmb_func = QComboBox()
-        self.cmb_func.setMinimumWidth(180)
+        self.cmb_func.setMinimumWidth(90)
+        self.cmb_func.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_func.setMinimumContentsLength(10)
         self.cmb_func.setEditable(True)
         self.cmb_func.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.cmb_func.currentIndexChanged.connect(self._on_controls_changed)
 
+        bar1.addWidget(self.cmb_mode)
+        bar1.addWidget(QLabel("Ф-ция:"))
+        bar1.addWidget(self.cmb_func, 1)
+        lay.addLayout(bar1)
+
+        bar2 = QHBoxLayout()
+        bar2.setSpacing(4)
         self.cmb_depth = QComboBox()
-        self.cmb_depth.addItem("Весь граф", 0)
-        self.cmb_depth.addItem("Глубина 1", 1)
-        self.cmb_depth.addItem("Глубина 2", 2)
-        self.cmb_depth.addItem("Глубина 3", 3)
+        self.cmb_depth.addItem("Весь", 0)
+        self.cmb_depth.addItem("Глуб. 1", 1)
+        self.cmb_depth.addItem("Глуб. 2", 2)
+        self.cmb_depth.addItem("Глуб. 3", 3)
         self.cmb_depth.setCurrentIndex(2)
+        self.cmb_depth.setToolTip("Глубина окрестности выбранной функции в Call Graph")
         self.cmb_depth.currentIndexChanged.connect(self._on_controls_changed)
 
-        self.chk_hide_iso = QCheckBox("Скрыть одиночные")
+        self.chk_hide_iso = QCheckBox("Без один.")
+        self.chk_hide_iso.setToolTip("Скрыть изолированные функции без вызовов")
         self.chk_hide_iso.setChecked(True)
         self.chk_hide_iso.stateChanged.connect(self._rebuild_and_render)
 
-        self.btn_refresh = QPushButton("Обновить")
+        self.btn_refresh = QPushButton("Обнов.")
+        self.btn_refresh.setStyleSheet(_btn_css)
+        self.btn_refresh.setToolTip("Перестроить граф")
         self.btn_refresh.clicked.connect(self._rebuild_and_render)
         self.btn_fit = QPushButton("Вписать")
+        self.btn_fit.setStyleSheet(_btn_css)
         self.btn_fit.clicked.connect(self.fit_graph)
         self.btn_dot = QPushButton(".dot")
+        self.btn_dot.setStyleSheet(_btn_css)
         self.btn_dot.setToolTip("Экспортировать в Graphviz DOT")
         self.btn_dot.clicked.connect(self.export_dot)
         self.btn_png = QPushButton("PNG")
+        self.btn_png.setStyleSheet(_btn_css)
         self.btn_png.setToolTip("Сохранить изображение графа")
         self.btn_png.clicked.connect(self.export_png)
 
-        bar.addWidget(self.cmb_mode)
-        bar.addWidget(QLabel("Функция:"))
-        bar.addWidget(self.cmb_func, 1)
-        bar.addWidget(self.cmb_depth)
-        bar.addWidget(self.chk_hide_iso)
-        bar.addWidget(self.btn_refresh)
-        bar.addWidget(self.btn_fit)
-        bar.addWidget(self.btn_dot)
-        bar.addWidget(self.btn_png)
-        lay.addLayout(bar)
+        bar2.addWidget(self.cmb_depth)
+        bar2.addWidget(self.chk_hide_iso)
+        bar2.addStretch()
+        bar2.addWidget(self.btn_refresh)
+        bar2.addWidget(self.btn_fit)
+        bar2.addWidget(self.btn_dot)
+        bar2.addWidget(self.btn_png)
+        lay.addLayout(bar2)
 
         self.scene = QGraphicsScene(self)
         self.view = _GraphView(self.scene, self)
         lay.addWidget(self.view, 1)
 
         self.lbl_status = QLabel("Граф пуст. Выполните дизассемблирование и автоанализ.")
+        self.lbl_status.setWordWrap(True)
+        self.lbl_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         lay.addWidget(self.lbl_status)
 
         self.apply_theme(theme_name)

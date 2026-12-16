@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QToolTip,
     QVBoxLayout,
     QWidget,
@@ -140,6 +141,8 @@ class HexEntropyWidget(QWidget):
         # Статус энтропии
         self.summary_label = QLabel("Прошивка не загружена")
         self.summary_label.setStyleSheet("color: #cccccc; font-size: 11px;")
+        self.summary_label.setWordWrap(True)
+        self.summary_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout.addWidget(self.summary_label)
 
         self.entropy_bar = EntropyBarWidget()
@@ -153,49 +156,56 @@ class HexEntropyWidget(QWidget):
             "<span style='color:#22c55e;'>■ 3.5–6.2 код</span>  "
             "<span style='color:#f59e0b;'>■ 6.2–7.2 плотные данные</span>  "
             "<span style='color:#ef4444;'>■ ≥7.2 сжато/зашифровано</span>  "
-            "<i>(кликните по графику для перехода)</i>"
+            "<i>(клик по графику — переход)</i>"
         )
         legend.setStyleSheet("font-size: 10px; color: #aaa;")
+        legend.setWordWrap(True)
+        legend.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout.addWidget(legend)
 
-        # Навигация по Hex
-        nav = QHBoxLayout()
-        nav.addWidget(QLabel("Сегмент:"))
+        # Навигация по Hex (2 компактных ряда, чтобы не раздувать ширину панели)
+        nav1 = QHBoxLayout()
+        nav1.setSpacing(4)
+        nav1.addWidget(QLabel("Сегм.:"))
         self.seg_combo = QComboBox()
+        self.seg_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.seg_combo.setMinimumContentsLength(6)
         self.seg_combo.currentIndexChanged.connect(self._on_segment_changed)
-        nav.addWidget(self.seg_combo)
+        nav1.addWidget(self.seg_combo, 1)
 
-        nav.addWidget(QLabel("Адрес:"))
+        nav1.addWidget(QLabel("Адрес:"))
         self.addr_input = QLineEdit()
         self.addr_input.setPlaceholderText("0x0000")
-        self.addr_input.setFixedWidth(110)
+        self.addr_input.setFixedWidth(82)
         self.addr_input.returnPressed.connect(self._on_goto_clicked)
-        nav.addWidget(self.addr_input)
+        nav1.addWidget(self.addr_input)
 
         btn_go = QPushButton("Перейти")
+        btn_go.setStyleSheet("padding: 2px 6px; font-size: 11px;")
         btn_go.clicked.connect(self._on_goto_clicked)
-        nav.addWidget(btn_go)
+        nav1.addWidget(btn_go)
+        layout.addLayout(nav1)
 
-        nav.addStretch()
-
+        nav2 = QHBoxLayout()
+        nav2.setSpacing(4)
         self.page_size_combo = QComboBox()
         self.page_size_combo.addItem("1 КБ/стр", 1024)
         self.page_size_combo.addItem("4 КБ/стр", 4096)
         self.page_size_combo.currentIndexChanged.connect(self._on_page_size_changed)
-        nav.addWidget(self.page_size_combo)
+        nav2.addWidget(self.page_size_combo)
+        nav2.addStretch()
 
         self.btn_prev = QPushButton("◀")
-        self.btn_prev.setFixedWidth(30)
+        self.btn_prev.setFixedWidth(28)
         self.btn_prev.clicked.connect(lambda: self._step_page(-1))
         self.page_label = QLabel("0 / 0")
         self.btn_next = QPushButton("▶")
-        self.btn_next.setFixedWidth(30)
+        self.btn_next.setFixedWidth(28)
         self.btn_next.clicked.connect(lambda: self._step_page(1))
-        nav.addWidget(self.btn_prev)
-        nav.addWidget(self.page_label)
-        nav.addWidget(self.btn_next)
-
-        layout.addLayout(nav)
+        nav2.addWidget(self.btn_prev)
+        nav2.addWidget(self.page_label)
+        nav2.addWidget(self.btn_next)
+        layout.addLayout(nav2)
 
         self.hex_view = QPlainTextEdit()
         self.hex_view.setReadOnly(True)

@@ -262,7 +262,7 @@ def _build_qss(p: Dict[str, str], font_family: str) -> str:
     QTabBar::tab {{
         background-color: {p['bg_alt']};
         color: {p['text_muted']};
-        padding: 7px 16px;
+        padding: 5px 10px;
         border: 1px solid {p['border']};
         border-bottom: none;
         margin-right: 2px;
@@ -278,7 +278,7 @@ def _build_qss(p: Dict[str, str], font_family: str) -> str:
         color: {p['text']};
         border: 1px solid {p['border_strong']};
         border-radius: 4px;
-        padding: 5px 14px;
+        padding: 4px 10px;
         font-weight: 500;
     }}
     QPushButton:hover {{

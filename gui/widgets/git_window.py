@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -379,6 +380,8 @@ class GitWindow(QDialog):
         bar.setContentsMargins(4, 2, 4, 2)
         self.lbl_hint = QLabel("Версионирование ASM/C++ (каталог backup/ защищён от изменений)")
         self.lbl_hint.setStyleSheet("font-size: 11px;")
+        self.lbl_hint.setWordWrap(True)
+        self.lbl_hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         bar.addWidget(self.lbl_hint, stretch=1)
 
         self.btn_terminal = QPushButton("Терминал Git")

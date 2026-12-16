@@ -14,9 +14,9 @@ while _root.parent != _root:
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
+    QCheckBox, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit,
-    QProgressBar, QPushButton, QTabWidget, QTextEdit,
+    QProgressBar, QPushButton, QSizePolicy, QTabWidget, QTextEdit,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 from core.config_manager import config
@@ -45,10 +45,13 @@ class AIDockWidget(QWidget):
         super().__init__(parent)
         self._pal = get_editor_palette(theme_name)
         self._all_symbols: list[dict[str, Any]] = []
+        self.setMinimumWidth(280)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
 
         self.tabs = QTabWidget(self)
+        self.tabs.setUsesScrollButtons(True)
+        self.tabs.setElideMode(Qt.TextElideMode.ElideRight)
         layout.addWidget(self.tabs)
 
         # --- Вкладка 1: Аудит и верификация ---
@@ -63,6 +66,8 @@ class AIDockWidget(QWidget):
         self.v1_status.setWordWrap(True)
         self.v1_sha = QLabel("Canonical SHA-256: ---")
         self.v1_sha.setStyleSheet(f"font-size: 10px; color: {self._pal['text_muted']};")
+        self.v1_sha.setWordWrap(True)
+        self.v1_sha.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         v1_lay.addWidget(self.v1_status)
         v1_lay.addWidget(self.v1_sha)
         audit_lay.addWidget(self.v1_group)
@@ -82,6 +87,7 @@ class AIDockWidget(QWidget):
         self.bugs_group = QGroupBox(tr("bugs_title"))
         bugs_lay = QVBoxLayout(self.bugs_group)
         self.bugs_list = QListWidget()
+        self.bugs_list.setMinimumHeight(45)
         self.bugs_list.setToolTip("Двойной клик по находке — переход к адресу в ASM")
         self.bugs_list.itemDoubleClicked.connect(self._on_finding_double_clicked)
         bugs_lay.addWidget(self.bugs_list)
@@ -90,6 +96,7 @@ class AIDockWidget(QWidget):
         self.notes_group = QGroupBox(tr("notes_title"))
         notes_lay = QVBoxLayout(self.notes_group)
         self.ai_notes = QTextEdit()
+        self.ai_notes.setMinimumHeight(45)
         self.ai_notes.setReadOnly(True)
         notes_lay.addWidget(self.ai_notes)
         audit_lay.addWidget(self.notes_group)
@@ -106,57 +113,77 @@ class AIDockWidget(QWidget):
         self.lbl_ai_mode_banner.setStyleSheet("padding: 4px 6px; font-size: 11px; border-radius: 4px;")
         agent_lay.addWidget(self.lbl_ai_mode_banner)
 
-        preset_row = QHBoxLayout()
-        for label, prompt in (
+        preset_grid = QGridLayout()
+        preset_grid.setContentsMargins(0, 0, 0, 0)
+        preset_grid.setSpacing(4)
+        for idx_p, (label, prompt) in enumerate((
             ("Аннотировать", "Проанализируй и проаннотируй основные функции: задай понятные имена, описания и комментарии."),
             ("Баги", "Найди потенциальные баги, гонки ISR, отсутствующий volatile и переполнения, добавь находки."),
             ("Строки", "Изучи строки прошивки через list_strings и объясни, на какие протоколы, версии или режимы они указывают."),
             ("Обзор", "Сделай краткий обзор архитектуры и точек входа прошивки."),
-        ):
+        )):
             btn = QPushButton(label)
             btn.setStyleSheet("padding: 2px 6px; font-size: 11px;")
+            btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            btn.setToolTip(prompt)
             btn.clicked.connect(lambda _=False, p=prompt: self.agent_input.setText(p))
-            preset_row.addWidget(btn)
-        agent_lay.addLayout(preset_row)
+            preset_grid.addWidget(btn, idx_p // 2, idx_p % 2)
+        agent_lay.addLayout(preset_grid)
 
         self.agent_log = QPlainTextEdit()
+        self.agent_log.setMinimumHeight(55)
         self.agent_log.setReadOnly(True)
         self.agent_log.setPlaceholderText("Журнал вызовов инструментов и ответов внутреннего AI-агента...")
         agent_lay.addWidget(self.agent_log, 1)
 
-        opts_row = QHBoxLayout()
+        opts_col = QVBoxLayout()
+        opts_col.setContentsMargins(0, 0, 0, 0)
+        opts_col.setSpacing(2)
         self.agent_read_only_chk = QCheckBox(tr("agent_read_only"))
+        self.agent_read_only_chk.setStyleSheet("font-size: 11px;")
         self.agent_review_chk = QCheckBox(tr("agent_review_chk"))
+        self.agent_review_chk.setStyleSheet("font-size: 11px;")
         self.agent_review_chk.setChecked(bool(config.get("agent_review_before_apply", True)))
         self.agent_review_chk.setToolTip("Показать диалог «Было → Стало» перед применением правок агента.")
         self.btn_agent_clear = QPushButton(tr("agent_clear_chat"))
         self.btn_agent_clear.setStyleSheet("padding: 2px 6px; font-size: 11px;")
         self.btn_agent_clear.clicked.connect(self._emit_clear_agent)
-        opts_row.addWidget(self.agent_read_only_chk)
-        opts_row.addWidget(self.agent_review_chk)
-        opts_row.addStretch()
-        opts_row.addWidget(self.btn_agent_clear)
-        agent_lay.addLayout(opts_row)
+        opts_row1 = QHBoxLayout()
+        opts_row1.setContentsMargins(0, 0, 0, 0)
+        opts_row1.addWidget(self.agent_read_only_chk, 1)
+        opts_row1.addWidget(self.btn_agent_clear)
+        opts_col.addLayout(opts_row1)
+        opts_col.addWidget(self.agent_review_chk)
+        agent_lay.addLayout(opts_col)
 
-        input_row = QHBoxLayout()
         self.agent_input = QLineEdit()
         self.agent_input.setPlaceholderText(tr("agent_placeholder"))
         self.agent_input.returnPressed.connect(self._emit_run_agent)
+        agent_lay.addWidget(self.agent_input)
+
+        run_row = QHBoxLayout()
+        run_row.setContentsMargins(0, 0, 0, 0)
+        run_row.setSpacing(4)
         self.btn_agent_run = QPushButton(tr("agent_run"))
+        self.btn_agent_run.setStyleSheet("padding: 3px 8px; font-size: 11px;")
         self.btn_agent_run.clicked.connect(self._emit_run_agent)
         self.btn_agent_stop = QPushButton(tr("agent_stop"))
+        self.btn_agent_stop.setStyleSheet("padding: 3px 8px; font-size: 11px;")
         self.btn_agent_stop.setEnabled(False)
         self.btn_agent_stop.clicked.connect(self.stop_agent_requested.emit)
-        input_row.addWidget(self.agent_input, 1)
-        input_row.addWidget(self.btn_agent_run)
-        input_row.addWidget(self.btn_agent_stop)
-        agent_lay.addLayout(input_row)
+        run_row.addWidget(self.btn_agent_run, 1)
+        run_row.addWidget(self.btn_agent_stop)
+        agent_lay.addLayout(run_row)
 
         hist_row = QHBoxLayout()
+        hist_row.setContentsMargins(0, 0, 0, 0)
+        hist_row.setSpacing(4)
         self.btn_undo = QPushButton(tr("agent_undo"))
+        self.btn_undo.setStyleSheet("padding: 2px 6px; font-size: 11px;")
         self.btn_undo.setEnabled(False)
         self.btn_undo.clicked.connect(self.undo_requested.emit)
         self.btn_redo = QPushButton(tr("agent_redo"))
+        self.btn_redo.setStyleSheet("padding: 2px 6px; font-size: 11px;")
         self.btn_redo.setEnabled(False)
         self.btn_redo.clicked.connect(self.redo_requested.emit)
         self.lbl_history = QLabel("История: 0")

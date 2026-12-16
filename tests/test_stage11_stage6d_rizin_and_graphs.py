@@ -400,6 +400,11 @@ def test_gui_xrefs_graph_and_mainwindow(tmp_path: Path):
         win = MainWindow(toolchain=ToolchainPaths(), workspace_dir=tmp_path / "ws")
         assert win.left_tabs.count() == 4
         assert win.ai_dock.tabs.count() == 4
+        assert win.minimumSizeHint().width() <= 960
+        assert win.dock_ai.minimumSizeHint().width() <= 340
+        win.resize(1280, 720)
+        app.processEvents()
+        assert win.width() == 1280 and win.height() == 720
         assert hasattr(win, "act_m_rizin_import")
         assert win.graph_widget is not None
         assert win.ai_dock.xrefs_panel is not None

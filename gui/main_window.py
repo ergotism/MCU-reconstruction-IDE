@@ -15,11 +15,11 @@ for _p in [_curr] + list(_curr.parents):
         break
 
 from PySide6.QtCore import QThread, QTimer, Qt, Signal
-from PySide6.QtGui import QAction, QKeySequence, QShortcut
+from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDockWidget, QFileDialog, QHBoxLayout,
+    QCheckBox, QComboBox, QDockWidget, QFileDialog, QGridLayout, QHBoxLayout,
     QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox, QPushButton,
-    QSplitter, QTabWidget, QToolBar, QVBoxLayout, QWidget,
+    QSizePolicy, QSplitter, QTabWidget, QToolBar, QVBoxLayout, QWidget,
 )
 
 from core.ai.ai_orchestrator import AIOrchestrator
@@ -529,7 +529,10 @@ class MainWindow(QMainWindow):
         asm_lay.setSpacing(2)
         asm_header = QHBoxLayout()
         asm_header.setContentsMargins(4, 2, 6, 0)
+        asm_header.setSpacing(4)
         self.lbl_tab_asm = QLabel(tr("tab_asm"))
+        self.lbl_tab_asm.setToolTip("Ассемблерный листинг с комментариями (GNU ASM)")
+        self.lbl_tab_asm.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.btn_nav_back = QPushButton("←")
         self.btn_nav_back.setFixedWidth(24)
         self.btn_nav_back.setToolTip("Назад по истории переходов (Alt+Left)")
@@ -553,21 +556,23 @@ class MainWindow(QMainWindow):
         self.btn_asm_export.setToolTip("Экспортировать текущий ASM (с аннотациями и подменами) в отдельный файл")
         self.btn_asm_export.clicked.connect(self.action_export_renamed_asm)
         self.btn_save_asm = QPushButton(tr("btn_save_asm"))
-        self.btn_save_asm.setStyleSheet("padding: 1px 8px; font-size: 11px;")
+        self.btn_save_asm.setStyleSheet("padding: 1px 6px; font-size: 11px;")
         self.btn_save_asm.clicked.connect(self.action_save_asm)
-        asm_header.addWidget(self.lbl_tab_asm)
         asm_header.addWidget(self.btn_nav_back)
         asm_header.addWidget(self.btn_nav_fwd)
-        asm_header.addStretch()
+        asm_header.addWidget(self.lbl_tab_asm, 1)
         asm_header.addWidget(self.btn_asm_find)
         asm_header.addWidget(self.btn_asm_goto)
         asm_header.addWidget(self.btn_asm_export)
         asm_header.addWidget(self.btn_save_asm)
         asm_lay.addLayout(asm_header)
 
-        asm_header2 = QHBoxLayout()
+        asm_header2 = QGridLayout()
         asm_header2.setContentsMargins(4, 0, 6, 2)
+        asm_header2.setHorizontalSpacing(6)
+        asm_header2.setVerticalSpacing(2)
         self.chk_overlay = QCheckBox(tr("btn_overlay_annotations"))
+        self.chk_overlay.setStyleSheet("font-size: 11px;")
         self.chk_overlay.setToolTip(
             "Показать комментарии и переименования из AnalysisDB (режим чтения; "
             "клавиши: N, ;, :, X, Enter, P)"
@@ -576,12 +581,15 @@ class MainWindow(QMainWindow):
         self.cmb_verbosity = QComboBox()
         self.cmb_verbosity.addItem(tr("verbosity_compact"), "compact")
         self.cmb_verbosity.addItem(tr("verbosity_verbose"), "verbose")
+        self.cmb_verbosity.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_verbosity.setMinimumContentsLength(6)
         v_idx = self.cmb_verbosity.findData(self._asm_verbosity)
         self.cmb_verbosity.setCurrentIndex(v_idx if v_idx >= 0 else 0)
         self.cmb_verbosity.setToolTip("Детализация комментариев автоанализа")
         self.cmb_verbosity.setEnabled(False)
         self.cmb_verbosity.currentIndexChanged.connect(self._on_asm_view_options_changed)
         self.chk_substitute = QCheckBox(tr("chk_substitute_operands"))
+        self.chk_substitute.setStyleSheet("font-size: 11px;")
         self.chk_substitute.setChecked(self._asm_substitute)
         self.chk_substitute.setToolTip(
             "Визуально подменять адреса SFR/RAM и имена функций в overlay (firmware.asm не меняется)"
@@ -589,15 +597,16 @@ class MainWindow(QMainWindow):
         self.chk_substitute.setEnabled(False)
         self.chk_substitute.toggled.connect(self._on_asm_view_options_changed)
         self.chk_hide_auto = QCheckBox(tr("chk_hide_auto"))
+        self.chk_hide_auto.setStyleSheet("font-size: 11px;")
         self.chk_hide_auto.setChecked(self._asm_hide_auto)
         self.chk_hide_auto.setToolTip("Временно скрыть слой [AUTO]")
         self.chk_hide_auto.setEnabled(False)
         self.chk_hide_auto.toggled.connect(self._on_asm_view_options_changed)
-        asm_header2.addWidget(self.chk_overlay)
-        asm_header2.addWidget(self.cmb_verbosity)
-        asm_header2.addWidget(self.chk_substitute)
-        asm_header2.addWidget(self.chk_hide_auto)
-        asm_header2.addStretch()
+        asm_header2.addWidget(self.chk_overlay, 0, 0)
+        asm_header2.addWidget(self.cmb_verbosity, 0, 1)
+        asm_header2.addWidget(self.chk_substitute, 1, 0)
+        asm_header2.addWidget(self.chk_hide_auto, 1, 1)
+        asm_header2.setColumnStretch(2, 1)
         asm_lay.addLayout(asm_header2)
 
         self.asm_editor = CodeEditor(theme_name=theme_name, comment_prefix=";")
@@ -625,25 +634,42 @@ class MainWindow(QMainWindow):
         self.graph_widget.address_selected.connect(self._jump_to_asm_target)
 
         self.left_tabs = QTabWidget(self)
+        self.left_tabs.setUsesScrollButtons(True)
+        self.left_tabs.setElideMode(Qt.TextElideMode.ElideRight)
+        self.left_tabs.setMinimumWidth(280)
         self.left_tabs.addTab(asm_container, tr("tab_asm"))
+        self.left_tabs.setTabToolTip(0, "Ассемблерный листинг с комментариями (GNU ASM)")
         self.left_tabs.addTab(self.strings_widget, tr("tab_strings"))
         self.left_tabs.addTab(self.hex_entropy_widget, tr("tab_hex_entropy"))
         self.left_tabs.addTab(self.graph_widget, tr("tab_graph"))
         splitter.addWidget(self.left_tabs)
 
         cpp_container = QWidget()
+        cpp_container.setMinimumWidth(260)
         cpp_lay = QVBoxLayout(cpp_container)
         cpp_lay.setContentsMargins(0, 0, 0, 0)
         cpp_lay.setSpacing(2)
-        cpp_header = QHBoxLayout()
-        cpp_header.setContentsMargins(4, 2, 6, 2)
+        cpp_header1 = QHBoxLayout()
+        cpp_header1.setContentsMargins(4, 2, 6, 0)
+        cpp_header1.setSpacing(4)
         self.lbl_tab_cpp = QLabel(tr("tab_cpp"))
+        self.lbl_tab_cpp.setToolTip("Реконструированный код C/C++")
+        self.lbl_tab_cpp.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.cpp_outline_combo = QComboBox()
-        self.cpp_outline_combo.setMinimumWidth(130)
-        self.cpp_outline_combo.setMaximumWidth(220)
+        self.cpp_outline_combo.setMinimumWidth(90)
+        self.cpp_outline_combo.setMaximumWidth(240)
+        self.cpp_outline_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cpp_outline_combo.setMinimumContentsLength(10)
         self.cpp_outline_combo.setToolTip("Быстрый переход к функции / ISR / структуре в C++")
         self.cpp_outline_combo.addItem("(оглавление)", -1)
         self.cpp_outline_combo.activated.connect(self._on_cpp_outline_selected)
+        cpp_header1.addWidget(self.lbl_tab_cpp, 1)
+        cpp_header1.addWidget(self.cpp_outline_combo, 2)
+        cpp_lay.addLayout(cpp_header1)
+
+        cpp_header2 = QHBoxLayout()
+        cpp_header2.setContentsMargins(4, 0, 6, 2)
+        cpp_header2.setSpacing(4)
         self.btn_cpp_find = QPushButton("Найти")
         self.btn_cpp_find.setStyleSheet("padding: 1px 6px; font-size: 11px;")
         self.btn_cpp_find.setToolTip("Найти и заменить (Ctrl+F / Ctrl+H)")
@@ -657,16 +683,14 @@ class MainWindow(QMainWindow):
         self.btn_cpp_skeleton.setToolTip("Сгенерировать компилируемый оффлайн-скелет C/C++ из AnalysisDB")
         self.btn_cpp_skeleton.clicked.connect(self.action_generate_c_skeleton)
         self.btn_save_cpp = QPushButton(tr("btn_save_cpp"))
-        self.btn_save_cpp.setStyleSheet("padding: 1px 8px; font-size: 11px;")
+        self.btn_save_cpp.setStyleSheet("padding: 1px 6px; font-size: 11px;")
         self.btn_save_cpp.clicked.connect(self.action_save_cpp)
-        cpp_header.addWidget(self.lbl_tab_cpp)
-        cpp_header.addWidget(self.cpp_outline_combo)
-        cpp_header.addStretch()
-        cpp_header.addWidget(self.btn_cpp_find)
-        cpp_header.addWidget(self.btn_cpp_syntax)
-        cpp_header.addWidget(self.btn_cpp_skeleton)
-        cpp_header.addWidget(self.btn_save_cpp)
-        cpp_lay.addLayout(cpp_header)
+        cpp_header2.addWidget(self.btn_cpp_find)
+        cpp_header2.addWidget(self.btn_cpp_syntax)
+        cpp_header2.addWidget(self.btn_cpp_skeleton)
+        cpp_header2.addStretch()
+        cpp_header2.addWidget(self.btn_save_cpp)
+        cpp_lay.addLayout(cpp_header2)
         self.cpp_editor = CodeEditor(theme_name=theme_name, comment_prefix="//")
         self.cpp_find_bar = FindReplaceBar(self.cpp_editor, cpp_container)
         cpp_lay.addWidget(self.cpp_find_bar)
@@ -682,7 +706,7 @@ class MainWindow(QMainWindow):
         self.cpp_editor.textChanged.connect(self._cpp_outline_timer.start)
         splitter.addWidget(cpp_container)
 
-        splitter.setSizes([650, 700])
+        splitter.setSizes([480, 440])
         self.setCentralWidget(splitter)
 
         self.dock_terminal = SerialDockWidget(self, theme_name=theme_name)
@@ -713,7 +737,9 @@ class MainWindow(QMainWindow):
         self.git_widget.file_restored.connect(self._on_git_file_restored)
         self.git_widget.request_save_before_commit.connect(self._save_all_editors_for_git)
 
-        toolbar = QToolBar("Main Toolbar")
+        toolbar = QToolBar("Файл и МК")
+        toolbar.setObjectName("toolbar_main")
+        toolbar.setStyleSheet("QToolButton { padding: 3px 6px; font-size: 11px; }")
         self.addToolBar(toolbar)
 
         self.act_t_new = toolbar.addAction(tr("btn_new_project"), self.action_new_project)
@@ -725,7 +751,7 @@ class MainWindow(QMainWindow):
 
         self.mcu_selector = QComboBox()
         self.mcu_selector.setToolTip("Целевой профиль МК / ЭБУ")
-        self.mcu_selector.setMaximumWidth(210)
+        self.mcu_selector.setMaximumWidth(175)
         for key, prof in MCU_PROFILES.items():
             short = f"{key} ({prof.get('architecture', '')})"
             self.mcu_selector.addItem(short, key)
@@ -734,14 +760,40 @@ class MainWindow(QMainWindow):
             self.mcu_selector.setCurrentIndex(idx)
         self.mcu_selector.currentIndexChanged.connect(self._on_mcu_changed)
         toolbar.addWidget(self.mcu_selector)
-
         toolbar.addSeparator()
-        self.act_t_disasm = toolbar.addAction(tr("btn_disasm_verify"), self.action_disasm_verify)
-        self.act_t_static = toolbar.addAction(tr("btn_static_analyze"), self.action_static_analyze)
-        self.act_t_reasm = toolbar.addAction(tr("btn_reasm_verify"), self.action_reasm_verify)
-        self.act_t_ai = toolbar.addAction(tr("btn_ai_reconstruct"), self.action_ai_reconstruct)
-        self.act_t_compile = toolbar.addAction(tr("btn_compile_cpp"), self.action_compile_cpp)
-        self.act_t_verify_io = toolbar.addAction(tr("btn_verify_io"), self.action_verify_io)
+        self.act_t_git = toolbar.addAction(tr("btn_open_git"), self.action_open_git_window)
+        self.act_t_settings = toolbar.addAction(tr("btn_settings"), self.open_settings)
+
+        self.btn_toggle_terminal = QPushButton("⌨")
+        self.btn_toggle_terminal.setObjectName("dockToggleBtn")
+        self.btn_toggle_terminal.setToolTip(tr("dock_terminal"))
+        self.btn_toggle_terminal.setFixedSize(26, 26)
+        self.btn_toggle_terminal.setCheckable(True)
+        self.btn_toggle_terminal.setChecked(True)
+        self.btn_toggle_terminal.clicked.connect(self._toggle_terminal_dock)
+        toolbar.addWidget(self.btn_toggle_terminal)
+
+        self.btn_toggle_ai = QPushButton("🧠")
+        self.btn_toggle_ai.setObjectName("dockToggleBtn")
+        self.btn_toggle_ai.setToolTip(tr("dock_ai"))
+        self.btn_toggle_ai.setFixedSize(26, 26)
+        self.btn_toggle_ai.setCheckable(True)
+        self.btn_toggle_ai.setChecked(True)
+        self.btn_toggle_ai.clicked.connect(self._toggle_ai_dock)
+        toolbar.addWidget(self.btn_toggle_ai)
+
+        self.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
+        toolbar_pipe = QToolBar("Анализ и сборка")
+        toolbar_pipe.setObjectName("toolbar_pipeline")
+        toolbar_pipe.setStyleSheet("QToolButton { padding: 3px 6px; font-size: 11px; }")
+        self.addToolBar(toolbar_pipe)
+
+        self.act_t_disasm = toolbar_pipe.addAction(tr("btn_disasm_verify"), self.action_disasm_verify)
+        self.act_t_static = toolbar_pipe.addAction(tr("btn_static_analyze"), self.action_static_analyze)
+        self.act_t_reasm = toolbar_pipe.addAction(tr("btn_reasm_verify"), self.action_reasm_verify)
+        self.act_t_ai = toolbar_pipe.addAction(tr("btn_ai_reconstruct"), self.action_ai_reconstruct)
+        self.act_t_compile = toolbar_pipe.addAction(tr("btn_compile_cpp"), self.action_compile_cpp)
+        self.act_t_verify_io = toolbar_pipe.addAction(tr("btn_verify_io"), self.action_verify_io)
         self._pipeline_actions.extend([
             self.act_t_dump,
             self.act_t_flash,
@@ -752,37 +804,32 @@ class MainWindow(QMainWindow):
             self.act_t_compile,
             self.act_t_verify_io,
         ])
-        toolbar.addSeparator()
-        self.act_t_git = toolbar.addAction(tr("btn_open_git"), self.action_open_git_window)
-        self.act_t_settings = toolbar.addAction(tr("btn_settings"), self.open_settings)
-
-        toolbar.addSeparator()
-
-        self.btn_toggle_terminal = QPushButton("⌨")
-        self.btn_toggle_terminal.setObjectName("dockToggleBtn")
-        self.btn_toggle_terminal.setToolTip(tr("dock_terminal"))
-        self.btn_toggle_terminal.setFixedSize(28, 28)
-        self.btn_toggle_terminal.setCheckable(True)
-        self.btn_toggle_terminal.setChecked(True)
-        self.btn_toggle_terminal.clicked.connect(self._toggle_terminal_dock)
-        toolbar.addWidget(self.btn_toggle_terminal)
-
-        self.btn_toggle_ai = QPushButton("🧠")
-        self.btn_toggle_ai.setObjectName("dockToggleBtn")
-        self.btn_toggle_ai.setToolTip(tr("dock_ai"))
-        self.btn_toggle_ai.setFixedSize(28, 28)
-        self.btn_toggle_ai.setCheckable(True)
-        self.btn_toggle_ai.setChecked(True)
-        self.btn_toggle_ai.clicked.connect(self._toggle_ai_dock)
-        toolbar.addWidget(self.btn_toggle_ai)
 
         self.dock_terminal.visibilityChanged.connect(self.btn_toggle_terminal.setChecked)
         self.dock_ai.visibilityChanged.connect(self.btn_toggle_ai.setChecked)
 
         self.lbl_backend_status = QLabel()
         self.lbl_backend_status.setStyleSheet("padding: 0 8px; font-size: 11px;")
+        self.lbl_backend_status.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
         self.statusBar().addPermanentWidget(self.lbl_backend_status)
         self.statusBar().showMessage(tr("status_ready"))
+
+        self.resizeDocks([self.dock_ai], [320], Qt.Orientation.Horizontal)
+        self.resizeDocks([self.dock_terminal], [150], Qt.Orientation.Vertical)
+        self._fit_initial_geometry()
+
+    def _fit_initial_geometry(self) -> None:
+        """Подбирает стартовый размер окна под доступную область экрана (с учётом DPI-масштаба)."""
+        screen = QGuiApplication.primaryScreen()
+        min_w = max(900, self.minimumSizeHint().width())
+        min_h = max(600, self.minimumSizeHint().height())
+        if screen is not None:
+            avail = screen.availableGeometry()
+            w = max(min(min_w, avail.width()), min(1360, max(920, avail.width() - 40)))
+            h = max(min(min_h, avail.height()), min(840, max(620, avail.height() - 60)))
+            self.resize(w, h)
+        else:
+            self.resize(max(min_w, 1280), max(min_h, 780))
 
     def _update_backend_status_label(self) -> None:
         state = "OK" if self._backend_ready else "нет утилит"
