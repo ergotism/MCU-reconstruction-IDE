@@ -118,6 +118,10 @@ def _extract_segments_from_asm(asm_text: str) -> List[Dict[str, Any]]:
 
 
 class AVRBackend(BaseBackend):
+    backend_id = "avr"
+    display_name = "AVR GNU Binutils"
+    supported_architectures = ("avr",)
+    supports_assembly = True
     """Бэкенд дизассемблирования и сборки прошивок для микроконтроллеров AVR."""
 
     def __init__(
@@ -146,7 +150,7 @@ class AVRBackend(BaseBackend):
     def _get_avr_arch(profile: dict) -> str:
         return str(profile.get("avr_arch") or profile.get("arch") or "avr5")
 
-    def check_tools(self) -> tuple[bool, list[str]]:
+    def check_tools(self, mcu_type: Optional[str] = None) -> tuple[bool, list[str]]:
         missing: list[str] = []
         if not self.tools.avr_as:
             missing.append("avr-as")

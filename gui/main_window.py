@@ -2,6 +2,7 @@
 import os
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 _curr = Path(__file__).resolve()
@@ -14,19 +15,25 @@ for _p in [_curr] + list(_curr.parents):
         break
 
 from PySide6.QtCore import QThread, Qt, Signal
+from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
-    QDockWidget, QFileDialog, QInputDialog, QLabel, QMainWindow,
-    QMessageBox, QPushButton, QSplitter, QToolBar, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDockWidget, QFileDialog, QHBoxLayout,
+    QInputDialog, QLabel, QMainWindow, QMessageBox, QPushButton,
+    QSplitter, QToolBar, QVBoxLayout, QWidget,
 )
 
 from core.ai.ai_orchestrator import AIOrchestrator
-from core.backends.avr_backend import AVRBackend
+from core.ai.firmware_agent import FirmwareAgent
+from core.analysis.analysis_db import AnalysisDB
+from core.backends.base_backend import BaseBackend
+from core.backends.registry import default_backend_registry
 from core.behavioral_verifier import BehavioralVerifier
 from core.config_manager import config
 from core.cpp_compiler import CppCompiler
 from core.emulator.emulator_engine import EmulatorEngine
 from core.hardware_manager import HardwareManager
 from core.i18n import tr
+from core.mcu_profiles import MCU_PROFILES, get_mcu_profile
 from core.project_manager import ProjectManager
 from core.toolchain_finder import ToolchainFinder, ToolchainPaths
 
@@ -51,6 +58,11 @@ class PipelineWorker(QThread):
         self.action_name = action_name
         self.progress_msg = progress_msg
         self.kwargs = kwargs
+        self.cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self.cancel_event.set()
+        self.requestInterruption()
 
     def run(self):
         try:
@@ -65,7 +77,11 @@ class PipelineWorker(QThread):
                     self.kwargs["reasm_hex"],
                     self.kwargs.get("mcu_type", "atmega328p"),
                 )
-                self.result_ready.emit({"type": "disasm_verify", "result": res})
+                self.result_ready.emit({
+                    "type": "disasm_verify",
+                    "backend_name": getattr(backend, "display_name", "backend"),
+                    "result": res,
+                })
 
             elif self.action_name == "reasm_verify":
                 backend = self.kwargs["backend"]
@@ -85,6 +101,28 @@ class PipelineWorker(QThread):
                     self.kwargs.get("mcu_type", "atmega328p"),
                 )
                 self.result_ready.emit({"type": "ai_reconstruct", "result": res})
+
+            elif self.action_name == "agent_run":
+                agent: FirmwareAgent = self.kwargs["agent"]
+                working_db: AnalysisDB = self.kwargs["working_db"]
+                run_res = agent.run(
+                    self.kwargs["goal"],
+                    db=working_db,
+                    raw_asm=self.kwargs.get("raw_asm", ""),
+                    cpp_code=self.kwargs.get("cpp_code", ""),
+                    mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
+                    read_only=bool(self.kwargs.get("read_only", False)),
+                    cancel_check=lambda: self.cancel_event.is_set() or self.isInterruptionRequested(),
+                    on_event=self.progress.emit,
+                )
+                self.result_ready.emit({
+                    "type": "agent_run",
+                    "result": {
+                        "run": run_res,
+                        "db_dict": working_db.to_dict(),
+                        "goal": self.kwargs["goal"],
+                    },
+                })
 
             elif self.action_name == "compile_cpp":
                 compiler = self.kwargs["compiler"]
@@ -149,22 +187,35 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(tr("app_title"))
         self.setWindowIcon(create_app_icon(128))
-        self.resize(1350, 850)
+        self.resize(1380, 860)
 
         ws = Path(workspace_dir) if workspace_dir is not None else (ROOT_DIR / "workspace")
         self.pm = ProjectManager(workspace_dir=ws)
 
-        self.toolchain = toolchain or self._discover_toolchain()
-        self._init_services()
-
         self.current_project_dir: Path | None = None
-        self.current_mcu: str = str(config.get("default_mcu", "atmega328p"))
+        saved_mcu = str(config.get("default_mcu", "atmega328p"))
+        self.current_mcu: str = saved_mcu if saved_mcu in MCU_PROFILES else "atmega328p"
+        prof = get_mcu_profile(self.current_mcu) or {}
+        self.analysis_db = AnalysisDB(
+            mcu_type=self.current_mcu,
+            architecture=str(prof.get("architecture", "avr")),
+        )
+        self._raw_asm_cache: str = ""
+        self._overlay_enabled: bool = False
         self.disasm_meta: dict | None = None
         self.worker: PipelineWorker | None = None
         self._pipeline_actions: list = []
 
+        self.toolchain = toolchain or self._discover_toolchain()
+        self.backend: BaseBackend
+        self._backend_ready: bool = False
+        self._backend_missing: list[str] = []
+        self._init_services()
+
         self._init_menu()
         self._init_ui()
+        self._update_backend_status_label()
+        self._refresh_analysis_views()
         self.apply_theme()
 
     @staticmethod
@@ -176,8 +227,38 @@ class MainWindow(QMainWindow):
             force_refresh=force_refresh,
         )
 
+    @staticmethod
+    def _extra_backend_paths() -> dict[str, str | None]:
+        return {
+            "custom_toolchain_dir": config.get("custom_toolchain_dir") or None,
+            "custom_arm_toolchain_dir": config.get("custom_arm_toolchain_dir") or None,
+            "custom_rizin_path": config.get("custom_rizin_path") or None,
+            "custom_ghidra_dir": config.get("custom_ghidra_dir") or None,
+        }
+
+    def _select_backend(self) -> None:
+        preferred = str(config.get("preferred_backend", "auto"))
+        try:
+            self.backend, self._backend_ready, self._backend_missing = (
+                default_backend_registry.select_for_mcu(
+                    self.current_mcu,
+                    preferred=preferred,
+                    toolchain=self.toolchain,
+                    extra_paths=self._extra_backend_paths(),
+                )
+            )
+        except Exception:
+            self.backend, self._backend_ready, self._backend_missing = (
+                default_backend_registry.select_for_mcu(
+                    self.current_mcu,
+                    preferred="auto",
+                    toolchain=self.toolchain,
+                    extra_paths=self._extra_backend_paths(),
+                )
+            )
+
     def _init_services(self) -> None:
-        self.backend = AVRBackend(toolchain=self.toolchain)
+        self._select_backend()
         self.compiler = CppCompiler(toolchain=self.toolchain)
         self.verifier = BehavioralVerifier(EmulatorEngine(toolchain=self.toolchain))
         self.hardware = HardwareManager(
@@ -199,6 +280,15 @@ class MainWindow(QMainWindow):
             timeout=float(config.get("ai_timeout", 60)),
         )
 
+    def _build_firmware_agent(self) -> FirmwareAgent:
+        mode = str(config.get("agent_mode", "auto"))
+        max_steps = int(config.get("agent_max_steps", 12))
+        return FirmwareAgent(
+            orchestrator=self.orchestrator,
+            max_steps=max_steps,
+            mode=mode,  # type: ignore[arg-type]
+        )
+
     def _init_menu(self):
         menu = self.menuBar()
 
@@ -209,6 +299,14 @@ class MainWindow(QMainWindow):
         self.act_m_dump = self.file_menu.addAction(tr("btn_dump_mcu"), self.action_dump_mcu)
         self.file_menu.addSeparator()
         self.act_m_exit = self.file_menu.addAction(tr("menu_exit"), self.close)
+
+        self.edit_menu = menu.addMenu(tr("menu_edit"))
+        self.act_m_undo = self.edit_menu.addAction(tr("btn_undo_analysis"), self.action_undo_analysis)
+        self.act_m_undo.setShortcut(QKeySequence("Ctrl+Alt+Z"))
+        self.act_m_undo.setEnabled(False)
+        self.act_m_redo = self.edit_menu.addAction(tr("btn_redo_analysis"), self.action_redo_analysis)
+        self.act_m_redo.setShortcut(QKeySequence("Ctrl+Alt+Y"))
+        self.act_m_redo.setEnabled(False)
 
         self.tools_menu = menu.addMenu(tr("menu_tools"))
         self.act_m_disasm = self.tools_menu.addAction(tr("btn_disasm_verify"), self.action_disasm_verify)
@@ -236,8 +334,16 @@ class MainWindow(QMainWindow):
         asm_container = QWidget()
         asm_lay = QVBoxLayout(asm_container)
         asm_lay.setContentsMargins(0, 0, 0, 0)
-        self.lbl_tab_asm = QLabel(f"  {tr('tab_asm')}")
-        asm_lay.addWidget(self.lbl_tab_asm)
+        asm_header = QHBoxLayout()
+        asm_header.setContentsMargins(4, 2, 6, 2)
+        self.lbl_tab_asm = QLabel(tr("tab_asm"))
+        self.chk_overlay = QCheckBox(tr("btn_overlay_annotations"))
+        self.chk_overlay.setToolTip("Показать комментарии и переименования из AnalysisDB (режим чтения)")
+        self.chk_overlay.toggled.connect(self._on_overlay_toggled)
+        asm_header.addWidget(self.lbl_tab_asm)
+        asm_header.addStretch()
+        asm_header.addWidget(self.chk_overlay)
+        asm_lay.addLayout(asm_header)
         self.asm_editor = CodeEditor(theme_name=theme_name)
         self.asm_highlighter = AsmHighlighter(self.asm_editor.document(), theme_name=theme_name)
         asm_lay.addWidget(self.asm_editor)
@@ -263,6 +369,12 @@ class MainWindow(QMainWindow):
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.dock_terminal)
 
         self.ai_dock = AIDockWidget(self, theme_name=theme_name)
+        self.ai_dock.run_agent_requested.connect(self.action_run_agent)
+        self.ai_dock.stop_agent_requested.connect(self.action_stop_agent)
+        self.ai_dock.undo_requested.connect(self.action_undo_analysis)
+        self.ai_dock.redo_requested.connect(self.action_redo_analysis)
+        self.ai_dock.promote_symbol_requested.connect(self.action_promote_symbol)
+
         self.dock_ai = QDockWidget(tr("dock_ai"), self)
         self.dock_ai.setWidget(self.ai_dock)
         self.dock_ai.setObjectName("dock_ai")
@@ -275,6 +387,20 @@ class MainWindow(QMainWindow):
         self.act_t_open_proj = toolbar.addAction(tr("btn_open_project"), self.action_open_project)
         self.act_t_open_hex = toolbar.addAction(tr("btn_open_hex"), self.action_open_hex)
         self.act_t_dump = toolbar.addAction(tr("btn_dump_mcu"), self.action_dump_mcu)
+        toolbar.addSeparator()
+
+        self.mcu_selector = QComboBox()
+        self.mcu_selector.setToolTip("Целевой профиль МК / ЭБУ")
+        self.mcu_selector.setMaximumWidth(210)
+        for key, prof in MCU_PROFILES.items():
+            short = f"{key} ({prof.get('architecture', '')})"
+            self.mcu_selector.addItem(short, key)
+        idx = self.mcu_selector.findData(self.current_mcu)
+        if idx >= 0:
+            self.mcu_selector.setCurrentIndex(idx)
+        self.mcu_selector.currentIndexChanged.connect(self._on_mcu_changed)
+        toolbar.addWidget(self.mcu_selector)
+
         toolbar.addSeparator()
         self.act_t_disasm = toolbar.addAction(tr("btn_disasm_verify"), self.action_disasm_verify)
         self.act_t_reasm = toolbar.addAction(tr("btn_reasm_verify"), self.action_reasm_verify)
@@ -315,7 +441,82 @@ class MainWindow(QMainWindow):
         self.dock_terminal.visibilityChanged.connect(self.btn_toggle_terminal.setChecked)
         self.dock_ai.visibilityChanged.connect(self.btn_toggle_ai.setChecked)
 
+        self.lbl_backend_status = QLabel()
+        self.lbl_backend_status.setStyleSheet("padding: 0 8px; font-size: 11px;")
+        self.statusBar().addPermanentWidget(self.lbl_backend_status)
         self.statusBar().showMessage(tr("status_ready"))
+
+    def _update_backend_status_label(self) -> None:
+        state = "OK" if self._backend_ready else "нет утилит"
+        mode = "RT" if self.backend.supports_assembly else "RO"
+        self.lbl_backend_status.setText(
+            f"MCU: {self.current_mcu} | Backend: {self.backend.backend_id} [{mode}] ({state})"
+        )
+        if not self._backend_ready and self._backend_missing:
+            self.lbl_backend_status.setToolTip("Отсутствуют: " + ", ".join(self._backend_missing))
+        else:
+            self.lbl_backend_status.setToolTip(self.backend.display_name)
+
+    def _on_mcu_changed(self) -> None:
+        new_mcu = str(self.mcu_selector.currentData() or "atmega328p")
+        if new_mcu == self.current_mcu:
+            return
+        self.current_mcu = new_mcu
+        prof = get_mcu_profile(new_mcu) or {}
+        self.analysis_db.mcu_type = new_mcu
+        self.analysis_db.architecture = str(prof.get("architecture", "unknown"))
+        self._select_backend()
+        self._update_backend_status_label()
+
+    def _set_mcu_selector(self, mcu_type: str) -> None:
+        idx = self.mcu_selector.findData(mcu_type)
+        if idx >= 0:
+            self.mcu_selector.blockSignals(True)
+            self.mcu_selector.setCurrentIndex(idx)
+            self.mcu_selector.blockSignals(False)
+
+    def _get_raw_asm(self) -> str:
+        if self._overlay_enabled:
+            return self._raw_asm_cache
+        return self.asm_editor.toPlainText()
+
+    def _set_raw_asm(self, text: str) -> None:
+        self._raw_asm_cache = text
+        if self._overlay_enabled:
+            self.asm_editor.setReadOnly(True)
+            self.asm_editor.setPlainText(self.analysis_db.render_annotated_asm(text))
+        else:
+            self.asm_editor.setReadOnly(False)
+            self.asm_editor.setPlainText(text)
+
+    def _on_overlay_toggled(self, checked: bool) -> None:
+        if checked and not self._overlay_enabled:
+            self._raw_asm_cache = self.asm_editor.toPlainText()
+            self._overlay_enabled = True
+            self.asm_editor.setReadOnly(True)
+            self.asm_editor.setPlainText(self.analysis_db.render_annotated_asm(self._raw_asm_cache))
+        elif not checked and self._overlay_enabled:
+            self._overlay_enabled = False
+            self.asm_editor.setReadOnly(False)
+            self.asm_editor.setPlainText(self._raw_asm_cache)
+
+    def _refresh_analysis_views(self) -> None:
+        self.ai_dock.set_symbols(self.analysis_db.list_resolved_symbols())
+        hist_len = len(self.analysis_db.history_summary(limit=500))
+        self.ai_dock.set_history_state(self.analysis_db.can_undo, self.analysis_db.can_redo, hist_len)
+        self.act_m_undo.setEnabled(self.analysis_db.can_undo)
+        self.act_m_redo.setEnabled(self.analysis_db.can_redo)
+        if self.analysis_db.findings:
+            self.ai_dock.set_bugs(self.analysis_db.list_findings())
+        if self._overlay_enabled:
+            self.asm_editor.setPlainText(self.analysis_db.render_annotated_asm(self._raw_asm_cache))
+
+    def _persist_analysis_db(self) -> None:
+        if self.current_project_dir:
+            try:
+                self.pm.save_analysis_db(self.analysis_db)
+            except Exception:
+                pass
 
     def retranslate_ui(self) -> None:
         """Обновляет все видимые тексты главного окна и доков без перезапуска."""
@@ -327,6 +528,10 @@ class MainWindow(QMainWindow):
         self.act_m_open_hex.setText(tr("btn_open_hex"))
         self.act_m_dump.setText(tr("btn_dump_mcu"))
         self.act_m_exit.setText(tr("menu_exit"))
+
+        self.edit_menu.setTitle(tr("menu_edit"))
+        self.act_m_undo.setText(tr("btn_undo_analysis"))
+        self.act_m_redo.setText(tr("btn_redo_analysis"))
 
         self.tools_menu.setTitle(tr("menu_tools"))
         self.act_m_disasm.setText(tr("btn_disasm_verify"))
@@ -349,7 +554,8 @@ class MainWindow(QMainWindow):
         self.act_t_verify_io.setText(tr("btn_verify_io"))
         self.act_t_settings.setText(tr("btn_settings"))
 
-        self.lbl_tab_asm.setText(f"  {tr('tab_asm')}")
+        self.lbl_tab_asm.setText(tr("tab_asm"))
+        self.chk_overlay.setText(tr("btn_overlay_annotations"))
         self.lbl_tab_cpp.setText(f"  {tr('tab_cpp')}")
         self.dock_ai.setWindowTitle(tr("dock_ai"))
         self.btn_toggle_terminal.setToolTip(tr("dock_terminal"))
@@ -362,6 +568,8 @@ class MainWindow(QMainWindow):
     def _set_pipeline_enabled(self, enabled: bool) -> None:
         for act in self._pipeline_actions:
             act.setEnabled(enabled)
+        self.mcu_selector.setEnabled(enabled)
+        self.ai_dock.set_agent_busy(not enabled)
 
     def _start_worker(self, action_name: str, progress_msg: str, **kwargs) -> bool:
         if self.worker is not None and self.worker.isRunning():
@@ -405,6 +613,10 @@ class MainWindow(QMainWindow):
             config.get("custom_toolchain_dir"),
             config.get("custom_avrdude_path"),
             config.get("custom_simavr_path"),
+            config.get("custom_arm_toolchain_dir"),
+            config.get("custom_rizin_path"),
+            config.get("custom_ghidra_dir"),
+            config.get("preferred_backend"),
         )
         dlg = SettingsDialog(self)
         if dlg.exec():
@@ -413,6 +625,10 @@ class MainWindow(QMainWindow):
                 config.get("custom_toolchain_dir"),
                 config.get("custom_avrdude_path"),
                 config.get("custom_simavr_path"),
+                config.get("custom_arm_toolchain_dir"),
+                config.get("custom_rizin_path"),
+                config.get("custom_ghidra_dir"),
+                config.get("preferred_backend"),
             )
             if new_tc != prev_tc:
                 self.toolchain = self._discover_toolchain(force_refresh=True)
@@ -421,7 +637,13 @@ class MainWindow(QMainWindow):
                 self.orchestrator = self._build_orchestrator()
 
             if not self.current_project_dir:
-                self.current_mcu = str(config.get("default_mcu", "atmega328p"))
+                def_mcu = str(config.get("default_mcu", "atmega328p"))
+                if def_mcu in MCU_PROFILES:
+                    self.current_mcu = def_mcu
+                    self._set_mcu_selector(def_mcu)
+                    self._select_backend()
+
+            self._update_backend_status_label()
             self.dock_terminal.set_default_baudrate(int(config.get("default_baudrate", 115200)))
 
             if config.get("language") != prev_lang:
@@ -438,17 +660,27 @@ class MainWindow(QMainWindow):
         if not ok or not name.strip():
             return
         try:
-            mcu = str(config.get("default_mcu", "atmega328p"))
+            mcu = self.current_mcu or str(config.get("default_mcu", "atmega328p"))
             self.current_project_dir = self.pm.create_project(name, mcu)
             self.current_mcu = mcu
         except (ValueError, FileExistsError, OSError) as exc:
             QMessageBox.warning(self, "Не удалось создать проект", str(exc))
             return
 
+        prof = get_mcu_profile(self.current_mcu) or {}
+        self.analysis_db = AnalysisDB(
+            mcu_type=self.current_mcu,
+            architecture=str(prof.get("architecture", "unknown")),
+        )
         self.disasm_meta = None
-        self.asm_editor.clear()
+        self._set_raw_asm("")
         self.cpp_editor.clear()
-        self.statusBar().showMessage(f"Проект '{name.strip()}' создан.")
+        self.ai_dock.set_bugs([])
+        self.ai_dock.set_notes("")
+        self._refresh_analysis_views()
+        self._select_backend()
+        self._update_backend_status_label()
+        self.statusBar().showMessage(f"Проект '{name.strip()}' создан ({self.current_mcu}).")
         QMessageBox.information(self, "Готово", f"{tr('msg_proj_created')}\n{self.current_project_dir}")
 
     def action_open_project(self):
@@ -464,20 +696,33 @@ class MainWindow(QMainWindow):
             return
 
         self.current_project_dir = self.pm.current_project_dir
-        self.current_mcu = str(meta.get("target_mcu", self.current_mcu))
-        self.disasm_meta = None
-        self.asm_editor.clear()
-        self.cpp_editor.clear()
+        proj_mcu = str(meta.get("target_mcu", self.current_mcu))
+        if proj_mcu in MCU_PROFILES:
+            self.current_mcu = proj_mcu
+            self._set_mcu_selector(proj_mcu)
+        prof = get_mcu_profile(self.current_mcu) or {}
+        self.analysis_db = self.pm.load_analysis_db(
+            default_mcu=self.current_mcu,
+            default_arch=str(prof.get("architecture", "unknown")),
+        )
+        self._select_backend()
+        self._update_backend_status_label()
 
+        self.disasm_meta = None
+        asm_loaded = ""
         if self.pm.asm_dir:
             asm_file = self.pm.asm_dir / "firmware.asm"
             if asm_file.is_file():
-                self.asm_editor.setPlainText(asm_file.read_text(encoding="utf-8", errors="replace"))
+                asm_loaded = asm_file.read_text(encoding="utf-8", errors="replace")
+        self._set_raw_asm(asm_loaded)
+
+        self.cpp_editor.clear()
         if self.pm.src_dir:
             cpp_file = self.pm.src_dir / "reconstructed.cpp"
             if cpp_file.is_file():
                 self.cpp_editor.setPlainText(cpp_file.read_text(encoding="utf-8", errors="replace"))
 
+        self._refresh_analysis_views()
         self.statusBar().showMessage(f"Открыт проект '{meta.get('project_name', Path(selected).name)}'.")
 
     def action_open_hex(self):
@@ -500,6 +745,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Ошибка импорта прошивки", str(exc))
             return
 
+        self.analysis_db.firmware_sha256 = sha256
+        self._persist_analysis_db()
         self.disasm_meta = None
         self.statusBar().showMessage(f"Файл заблокирован: {saved_path.name}")
         QMessageBox.information(self, "Backup OK", f"{tr('msg_backup_ok')}\n{sha256}")
@@ -509,6 +756,16 @@ class MainWindow(QMainWindow):
             self.action_new_project()
             if not self.current_project_dir:
                 return
+
+        prof = get_mcu_profile(self.current_mcu) or {}
+        if prof.get("architecture") != "avr":
+            QMessageBox.information(
+                self,
+                "Только для AVR",
+                f"Чтение через avrdude поддерживается только для AVR (сейчас выбран {self.current_mcu}). "
+                "Для ARM / RISC-V / ЭБУ импортируйте .HEX или .BIN через «Открыть .HEX / .BIN».",
+            )
+            return
 
         if self.pm.get_original_firmware_path() is not None:
             QMessageBox.warning(
@@ -558,6 +815,9 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Внимание", "В проекте не найден оригинал прошивки.")
             return
 
+        self._select_backend()
+        self._update_backend_status_label()
+
         asm_out = self.current_project_dir / "disasm" / "firmware.asm"
         reasm_ext = orig_fw.suffix.lower() if orig_fw.suffix.lower() in (".hex", ".ihex", ".ihx", ".bin") else ".bin"
         reasm_out = self.current_project_dir / "disasm" / f"reasm{reasm_ext}"
@@ -576,11 +836,18 @@ class MainWindow(QMainWindow):
         if not self.current_project_dir:
             QMessageBox.warning(self, "Внимание", "Сначала создайте или откройте проект.")
             return
+        if not self.backend.supports_assembly:
+            QMessageBox.information(
+                self,
+                "Только чтение",
+                f"Бэкенд '{self.backend.display_name}' не поддерживает обратную сборку.",
+            )
+            return
         orig_fw = self.pm.get_original_firmware_path()
         if orig_fw is None:
             QMessageBox.warning(self, "Внимание", "В проекте не найден оригинал прошивки.")
             return
-        asm_text = self.asm_editor.toPlainText()
+        asm_text = self._get_raw_asm()
         if not asm_text.strip():
             QMessageBox.warning(self, "Внимание", "Редактор ASM пуст.")
             return
@@ -608,8 +875,28 @@ class MainWindow(QMainWindow):
 
     def action_ai_reconstruct(self):
         if not self.disasm_meta:
-            QMessageBox.warning(self, "Внимание", "Сначала выполните дизассемблирование.")
-            return
+            raw = self._get_raw_asm()
+            if not raw.strip():
+                QMessageBox.warning(self, "Внимание", "Сначала выполните дизассемблирование.")
+                return
+            self.disasm_meta = {
+                "asm_text": raw,
+                "functions": [
+                    {
+                        "name": fn.original_name,
+                        "address": fn.address,
+                        "address_hex": fn.address_hex,
+                        "callers": list(fn.callers),
+                        "callees": list(fn.callees),
+                    }
+                    for fn in self.analysis_db.functions.values()
+                ],
+                "entry_points": [
+                    {"name": fn.original_name, "address": fn.address, "address_hex": fn.address_hex}
+                    for fn in self.analysis_db.functions.values()
+                    if fn.is_entry
+                ],
+            }
 
         self._start_worker(
             "ai_reconstruct",
@@ -619,12 +906,82 @@ class MainWindow(QMainWindow):
             mcu_type=self.current_mcu,
         )
 
+    def action_run_agent(self, goal: str, read_only: bool = False):
+        raw_asm = self._get_raw_asm()
+        if not raw_asm.strip() and not self.analysis_db.functions:
+            QMessageBox.warning(self, "Внимание", "Сначала дизассемблируйте прошивку или откройте проект с ASM.")
+            return
+
+        # Передаём в фоновый поток изолированную копию AnalysisDB (исключаем гонки данных)
+        working_db = AnalysisDB.from_dict(self.analysis_db.to_dict())
+        agent = self._build_firmware_agent()
+        mode_tag = "RO" if read_only else "RW[ai]"
+        self.ai_dock.append_agent_log(f"\n>>> [{mode_tag}] {goal}")
+
+        started = self._start_worker(
+            "agent_run",
+            tr("status_agent_progress"),
+            agent=agent,
+            working_db=working_db,
+            goal=goal,
+            raw_asm=raw_asm,
+            cpp_code=self.cpp_editor.toPlainText(),
+            mcu_type=self.current_mcu,
+            read_only=read_only,
+        )
+        if started:
+            self.ai_dock.agent_input.clear()
+
+    def action_stop_agent(self):
+        if self.worker is not None and self.worker.isRunning():
+            self.worker.request_cancel()
+            self.statusBar().showMessage("Остановка внутреннего AI-агента...")
+
+    def action_undo_analysis(self):
+        if self.worker is not None and self.worker.isRunning():
+            return
+        undone = self.analysis_db.undo()
+        if undone:
+            self._persist_analysis_db()
+            self._refresh_analysis_views()
+            self.statusBar().showMessage(f"Отменено: {undone['label']} ({undone['ops_count']} изм.)")
+
+    def action_redo_analysis(self):
+        if self.worker is not None and self.worker.isRunning():
+            return
+        redone = self.analysis_db.redo()
+        if redone:
+            self._persist_analysis_db()
+            self._refresh_analysis_views()
+            self.statusBar().showMessage(f"Повторено: {redone['label']} ({redone['ops_count']} изм.)")
+
+    def action_promote_symbol(self, symbol_key: str):
+        if self.worker is not None and self.worker.isRunning():
+            return
+        try:
+            self.analysis_db.promote_symbol(symbol_key, from_layer="ai", to_layer="user")
+        except KeyError as exc:
+            QMessageBox.information(self, "Подтверждение", str(exc))
+            return
+        self._persist_analysis_db()
+        self._refresh_analysis_views()
+        self.statusBar().showMessage(f"Символ {symbol_key} подтверждён в слой user.")
+
     def action_compile_cpp(self):
         code = self.cpp_editor.toPlainText()
         if not code.strip():
             return
         if not self.current_project_dir:
             QMessageBox.warning(self, "Внимание", "Сначала создайте или откройте проект.")
+            return
+
+        prof = get_mcu_profile(self.current_mcu) or {}
+        if prof.get("architecture") != "avr":
+            QMessageBox.information(
+                self,
+                "Компиляция C++",
+                f"Встроенная компиляция C++ пока поддерживает только AVR (выбран {self.current_mcu}).",
+            )
             return
 
         try:
@@ -675,9 +1032,22 @@ class MainWindow(QMainWindow):
             disasm = res.get("disassembly")
             if isinstance(disasm, dict) and "asm_text" in disasm:
                 self.disasm_meta = disasm
-                self.asm_editor.setPlainText(disasm["asm_text"])
+                prof = get_mcu_profile(self.current_mcu) or {}
+                self.analysis_db.sync_from_disassembly(
+                    disasm,
+                    mcu_type=self.current_mcu,
+                    architecture=str(prof.get("architecture", "unknown")),
+                )
+                self._persist_analysis_db()
+                self._set_raw_asm(disasm["asm_text"])
+                self._refresh_analysis_views()
 
-            if res.get("success"):
+            if res.get("success") and res.get("read_only"):
+                bname = str(data.get("backend_name") or self.backend.backend_id)
+                note = str(res.get("note", ""))
+                self.ai_dock.set_v1_read_only(bname, note)
+                self.statusBar().showMessage(note or f"Дизассемблирование завершено ({bname}, read-only).")
+            elif res.get("success") and res.get("verification"):
                 v = res["verification"]
                 is_exact = bool(v["is_exact_match"])
                 self.ai_dock.set_v1_status(
@@ -697,6 +1067,27 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("Ошибка дизассемблирования / сборки.")
                 QMessageBox.critical(self, "Ошибка", str(res.get("error", "Неизвестная ошибка.")))
 
+        elif w_type == "agent_run":
+            run_res = res.get("run")
+            if run_res is None:
+                return
+            self.ai_dock.append_agent_log(run_res.format_trace())
+            if run_res.success and not run_res.read_only and res.get("db_dict"):
+                self.analysis_db = AnalysisDB.from_dict(res["db_dict"])
+                self._persist_analysis_db()
+                self._refresh_analysis_views()
+                self.statusBar().showMessage(
+                    f"Агент завершил работу: шагов {run_res.steps_used}, "
+                    f"изменений {run_res.changes_count} (перекрыто: {run_res.shadowed_count})."
+                )
+            elif run_res.success:
+                self.statusBar().showMessage(f"Агент завершил анализ (шагов: {run_res.steps_used}).")
+            elif run_res.cancelled:
+                self.statusBar().showMessage("Запуск агента отменён; изменения откачены.")
+            else:
+                self.statusBar().showMessage(f"Ошибка агента: {run_res.error}")
+                QMessageBox.warning(self, "Ошибка AI-агента", run_res.error)
+
         elif w_type == "compile_cpp":
             if res.get("success"):
                 self.statusBar().showMessage("C++ успешно скомпилирован!")
@@ -713,6 +1104,9 @@ class MainWindow(QMainWindow):
                 if dump_res.get("success") and tmp_path and tmp_path.is_file():
                     saved_path, sha256 = self.pm.save_original_firmware(tmp_path)
                     self.current_mcu = str(res.get("mcu_type", self.current_mcu))
+                    self._set_mcu_selector(self.current_mcu)
+                    self.analysis_db.firmware_sha256 = sha256
+                    self._persist_analysis_db()
                     self.disasm_meta = None
                     lines = [f"{tr('msg_backup_ok')}\n{sha256}", f"Файл: {saved_path.name}"]
                     if isinstance(sec_res, dict) and sec_res.get("success"):
@@ -754,13 +1148,20 @@ class MainWindow(QMainWindow):
                     self.pm.save_ai_annotations(annotated)
                 except Exception:
                     pass
+                try:
+                    self.analysis_db.import_orchestrator_annotations(annotated)
+                    self._persist_analysis_db()
+                    self._refresh_analysis_views()
+                except Exception:
+                    pass
 
             all_bugs = []
             for f in annotated:
                 analysis = f.get("analysis", {})
                 if isinstance(analysis, dict):
                     all_bugs.extend(analysis.get("vulnerabilities_and_bugs") or [])
-            self.ai_dock.set_bugs(all_bugs)
+            if all_bugs:
+                self.ai_dock.set_bugs(all_bugs)
 
             cpp_res = res.get("reconstructed_cpp") or {}
             notes_parts = []
@@ -842,7 +1243,7 @@ class MainWindow(QMainWindow):
             pass
 
         if self.worker is not None and self.worker.isRunning():
-            self.worker.requestInterruption()
+            self.worker.request_cancel()
             if not self.worker.wait(2000):
                 self.worker.terminate()
                 self.worker.wait(500)

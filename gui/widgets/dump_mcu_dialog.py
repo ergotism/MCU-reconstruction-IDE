@@ -59,12 +59,14 @@ class DumpMcuDialog(QDialog):
 
         self.mcu_combo = QComboBox()
         for key, prof in MCU_PROFILES.items():
+            if prof.get("architecture") != "avr":
+                continue
             self.mcu_combo.addItem(f"{prof.get('name', key)} [{key}]", key)
         target = default_mcu or str(config.get("default_mcu", "atmega328p"))
         mcu_idx = self.mcu_combo.findData(target)
         if mcu_idx >= 0:
             self.mcu_combo.setCurrentIndex(mcu_idx)
-        form.addRow("MCU:", self.mcu_combo)
+        form.addRow("MCU (AVR):", self.mcu_combo)
 
         self.prog_combo = QComboBox()
         for code, label in PROGRAMMERS:

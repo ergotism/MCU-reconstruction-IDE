@@ -16,10 +16,16 @@
 - `core/hex_utils.py` — безопасная загрузка Intel HEX / BIN с проверкой размера файла и адресного разрыва (защита от OOM).
 - `core/config_manager.py` — `ConfigManager` (хранит `settings.json` в пользовательском каталоге ОС, атомарная запись, `0o600` на POSIX).
 - `core/project_manager.py` — создание/открытие проектов, валидация имени (без path traversal), read-only бэкап оригинала прошивки, сохранение C++ и AI-аннотаций.
-- `core/backends/base_backend.py` — абстрактный контракт `BaseBackend` (`check_tools`, `disassemble`, `assemble`, `round_trip_verify`).
-- `core/backends/avr_backend.py` — реализация `BaseBackend` для AVR (плюс legacy-алиасы `disassemble_to_gnu_asm`, `assemble_and_link`).
+- `core/analysis/analysis_db.py` — постоянная база анализа `AnalysisDB` (`disasm/analysis_db.json`) со слоями `user > imported > ai`, транзакциями `undo()`/`redo()`, безопасным наложением аннотаций (`render_annotated_asm`) и экспортом переименований (`export_renamed_asm`).
+- `core/analysis/chunker.py` — разбиение больших листингов и функций на чанки с перекрытием (`chunk_text`, `chunk_asm_by_functions`).
+- `core/backends/base_backend.py` — абстрактный контракт `BaseBackend` (`check_tools`, `disassemble`, `assemble`, `round_trip_verify`, `verify_asm_file`, `capabilities`).
+- `core/backends/registry.py` — `BackendRegistry` для автовыбора доступного бэкенда под профиль МК/ЭБУ (`avr`, `objdump`, `capstone`, `rizin`, `ghidra`).
+- `core/backends/avr_backend.py` — реализация `BaseBackend` для AVR (полный round-trip бит-в-бит + legacy-алиасы).
+- `core/backends/{objdump,capstone,rizin,ghidra}_backend.py` — read-only бэкенды для ARM Cortex-M, RISC-V, Infineon TriCore (MED17/EDC17) и NXP PowerPC (MED9).
 - `core/binary_verifier.py` — каноническое побитовое сравнение образов `compare_files()` (dict) и `verify_bit_exact()` (tuple).
-- `core/ai/prompts.py` — шаблоны промптов (плейсхолдеры вида `__NAME__`, подстановка строго однопроходная).
+- `core/ai/prompts.py` — шаблоны промптов (`SYSTEM_PROMPT_FIRMWARE_AGENT` + промпты оркестратора, плейсхолдеры вида `__NAME__`, однопроходная подстановка).
+- `core/ai/tools.py` — `AgentToolRegistry` и Pydantic-валидируемые инструменты внутреннего агента (read-only + write строго в слой `"ai"`).
+- `core/ai/firmware_agent.py` — отдельный внутренний AI-агент `FirmwareAgent` (`native_tools` / `json_loop` / `auto`, транзакционный запуск в `AnalysisDB`, кооперативная отмена, переиспользование политики `local_only` / HTTPS из `AIOrchestrator`).
 - `core/ai/ai_orchestrator.py` — `AIOrchestrator` (Pydantic-валидация, строгая изоляция ключей по провайдерам, политика `local_only`, префиксы LiteLLM).
 - `core/cpp_compiler.py` — сборка восстановленного C++ с проверкой директив `check_cpp_safety()`.
 - `core/emulator/emulator_engine.py` — запуск `simavr`; при его отсутствии возвращает `is_mock=True, success=False` (запрещены фиктивные 100% PASS).
@@ -38,6 +44,8 @@
 - Сохранять SHA-256 в нижнем регистре.
 - При запуске `QThread` в GUI запрещать параллельный перезапуск без завершения предыдущего потока и корректно останавливать потоки в `closeEvent`.
 - Любое изменение контракта в `core/` сопровождать обновлением вызовов в `gui/` и тестов в `tests/`.
+- Внутренний AI-агент (`core/ai/tools.py`, `firmware_agent.py`) всегда пишет только в слой `"ai"` и не имеет доступа к `gui/`, `backup/`, файловой системе и `subprocess`.
+- В `MainWindow` при запуске `FirmwareAgent` в `QThread` передавать изолированную копию `AnalysisDB` (`from_dict(to_dict())`), чтобы исключить гонки данных с UI-потоком.
 
 ## 4. Запуск тестов
 

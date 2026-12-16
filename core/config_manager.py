@@ -30,6 +30,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "custom_toolchain_dir": "",
     "custom_avrdude_path": "",
     "custom_simavr_path": "",
+    "custom_arm_toolchain_dir": "",
+    "custom_rizin_path": "",
+    "custom_ghidra_dir": "",
+    "preferred_backend": "auto",  # "auto", "avr", "objdump", "capstone", "rizin", "ghidra"
+    "agent_max_steps": 12,
+    "agent_mode": "auto",         # "auto", "native_tools", "json_loop"
     "default_mcu": "atmega328p",
     "default_baudrate": 115200,
 }

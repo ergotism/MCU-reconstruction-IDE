@@ -12,8 +12,8 @@ while _root.parent != _root:
 
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
-    QHBoxLayout, QLineEdit, QMessageBox, QPushButton, QTabWidget,
-    QVBoxLayout, QWidget,
+    QHBoxLayout, QLineEdit, QMessageBox, QPushButton, QSpinBox,
+    QTabWidget, QVBoxLayout, QWidget,
 )
 from core.config_manager import config
 from core.mcu_profiles import MCU_PROFILES
@@ -66,6 +66,19 @@ class SettingsDialog(QDialog):
             "http://localhost:11434 (для Ollama / локального сервера; для облака — HTTPS)"
         )
         ai_lay.addRow("Custom API Base:", self.api_base_input)
+
+        self.agent_mode_combo = QComboBox()
+        self.agent_mode_combo.addItem("Auto (native + JSON fallback)", "auto")
+        self.agent_mode_combo.addItem("Native tool calling (tools=)", "native_tools")
+        self.agent_mode_combo.addItem("JSON loop (локальные модели)", "json_loop")
+        am_idx = self.agent_mode_combo.findData(str(config.get("agent_mode", "auto")))
+        self.agent_mode_combo.setCurrentIndex(am_idx if am_idx >= 0 else 0)
+        ai_lay.addRow("Режим AI-агента:", self.agent_mode_combo)
+
+        self.agent_steps_spin = QSpinBox()
+        self.agent_steps_spin.setRange(1, 50)
+        self.agent_steps_spin.setValue(int(config.get("agent_max_steps", 12)))
+        ai_lay.addRow("Макс. шагов агента:", self.agent_steps_spin)
         tabs.addTab(ai_tab, "AI & LLM")
 
         # Вкладка 2: Тулчейн и пути
@@ -97,6 +110,47 @@ class SettingsDialog(QDialog):
         h3.addWidget(self.simavr_path)
         h3.addWidget(btn_browse_simavr)
         tools_lay.addRow("Путь к simavr:", h3)
+
+        self.arm_toolchain_dir = QLineEdit(str(config.get("custom_arm_toolchain_dir", "")))
+        self.arm_toolchain_dir.setPlaceholderText("arm-none-eabi / riscv / powerpc / tricore bin")
+        btn_browse_arm = QPushButton("Обзор...")
+        btn_browse_arm.clicked.connect(lambda: self._browse_dir(self.arm_toolchain_dir))
+        h4 = QHBoxLayout()
+        h4.addWidget(self.arm_toolchain_dir)
+        h4.addWidget(btn_browse_arm)
+        tools_lay.addRow("Кросс-тулчейн (ARM/RV/ECU):", h4)
+
+        self.rizin_path = QLineEdit(str(config.get("custom_rizin_path", "")))
+        self.rizin_path.setPlaceholderText("Автопоиск rizin / r2, если пусто")
+        btn_browse_rz = QPushButton("Обзор...")
+        btn_browse_rz.clicked.connect(lambda: self._browse_file(self.rizin_path, "rizin"))
+        h5 = QHBoxLayout()
+        h5.addWidget(self.rizin_path)
+        h5.addWidget(btn_browse_rz)
+        tools_lay.addRow("Путь к Rizin / r2:", h5)
+
+        self.ghidra_dir = QLineEdit(str(config.get("custom_ghidra_dir", "")))
+        self.ghidra_dir.setPlaceholderText("Каталог Ghidra (или GHIDRA_INSTALL_DIR)")
+        btn_browse_gh = QPushButton("Обзор...")
+        btn_browse_gh.clicked.connect(lambda: self._browse_dir(self.ghidra_dir))
+        h6 = QHBoxLayout()
+        h6.addWidget(self.ghidra_dir)
+        h6.addWidget(btn_browse_gh)
+        tools_lay.addRow("Каталог Ghidra:", h6)
+
+        self.backend_combo = QComboBox()
+        for bid, label in (
+            ("auto", "Автовыбор по профилю МК"),
+            ("avr", "AVR GNU Binutils (round-trip)"),
+            ("objdump", "GNU objdump (ARM / RISC-V / PPC / TriCore)"),
+            ("capstone", "Capstone (in-process, optional)"),
+            ("rizin", "Rizin / Radare2 CLI"),
+            ("ghidra", "Ghidra Headless"),
+        ):
+            self.backend_combo.addItem(label, bid)
+        be_idx = self.backend_combo.findData(str(config.get("preferred_backend", "auto")))
+        self.backend_combo.setCurrentIndex(be_idx if be_idx >= 0 else 0)
+        tools_lay.addRow("Бэкенд анализа:", self.backend_combo)
 
         self.mcu_combo = QComboBox()
         for key, prof in MCU_PROFILES.items():
@@ -171,9 +225,15 @@ class SettingsDialog(QDialog):
             "anthropic_api_key": self.anthropic_key.text().strip(),
             "deepseek_api_key": self.deepseek_key.text().strip(),
             "custom_api_base": self.api_base_input.text().strip(),
+            "agent_mode": self.agent_mode_combo.currentData(),
+            "agent_max_steps": int(self.agent_steps_spin.value()),
             "custom_toolchain_dir": self.toolchain_dir.text().strip(),
             "custom_avrdude_path": self.avrdude_path.text().strip(),
             "custom_simavr_path": self.simavr_path.text().strip(),
+            "custom_arm_toolchain_dir": self.arm_toolchain_dir.text().strip(),
+            "custom_rizin_path": self.rizin_path.text().strip(),
+            "custom_ghidra_dir": self.ghidra_dir.text().strip(),
+            "preferred_backend": self.backend_combo.currentData(),
             "default_mcu": self.mcu_combo.currentData(),
             "default_baudrate": int(self.baud_combo.currentData()),
             "language": self.lang_combo.currentData(),

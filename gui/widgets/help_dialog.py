@@ -25,6 +25,23 @@ HELP_HTML = """
 </ul>
 
 <hr>
+<h2>Внутренний AI-агент и слои аннотаций</h2>
+<ul>
+  <li><b>База анализа:</b> хранится в <code>disasm/analysis_db.json</code> (атомарное сохранение, отделена от оригинала в <code>backup/</code>).</li>
+  <li><b>Приоритет слоёв:</b> <code>user &gt; imported &gt; ai</code>. Внутренний AI-агент (вкладка <b>AI-Агент</b>) пишет строго в слой <code>ai</code> и не перезаписывает ваши правки. Подтвердить предложение агента в <code>user</code> можно на вкладке <b>Символы</b>.</li>
+  <li><b>Undo / Redo:</b> каждый запуск агента объединяется в одну транзакцию и откатывается одним нажатием (<code>Правка → Отменить правку анализа</code>, <code>Ctrl+Alt+Z</code> / <code>Ctrl+Alt+Y</code>).</li>
+  <li><b>Режим «Только чтение»:</b> скрывает и блокирует все изменяющие инструменты агента.</li>
+  <li><b>Чекбокс «Аннотации»:</b> накладывает комментарии и переименования поверх ASM без изменения исходного <code>firmware.asm</code>.</li>
+</ul>
+
+<hr>
+<h2>Поддержка нескольких архитектур МК и ЭБУ</h2>
+<ul>
+  <li>В панели инструментов выберите профиль: AVR (<code>atmega328p</code>, <code>atmega2560</code>, <code>attiny85</code>), ARM Cortex-M (<code>stm32f103c8</code>, <code>stm32f407vg</code>), RISC-V (<code>esp32c3</code>), ЭБУ TriCore (<code>tc1796_ecu</code>) и PowerPC (<code>mpc5554_ecu</code>).</li>
+  <li><b>Бэкенды:</b> <code>AVRBackend</code> (полный round-trip бит-в-бит), <code>GenericObjdumpBackend</code>, <code>CapstoneBackend</code> (опционально: <code>pip install capstone</code>), <code>RizinBackend</code> и <code>GhidraHeadlessBackend</code>. Пути настраиваются в <code>Настройки → Тулчейн и железо</code>.</li>
+</ul>
+
+<hr>
 <h2>Расширение архитектуры</h2>
 <ul>
   <li>Добавьте профиль МК в <code>core/mcu_profiles.py</code>.</li>

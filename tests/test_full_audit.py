@@ -124,6 +124,8 @@ def collect_exports_from_tree(tree: ast.AST) -> Set[str]:
                 for t in st.targets:
                     if isinstance(t, ast.Name):
                         exports.add(t.id)
+            elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
+                exports.add(st.target.id)
             elif isinstance(st, ast.ImportFrom):
                 for a in st.names:
                     exports.add("*" if a.name == "*" else (a.asname or a.name))

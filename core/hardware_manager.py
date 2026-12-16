@@ -98,6 +98,14 @@ class HardwareManager:
         profile = MCU_PROFILES.get(mcu_type)
         if not profile:
             raise ValueError(f"Неизвестный тип MCU: {mcu_type}")
+        if profile.get("architecture") != "avr" or not profile.get("avrdude_part"):
+            return {
+                "success": False,
+                "error": (
+                    f"Чтение через avrdude поддерживается только для AVR "
+                    f"(выбран {mcu_type}, архитектура {profile.get('architecture')})."
+                ),
+            }
 
         part = profile["avrdude_part"]
         warnings: list[str] = []
@@ -182,6 +190,14 @@ class HardwareManager:
         profile = MCU_PROFILES.get(mcu_type)
         if not profile:
             return {"success": False, "error": f"Неизвестный тип MCU: {mcu_type}"}
+        if profile.get("architecture") != "avr" or not profile.get("avrdude_part"):
+            return {
+                "success": False,
+                "error": (
+                    f"Дамп Flash через avrdude поддерживается только для AVR "
+                    f"(выбран {mcu_type}). Для ARM/RISC-V/ЭБУ импортируйте .HEX/.BIN."
+                ),
+            }
 
         part = profile["avrdude_part"]
         try:

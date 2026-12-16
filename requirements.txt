@@ -3,3 +3,6 @@ pyserial>=3.5
 intelhex>=2.3.0
 litellm>=1.30.0
 pydantic>=2.0.0
+
+# Опциональный in-process дизассемблер (ARM Cortex-M, RISC-V, PowerPC, TriCore, AVR):
+# capstone>=5.0.0

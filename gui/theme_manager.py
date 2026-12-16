@@ -318,12 +318,19 @@ def _build_qss(p: Dict[str, str], font_family: str) -> str:
         selection-background-color: {p['accent_strong']};
         selection-color: #FFFFFF;
     }}
-    QPlainTextEdit, QTextEdit, QTextBrowser, QLineEdit, QListWidget {{
+    QPlainTextEdit, QTextEdit, QTextBrowser, QLineEdit, QListWidget, QTreeWidget, QSpinBox {{
         background-color: {p['editor_bg']};
         color: {p['editor_fg']};
         border: 1px solid {p['border']};
         border-radius: 4px;
         font-family: 'Cascadia Code', 'Consolas', 'DejaVu Sans Mono', monospace;
+    }}
+    QHeaderView::section {{
+        background-color: {p['surface']};
+        color: {p['text']};
+        border: 1px solid {p['border']};
+        padding: 3px 6px;
+        font-weight: 600;
     }}
     QTextBrowser {{
         font-family: {font_family};

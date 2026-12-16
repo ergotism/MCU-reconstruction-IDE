@@ -242,6 +242,30 @@ class ProjectManager:
         self._atomic_write_json(out, annotations)
         return out
 
+    def get_analysis_db_path(self) -> Path | None:
+        """Возвращает путь к файлу постоянной базы анализа disasm/analysis_db.json."""
+        if not self.asm_dir:
+            return None
+        return self.asm_dir / "analysis_db.json"
+
+    def load_analysis_db(self, default_mcu: str = "atmega328p", default_arch: str = "avr"):
+        """Загружает AnalysisDB проекта или создаёт новую пустую БД."""
+        from core.analysis.analysis_db import AnalysisDB
+        db_path = self.get_analysis_db_path()
+        if db_path and db_path.is_file():
+            try:
+                return AnalysisDB.load(db_path)
+            except Exception:
+                pass
+        return AnalysisDB(mcu_type=default_mcu, architecture=default_arch)
+
+    def save_analysis_db(self, db: Any) -> Path:
+        """Атомарно сохраняет AnalysisDB в каталог disasm проекта."""
+        db_path = self.get_analysis_db_path()
+        if db_path is None:
+            raise RuntimeError("Проект не инициализирован.")
+        return db.save(db_path)
+
     @staticmethod
     def _calculate_sha256(file_path: Path) -> str:
         sha256 = hashlib.sha256()
