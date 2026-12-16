@@ -1,0 +1,59 @@
+======================================================================
+  MCU RECONSTRUCTION IDE — ТЕСТИРОВАНИЕ ВСЕХ ВОЗМОЖНОСТЕЙ И УЯЗВИМОСТЕЙ
+  Корень: D:\prog\mcu_reconstruction_ide
+  Python: 3.14.4 (d:\prog\mcu_reconstruction_ide\.venv\Scripts\python.exe)
+======================================================================
+
+[1/9] Тестирование импорта всех модулей системы...
+  [PASS] core.config_manager
+  [PASS] core.i18n
+  [PASS] core.mcu_profiles
+  [PASS] core.project_manager
+  [PASS] core.toolchain_finder
+  [PASS] core.binary_verifier
+  [PASS] core.backends.avr_backend
+  [PASS] core.cpp_compiler
+  [PASS] core.emulator.emulator_engine
+  [PASS] core.behavioral_verifier
+  [PASS] core.terminal.serial_client
+  [PASS] gui.theme_manager
+  [PASS] gui.highlighters
+
+[2/9] Тестирование поиска компиляторов и утилит AVR...
+  - avr-gcc:     C:\Users\User\AppData\Local\Arduino15\packages\arduino\tools\avr-gcc\7.3.0-atmel3.6.1-arduino7\bin\avr-gcc.exe
+  - avr-as:      C:\Users\User\AppData\Local\Arduino15\packages\arduino\tools\avr-gcc\7.3.0-atmel3.6.1-arduino7\bin\avr-as.exe
+  - avr-objdump: C:\Users\User\AppData\Local\Arduino15\packages\arduino\tools\avr-gcc\7.3.0-atmel3.6.1-arduino7\bin\avr-objdump.exe
+  - avr-objcopy: C:\Users\User\AppData\Local\Arduino15\packages\arduino\tools\avr-gcc\7.3.0-atmel3.6.1-arduino7\bin\avr-objcopy.exe
+  - avrdude:     C:\Users\User\AppData\Local\Arduino15\packages\arduino\tools\avrdude\8.0.0-arduino1\bin\avrdude.exe
+  - simavr:      НЕ НАЙДЕН
+  [PASS] Полный набор AVR Toolchain обнаружен и готов к работе.
+
+[3/9] Тестирование защиты прошивки от перезаписи (Read-Only & Hash)...
+  [PASS] ОС успешно блокирует запись в файл с атрибутом Read-Only (0o444).
+
+[4/9] Тестирование парсера HEX на поврежденных данных (Fuzzing)...
+  [PASS] Валидный HEX успешно прочитан (8 байт).
+  [PASS] Поврежденная контрольная сумма HEX корректно перехвачена (IntelHexError).
+
+[5/9] Тестирование эмулятора и поведенческого верификатора...
+  [PASS] BehavioralVerifier() успешно создан.
+  [PASS] Верификатор точно фиксирует эквивалентность и различия I/O.
+
+[6/9] Тестирование Serial Client (UART/COM)...
+  Доступные порты в системе: []
+  [PASS] Отправка данных в закрытый порт корректно отклонена.
+
+[7/9] Тестирование безопасности AI-промптов...
+  [PASS] Шаблон USER_PROMPT_ANNOTATE_TEMPLATE корректно подставляет код.
+
+[8/9] Тестирование компонентов GUI и подсветки синтаксиса...
+  [PASS] Подсветка синтаксиса ASM и C++ работает штатно.
+
+[9/9] Тестирование реального дизассемблирования и 100% Bit-Exact сборки...
+  [PASS] Дизассемблировано строк ASM: 97, векторов: 26
+  [PASS] Ассемблер успешно собрал бинарник (110 байт).
+  [PASS] ВЕРИФИКАЦИЯ #1: 100% BIT-EXACT MATCH (расхождений: 0)!
+
+======================================================================
+  ТЕСТИРОВАНИЕ ЗАВЕРШЕНО. Результаты сохранены в: test_report.txt
+======================================================================
