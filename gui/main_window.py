@@ -14,20 +14,31 @@ for _p in [_curr] + list(_curr.parents):
             sys.path.insert(0, str(_p))
         break
 
-from PySide6.QtCore import QThread, Qt, Signal
-from PySide6.QtGui import QKeySequence
+from PySide6.QtCore import QThread, QTimer, Qt, Signal
+from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDockWidget, QFileDialog, QHBoxLayout,
-    QInputDialog, QLabel, QMainWindow, QMessageBox, QPushButton,
+    QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox, QPushButton,
     QSplitter, QTabWidget, QToolBar, QVBoxLayout, QWidget,
 )
 
 from core.ai.ai_orchestrator import AIOrchestrator
 from core.ai.firmware_agent import FirmwareAgent, apply_proposed_changes
-from core.analysis.analysis_db import AnalysisDB
+from core.analysis.analysis_db import AnalysisDB, normalize_address
+from core.analysis.avr_hardware_defs import get_hardware_defs
 from core.analysis.binary_inspector import BinaryInspector
+from core.analysis.c_skeleton import generate_c_skeleton
+from core.analysis.code_tools import (
+    extract_asm_label,
+    extract_asm_line_address,
+    extract_cpp_outline,
+    find_asm_symbol_line,
+    find_cpp_definition,
+)
+from core.analysis.static_analyzer import StaticAnalysisPipeline
 from core.backends.base_backend import BaseBackend
 from core.backends.registry import default_backend_registry
+from core.backends.rizin_backend import RizinBackend
 from core.behavioral_verifier import BehavioralVerifier
 from core.config_manager import config
 from core.cpp_compiler import CppCompiler
@@ -44,14 +55,16 @@ from gui.icons import create_app_icon
 from gui.theme_manager import get_theme_stylesheet, normalize_theme_name
 from gui.widgets.agent_review_dialog import AgentReviewDialog
 from gui.widgets.ai_dock import AIDockWidget
-from gui.widgets.code_editor import CodeEditor
+from gui.widgets.code_editor import CodeEditor, FindReplaceBar
 from gui.widgets.dump_mcu_dialog import DumpMcuDialog
 from gui.widgets.flash_mcu_dialog import FlashMcuDialog
+from gui.widgets.git_window import GitWindow
 from gui.widgets.help_dialog import HelpDialog
 from gui.widgets.hex_entropy_widget import HexEntropyWidget
 from gui.widgets.serial_dock import SerialDockWidget
 from gui.widgets.settings_dialog import SettingsDialog
 from gui.widgets.strings_widget import StringsWidget
+from gui.widgets.xrefs_dialog import XrefsDialog
 
 
 class PipelineWorker(QThread):
@@ -132,6 +145,47 @@ class PipelineWorker(QThread):
                         "review": bool(self.kwargs.get("review", False)),
                     },
                 })
+
+            elif self.action_name == "static_analyze":
+                working_db: AnalysisDB = self.kwargs["working_db"]
+                pipeline = StaticAnalysisPipeline()
+                report = pipeline.run(
+                    self.kwargs["raw_asm"],
+                    working_db,
+                    mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
+                    board_id=self.kwargs.get("board_id"),
+                    f_cpu=self.kwargs.get("f_cpu"),
+                    toolchain_bin_dir=self.kwargs.get("toolchain_bin_dir"),
+                    inspector=self.kwargs.get("inspector"),
+                    clear_previous_auto=True,
+                    cancel_check=lambda: self.cancel_event.is_set() or self.isInterruptionRequested(),
+                    progress_cb=self.progress.emit,
+                )
+                self.result_ready.emit({
+                    "type": "static_analyze",
+                    "result": {
+                        "report": report,
+                        "db_dict": working_db.to_dict(),
+                    },
+                })
+
+            elif self.action_name == "check_syntax":
+                compiler = self.kwargs["compiler"]
+                res = compiler.check_syntax(
+                    self.kwargs["cpp_code"],
+                    mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
+                    f_cpu=self.kwargs.get("f_cpu"),
+                )
+                self.result_ready.emit({"type": "check_syntax", "result": res})
+
+            elif self.action_name == "rizin_decompile":
+                rz = RizinBackend(custom_rizin_path=self.kwargs.get("custom_rizin_path"))
+                res = rz.decompile_function(
+                    self.kwargs["firmware_path"],
+                    int(self.kwargs["address"]),
+                    mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
+                )
+                self.result_ready.emit({"type": "rizin_decompile", "result": res})
 
             elif self.action_name == "compile_cpp":
                 compiler = self.kwargs["compiler"]
@@ -282,6 +336,13 @@ class MainWindow(QMainWindow):
         )
         self._raw_asm_cache: str = ""
         self._overlay_enabled: bool = False
+        self._asm_verbosity: str = str(config.get("analysis_verbosity", "compact"))
+        if self._asm_verbosity not in ("compact", "verbose"):
+            self._asm_verbosity = "compact"
+        self._asm_substitute: bool = bool(config.get("analysis_substitute_operands", False))
+        self._asm_hide_auto: bool = bool(config.get("analysis_hide_auto", False))
+        self._nav_back: list[int] = []
+        self._nav_forward: list[int] = []
         self.disasm_meta: dict | None = None
         self.binary_inspector: BinaryInspector | None = None
         self.git_tracker: ProjectGitTracker | None = None
@@ -352,8 +413,8 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _build_orchestrator() -> AIOrchestrator:
-        provider = str(config.get("ai_provider", "openai")).strip().lower()
-        api_key = None if provider == "ollama" else (config.get(f"{provider}_api_key") or None)
+        provider = str(config.get("ai_provider", "offline")).strip().lower()
+        api_key = None if provider in ("ollama", "offline") else (config.get(f"{provider}_api_key") or None)
         return AIOrchestrator(
             api_key=api_key,
             model_name=str(config.get("ai_model", "gpt-4o-mini")),
@@ -391,21 +452,35 @@ class MainWindow(QMainWindow):
         self.act_m_redo = self.edit_menu.addAction(tr("btn_redo_analysis"), self.action_redo_analysis)
         self.act_m_redo.setShortcut(QKeySequence("Ctrl+Alt+Y"))
         self.act_m_redo.setEnabled(False)
+        self.edit_menu.addSeparator()
+        self.act_m_find = self.edit_menu.addAction("Найти в редакторе", lambda: self._open_active_find(False))
+        self.act_m_replace = self.edit_menu.addAction("Найти и заменить (C++)", lambda: self._open_active_find(True))
+        self.act_m_goto = self.edit_menu.addAction("Перейти к строке / адресу...", self._open_active_goto)
+        self.edit_menu.addSeparator()
+        self.act_m_clear_auto = self.edit_menu.addAction(tr("btn_clear_auto"), self.action_clear_auto_layer)
 
         self.tools_menu = menu.addMenu(tr("menu_tools"))
         self.act_m_disasm = self.tools_menu.addAction(tr("btn_disasm_verify"), self.action_disasm_verify)
+        self.act_m_static = self.tools_menu.addAction(tr("btn_static_analyze"), self.action_static_analyze)
         self.act_m_reasm = self.tools_menu.addAction(tr("btn_reasm_verify"), self.action_reasm_verify)
         self.act_m_ai = self.tools_menu.addAction(tr("btn_ai_reconstruct"), self.action_ai_reconstruct)
         self.act_m_compile = self.tools_menu.addAction(tr("btn_compile_cpp"), self.action_compile_cpp)
+        self.act_m_syntax = self.tools_menu.addAction(tr("btn_check_syntax"), self.action_check_cpp_syntax)
         self.act_m_verify_io = self.tools_menu.addAction(tr("btn_verify_io"), self.action_verify_io)
+        self.tools_menu.addSeparator()
+        self.act_m_git = self.tools_menu.addAction(tr("btn_open_git"), self.action_open_git_window)
+        self.act_m_git.setShortcut(QKeySequence("Ctrl+Shift+G"))
+        self.act_m_git_term = self.tools_menu.addAction(tr("btn_git_terminal"), self.action_open_git_terminal)
 
         self._pipeline_actions.extend([
             self.act_m_dump,
             self.act_m_flash,
             self.act_m_disasm,
+            self.act_m_static,
             self.act_m_reasm,
             self.act_m_ai,
             self.act_m_compile,
+            self.act_m_syntax,
             self.act_m_verify_io,
         ])
 
@@ -419,23 +494,97 @@ class MainWindow(QMainWindow):
         asm_container = QWidget()
         asm_lay = QVBoxLayout(asm_container)
         asm_lay.setContentsMargins(0, 0, 0, 0)
+        asm_lay.setSpacing(2)
         asm_header = QHBoxLayout()
-        asm_header.setContentsMargins(4, 2, 6, 2)
+        asm_header.setContentsMargins(4, 2, 6, 0)
         self.lbl_tab_asm = QLabel(tr("tab_asm"))
+        self.btn_nav_back = QPushButton("←")
+        self.btn_nav_back.setFixedWidth(24)
+        self.btn_nav_back.setToolTip("Назад по истории переходов (Alt+Left)")
+        self.btn_nav_back.setEnabled(False)
+        self.btn_nav_back.clicked.connect(self._nav_asm_back)
+        self.btn_nav_fwd = QPushButton("→")
+        self.btn_nav_fwd.setFixedWidth(24)
+        self.btn_nav_fwd.setToolTip("Вперёд по истории переходов (Alt+Right)")
+        self.btn_nav_fwd.setEnabled(False)
+        self.btn_nav_fwd.clicked.connect(self._nav_asm_forward)
+        self.btn_asm_find = QPushButton("Найти")
+        self.btn_asm_find.setStyleSheet("padding: 1px 6px; font-size: 11px;")
+        self.btn_asm_find.setToolTip("Поиск по ASM (Ctrl+F)")
+        self.btn_asm_find.clicked.connect(lambda: self.asm_find_bar.open_bar(replace=False))
+        self.btn_asm_goto = QPushButton("Перейти")
+        self.btn_asm_goto.setStyleSheet("padding: 1px 6px; font-size: 11px;")
+        self.btn_asm_goto.setToolTip("Перейти к строке, 0x-адресу или метке (Ctrl+G)")
+        self.btn_asm_goto.clicked.connect(lambda: self._open_goto_dialog(is_cpp=False))
+        self.btn_asm_export = QPushButton(tr("btn_export_renamed_asm"))
+        self.btn_asm_export.setStyleSheet("padding: 1px 6px; font-size: 11px;")
+        self.btn_asm_export.setToolTip("Экспортировать текущий ASM (с аннотациями и подменами) в отдельный файл")
+        self.btn_asm_export.clicked.connect(self.action_export_renamed_asm)
         self.btn_save_asm = QPushButton(tr("btn_save_asm"))
         self.btn_save_asm.setStyleSheet("padding: 1px 8px; font-size: 11px;")
         self.btn_save_asm.clicked.connect(self.action_save_asm)
-        self.chk_overlay = QCheckBox(tr("btn_overlay_annotations"))
-        self.chk_overlay.setToolTip("Показать комментарии и переименования из AnalysisDB (режим чтения)")
-        self.chk_overlay.toggled.connect(self._on_overlay_toggled)
         asm_header.addWidget(self.lbl_tab_asm)
+        asm_header.addWidget(self.btn_nav_back)
+        asm_header.addWidget(self.btn_nav_fwd)
         asm_header.addStretch()
+        asm_header.addWidget(self.btn_asm_find)
+        asm_header.addWidget(self.btn_asm_goto)
+        asm_header.addWidget(self.btn_asm_export)
         asm_header.addWidget(self.btn_save_asm)
-        asm_header.addWidget(self.chk_overlay)
         asm_lay.addLayout(asm_header)
-        self.asm_editor = CodeEditor(theme_name=theme_name)
+
+        asm_header2 = QHBoxLayout()
+        asm_header2.setContentsMargins(4, 0, 6, 2)
+        self.chk_overlay = QCheckBox(tr("btn_overlay_annotations"))
+        self.chk_overlay.setToolTip(
+            "Показать комментарии и переименования из AnalysisDB (режим чтения; "
+            "клавиши: N, ;, :, X, Enter, P)"
+        )
+        self.chk_overlay.toggled.connect(self._on_overlay_toggled)
+        self.cmb_verbosity = QComboBox()
+        self.cmb_verbosity.addItem(tr("verbosity_compact"), "compact")
+        self.cmb_verbosity.addItem(tr("verbosity_verbose"), "verbose")
+        v_idx = self.cmb_verbosity.findData(self._asm_verbosity)
+        self.cmb_verbosity.setCurrentIndex(v_idx if v_idx >= 0 else 0)
+        self.cmb_verbosity.setToolTip("Детализация комментариев автоанализа")
+        self.cmb_verbosity.setEnabled(False)
+        self.cmb_verbosity.currentIndexChanged.connect(self._on_asm_view_options_changed)
+        self.chk_substitute = QCheckBox(tr("chk_substitute_operands"))
+        self.chk_substitute.setChecked(self._asm_substitute)
+        self.chk_substitute.setToolTip(
+            "Визуально подменять адреса SFR/RAM и имена функций в overlay (firmware.asm не меняется)"
+        )
+        self.chk_substitute.setEnabled(False)
+        self.chk_substitute.toggled.connect(self._on_asm_view_options_changed)
+        self.chk_hide_auto = QCheckBox(tr("chk_hide_auto"))
+        self.chk_hide_auto.setChecked(self._asm_hide_auto)
+        self.chk_hide_auto.setToolTip("Временно скрыть слой [AUTO]")
+        self.chk_hide_auto.setEnabled(False)
+        self.chk_hide_auto.toggled.connect(self._on_asm_view_options_changed)
+        asm_header2.addWidget(self.chk_overlay)
+        asm_header2.addWidget(self.cmb_verbosity)
+        asm_header2.addWidget(self.chk_substitute)
+        asm_header2.addWidget(self.chk_hide_auto)
+        asm_header2.addStretch()
+        asm_lay.addLayout(asm_header2)
+
+        self.asm_editor = CodeEditor(theme_name=theme_name, comment_prefix=";")
+        self.asm_editor.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.asm_editor.customContextMenuRequested.connect(self._show_asm_context_menu)
+        self.asm_find_bar = FindReplaceBar(self.asm_editor, asm_container)
+        asm_lay.addWidget(self.asm_find_bar)
+        self.asm_editor.find_requested.connect(lambda _rep: self.asm_find_bar.open_bar(replace=False))
+        self.asm_editor.goto_dialog_requested.connect(lambda: self._open_goto_dialog(is_cpp=False))
+        self.asm_editor.goto_requested.connect(self._jump_to_asm_target)
+        self.asm_editor.overlay_shortcut_requested.connect(self._on_asm_overlay_shortcut)
+        self.asm_editor.bookmark_toggled.connect(self._on_asm_bookmark_toggled)
         self.asm_highlighter = AsmHighlighter(self.asm_editor.document(), theme_name=theme_name)
-        asm_lay.addWidget(self.asm_editor)
+        asm_lay.addWidget(self.asm_editor, 1)
+
+        QShortcut(QKeySequence("Alt+Left"), self.asm_editor, activated=self._nav_asm_back)
+        QShortcut(QKeySequence("Alt+Right"), self.asm_editor, activated=self._nav_asm_forward)
+        QShortcut(QKeySequence("Alt+N"), self.asm_editor, activated=self._asm_rename_at_cursor)
+        QShortcut(QKeySequence("Alt+;"), self.asm_editor, activated=lambda: self._asm_edit_comment_at_cursor("eol"))
 
         self.strings_widget = StringsWidget(self)
         self.strings_widget.string_selected.connect(self._jump_to_hex)
@@ -450,19 +599,52 @@ class MainWindow(QMainWindow):
         cpp_container = QWidget()
         cpp_lay = QVBoxLayout(cpp_container)
         cpp_lay.setContentsMargins(0, 0, 0, 0)
+        cpp_lay.setSpacing(2)
         cpp_header = QHBoxLayout()
         cpp_header.setContentsMargins(4, 2, 6, 2)
         self.lbl_tab_cpp = QLabel(tr("tab_cpp"))
+        self.cpp_outline_combo = QComboBox()
+        self.cpp_outline_combo.setMinimumWidth(130)
+        self.cpp_outline_combo.setMaximumWidth(220)
+        self.cpp_outline_combo.setToolTip("Быстрый переход к функции / ISR / структуре в C++")
+        self.cpp_outline_combo.addItem("(оглавление)", -1)
+        self.cpp_outline_combo.activated.connect(self._on_cpp_outline_selected)
+        self.btn_cpp_find = QPushButton("Найти")
+        self.btn_cpp_find.setStyleSheet("padding: 1px 6px; font-size: 11px;")
+        self.btn_cpp_find.setToolTip("Найти и заменить (Ctrl+F / Ctrl+H)")
+        self.btn_cpp_find.clicked.connect(lambda: self.cpp_find_bar.open_bar(replace=True))
+        self.btn_cpp_syntax = QPushButton(tr("btn_check_syntax"))
+        self.btn_cpp_syntax.setStyleSheet("padding: 1px 6px; font-size: 11px;")
+        self.btn_cpp_syntax.setToolTip("Быстрая проверка синтаксиса (avr-g++ -fsyntax-only)")
+        self.btn_cpp_syntax.clicked.connect(self.action_check_cpp_syntax)
+        self.btn_cpp_skeleton = QPushButton(tr("btn_c_skeleton"))
+        self.btn_cpp_skeleton.setStyleSheet("padding: 1px 6px; font-size: 11px;")
+        self.btn_cpp_skeleton.setToolTip("Сгенерировать компилируемый оффлайн-скелет C/C++ из AnalysisDB")
+        self.btn_cpp_skeleton.clicked.connect(self.action_generate_c_skeleton)
         self.btn_save_cpp = QPushButton(tr("btn_save_cpp"))
         self.btn_save_cpp.setStyleSheet("padding: 1px 8px; font-size: 11px;")
         self.btn_save_cpp.clicked.connect(self.action_save_cpp)
         cpp_header.addWidget(self.lbl_tab_cpp)
+        cpp_header.addWidget(self.cpp_outline_combo)
         cpp_header.addStretch()
+        cpp_header.addWidget(self.btn_cpp_find)
+        cpp_header.addWidget(self.btn_cpp_syntax)
+        cpp_header.addWidget(self.btn_cpp_skeleton)
         cpp_header.addWidget(self.btn_save_cpp)
         cpp_lay.addLayout(cpp_header)
-        self.cpp_editor = CodeEditor(theme_name=theme_name)
+        self.cpp_editor = CodeEditor(theme_name=theme_name, comment_prefix="//")
+        self.cpp_find_bar = FindReplaceBar(self.cpp_editor, cpp_container)
+        cpp_lay.addWidget(self.cpp_find_bar)
+        self.cpp_editor.find_requested.connect(lambda rep: self.cpp_find_bar.open_bar(replace=rep))
+        self.cpp_editor.goto_dialog_requested.connect(lambda: self._open_goto_dialog(is_cpp=True))
+        self.cpp_editor.goto_requested.connect(self._goto_cpp_symbol)
         self.cpp_highlighter = CppHighlighter(self.cpp_editor.document(), theme_name=theme_name)
-        cpp_lay.addWidget(self.cpp_editor)
+        cpp_lay.addWidget(self.cpp_editor, 1)
+        self._cpp_outline_timer = QTimer(self)
+        self._cpp_outline_timer.setSingleShot(True)
+        self._cpp_outline_timer.setInterval(250)
+        self._cpp_outline_timer.timeout.connect(self._refresh_cpp_outline)
+        self.cpp_editor.textChanged.connect(self._cpp_outline_timer.start)
         splitter.addWidget(cpp_container)
 
         splitter.setSizes([650, 700])
@@ -481,13 +663,19 @@ class MainWindow(QMainWindow):
         self.ai_dock.undo_requested.connect(self.action_undo_analysis)
         self.ai_dock.redo_requested.connect(self.action_redo_analysis)
         self.ai_dock.promote_symbol_requested.connect(self.action_promote_symbol)
-        self.ai_dock.git_widget.file_restored.connect(self._on_git_file_restored)
-        self.ai_dock.git_widget.request_save_before_commit.connect(self._save_all_editors_for_git)
+        self.ai_dock.symbol_activated.connect(self._jump_to_asm_target)
+        self.ai_dock.finding_activated.connect(self._jump_to_asm_target)
 
         self.dock_ai = QDockWidget(tr("dock_ai"), self)
         self.dock_ai.setWidget(self.ai_dock)
         self.dock_ai.setObjectName("dock_ai")
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock_ai)
+
+        # Отдельное немодальное окно Git (доступно всегда — с AI и без AI)
+        self.git_window = GitWindow(self)
+        self.git_widget = self.git_window.git_widget
+        self.git_widget.file_restored.connect(self._on_git_file_restored)
+        self.git_widget.request_save_before_commit.connect(self._save_all_editors_for_git)
 
         toolbar = QToolBar("Main Toolbar")
         self.addToolBar(toolbar)
@@ -513,6 +701,7 @@ class MainWindow(QMainWindow):
 
         toolbar.addSeparator()
         self.act_t_disasm = toolbar.addAction(tr("btn_disasm_verify"), self.action_disasm_verify)
+        self.act_t_static = toolbar.addAction(tr("btn_static_analyze"), self.action_static_analyze)
         self.act_t_reasm = toolbar.addAction(tr("btn_reasm_verify"), self.action_reasm_verify)
         self.act_t_ai = toolbar.addAction(tr("btn_ai_reconstruct"), self.action_ai_reconstruct)
         self.act_t_compile = toolbar.addAction(tr("btn_compile_cpp"), self.action_compile_cpp)
@@ -521,12 +710,14 @@ class MainWindow(QMainWindow):
             self.act_t_dump,
             self.act_t_flash,
             self.act_t_disasm,
+            self.act_t_static,
             self.act_t_reasm,
             self.act_t_ai,
             self.act_t_compile,
             self.act_t_verify_io,
         ])
         toolbar.addSeparator()
+        self.act_t_git = toolbar.addAction(tr("btn_open_git"), self.action_open_git_window)
         self.act_t_settings = toolbar.addAction(tr("btn_settings"), self.open_settings)
 
         toolbar.addSeparator()
@@ -562,8 +753,9 @@ class MainWindow(QMainWindow):
         mode = "RT" if self.backend.supports_assembly else "RO"
         prof = get_mcu_profile(self.current_mcu) or {}
         freq_txt = f" @ {self.current_f_cpu // 1_000_000} MHz" if (prof.get("architecture") == "avr" and self.current_f_cpu >= 1_000_000) else ""
+        ai_prov = str(config.get("ai_provider", "offline")).strip().lower() or "offline"
         self.lbl_backend_status.setText(
-            f"MCU: {self.current_mcu}{freq_txt} | Backend: {self.backend.backend_id} [{mode}] ({state})"
+            f"MCU: {self.current_mcu}{freq_txt} | Backend: {self.backend.backend_id} [{mode}] ({state}) | AI: {ai_prov}"
         )
         if not self._backend_ready and self._backend_missing:
             self.lbl_backend_status.setToolTip("Отсутствуют: " + ", ".join(self._backend_missing))
@@ -597,25 +789,92 @@ class MainWindow(QMainWindow):
             return self._raw_asm_cache
         return self.asm_editor.toPlainText()
 
+    def _render_asm_overlay(self, raw_asm: str) -> str:
+        io_map: dict[int, str] | None = None
+        mem_map: dict[int, str] | None = None
+        if self._asm_substitute:
+            tc_bin = self.toolchain.avr_gcc.parent if self.toolchain and self.toolchain.avr_gcc else None
+            hw = get_hardware_defs(self.current_mcu, board_id=self.current_board_id, toolchain_bin_dir=tc_bin)
+            if hw is not None:
+                io_map, mem_map = hw.to_register_maps()
+        hidden = ("auto",) if self._asm_hide_auto else ()
+        return self.analysis_db.render_annotated_asm(
+            raw_asm,
+            verbosity=self._asm_verbosity,  # type: ignore[arg-type]
+            substitute_operands=self._asm_substitute,
+            hidden_layers=hidden,
+            io_register_map=io_map,
+            mem_register_map=mem_map,
+        )
+
+    def _sync_asm_bookmarks(self) -> None:
+        bm_addrs = set(self.analysis_db.list_bookmarks())
+        if not bm_addrs:
+            self.asm_editor.set_bookmarks(set())
+            return
+        lines: set[int] = set()
+        for idx, line in enumerate(self.asm_editor.toPlainText().splitlines(), start=1):
+            addr = extract_asm_line_address(line)
+            if addr is not None and addr in bm_addrs:
+                lines.add(idx)
+        self.asm_editor.set_bookmarks(lines)
+
     def _set_raw_asm(self, text: str) -> None:
         self._raw_asm_cache = text
+        self._nav_back.clear()
+        self._nav_forward.clear()
+        self._update_nav_buttons()
         if self._overlay_enabled:
             self.asm_editor.setReadOnly(True)
-            self.asm_editor.setPlainText(self.analysis_db.render_annotated_asm(text))
+            self.asm_editor.setPlainText(self._render_asm_overlay(text))
         else:
             self.asm_editor.setReadOnly(False)
             self.asm_editor.setPlainText(text)
+        self._sync_asm_bookmarks()
+
+    def _current_asm_anchor(self) -> tuple[str | None, int]:
+        cursor = self.asm_editor.textCursor()
+        line_no = cursor.blockNumber() + 1
+        line_text = cursor.block().text()
+        addr = extract_asm_line_address(line_text)
+        return addr, line_no
+
+    def _restore_asm_anchor(self, addr: str | None, fallback_line: int) -> None:
+        if addr is not None:
+            found = find_asm_symbol_line(self.asm_editor.toPlainText(), addr)
+            if found is not None:
+                self.asm_editor.goto_line(found)
+                return
+        self.asm_editor.goto_line(fallback_line)
 
     def _on_overlay_toggled(self, checked: bool) -> None:
+        anchor_addr, anchor_line = self._current_asm_anchor()
+        self.cmb_verbosity.setEnabled(checked)
+        self.chk_substitute.setEnabled(checked)
+        self.chk_hide_auto.setEnabled(checked)
         if checked and not self._overlay_enabled:
             self._raw_asm_cache = self.asm_editor.toPlainText()
             self._overlay_enabled = True
             self.asm_editor.setReadOnly(True)
-            self.asm_editor.setPlainText(self.analysis_db.render_annotated_asm(self._raw_asm_cache))
+            self.asm_editor.setPlainText(self._render_asm_overlay(self._raw_asm_cache))
+            self._restore_asm_anchor(anchor_addr, anchor_line)
+            self._sync_asm_bookmarks()
         elif not checked and self._overlay_enabled:
             self._overlay_enabled = False
             self.asm_editor.setReadOnly(False)
             self.asm_editor.setPlainText(self._raw_asm_cache)
+            self._restore_asm_anchor(anchor_addr, anchor_line)
+            self._sync_asm_bookmarks()
+
+    def _on_asm_view_options_changed(self) -> None:
+        self._asm_verbosity = str(self.cmb_verbosity.currentData() or "compact")
+        self._asm_substitute = bool(self.chk_substitute.isChecked())
+        self._asm_hide_auto = bool(self.chk_hide_auto.isChecked())
+        if self._overlay_enabled:
+            anchor_addr, anchor_line = self._current_asm_anchor()
+            self.asm_editor.setPlainText(self._render_asm_overlay(self._raw_asm_cache))
+            self._restore_asm_anchor(anchor_addr, anchor_line)
+            self._sync_asm_bookmarks()
 
     def _refresh_analysis_views(self) -> None:
         self.ai_dock.set_symbols(self.analysis_db.list_resolved_symbols())
@@ -623,10 +882,12 @@ class MainWindow(QMainWindow):
         self.ai_dock.set_history_state(self.analysis_db.can_undo, self.analysis_db.can_redo, hist_len)
         self.act_m_undo.setEnabled(self.analysis_db.can_undo)
         self.act_m_redo.setEnabled(self.analysis_db.can_redo)
-        if self.analysis_db.findings:
-            self.ai_dock.set_bugs(self.analysis_db.list_findings())
+        self.ai_dock.set_bugs(self.analysis_db.list_findings())
         if self._overlay_enabled:
-            self.asm_editor.setPlainText(self.analysis_db.render_annotated_asm(self._raw_asm_cache))
+            anchor_addr, anchor_line = self._current_asm_anchor()
+            self.asm_editor.setPlainText(self._render_asm_overlay(self._raw_asm_cache))
+            self._restore_asm_anchor(anchor_addr, anchor_line)
+        self._sync_asm_bookmarks()
 
     def _persist_analysis_db(self) -> None:
         if self.current_project_dir:
@@ -656,7 +917,7 @@ class MainWindow(QMainWindow):
             self.git_tracker = ProjectGitTracker(self.current_project_dir)
         else:
             self.git_tracker = None
-        self.ai_dock.git_widget.set_tracker(self.git_tracker)
+        self.git_window.set_tracker(self.git_tracker)
 
     def _auto_commit(self, message: str) -> None:
         if not config.get("git_auto_commit", True):
@@ -665,9 +926,19 @@ class MainWindow(QMainWindow):
             return
         try:
             self.git_tracker.commit(message)
-            self.ai_dock.git_widget.refresh()
+            self.git_widget.refresh()
         except Exception:
             pass
+
+    def action_open_git_window(self) -> None:
+        self.git_window.set_tracker(self.git_tracker)
+        self.git_window.show()
+        self.git_window.raise_()
+        self.git_window.activateWindow()
+
+    def action_open_git_terminal(self) -> None:
+        self.git_window.set_tracker(self.git_tracker)
+        self.git_window.open_terminal()
 
     def _jump_to_hex(self, address: int) -> None:
         if self.hex_entropy_widget.goto_address(address):
@@ -754,13 +1025,18 @@ class MainWindow(QMainWindow):
         self.edit_menu.setTitle(tr("menu_edit"))
         self.act_m_undo.setText(tr("btn_undo_analysis"))
         self.act_m_redo.setText(tr("btn_redo_analysis"))
+        self.act_m_clear_auto.setText(tr("btn_clear_auto"))
 
         self.tools_menu.setTitle(tr("menu_tools"))
         self.act_m_disasm.setText(tr("btn_disasm_verify"))
+        self.act_m_static.setText(tr("btn_static_analyze"))
         self.act_m_reasm.setText(tr("btn_reasm_verify"))
         self.act_m_ai.setText(tr("btn_ai_reconstruct"))
         self.act_m_compile.setText(tr("btn_compile_cpp"))
+        self.act_m_syntax.setText(tr("btn_check_syntax"))
         self.act_m_verify_io.setText(tr("btn_verify_io"))
+        self.act_m_git.setText(tr("btn_open_git"))
+        self.act_m_git_term.setText(tr("btn_git_terminal"))
 
         self.act_m_settings.setText(tr("menu_settings"))
         self.act_m_help.setText(tr("menu_help"))
@@ -771,16 +1047,25 @@ class MainWindow(QMainWindow):
         self.act_t_dump.setText(tr("btn_dump_mcu"))
         self.act_t_flash.setText(tr("btn_flash_mcu"))
         self.act_t_disasm.setText(tr("btn_disasm_verify"))
+        self.act_t_static.setText(tr("btn_static_analyze"))
         self.act_t_reasm.setText(tr("btn_reasm_verify"))
         self.act_t_ai.setText(tr("btn_ai_reconstruct"))
         self.act_t_compile.setText(tr("btn_compile_cpp"))
         self.act_t_verify_io.setText(tr("btn_verify_io"))
+        self.act_t_git.setText(tr("btn_open_git"))
         self.act_t_settings.setText(tr("btn_settings"))
 
         self.lbl_tab_asm.setText(tr("tab_asm"))
         self.btn_save_asm.setText(tr("btn_save_asm"))
+        self.btn_asm_export.setText(tr("btn_export_renamed_asm"))
         self.chk_overlay.setText(tr("btn_overlay_annotations"))
+        self.chk_substitute.setText(tr("chk_substitute_operands"))
+        self.chk_hide_auto.setText(tr("chk_hide_auto"))
+        self.cmb_verbosity.setItemText(0, tr("verbosity_compact"))
+        self.cmb_verbosity.setItemText(1, tr("verbosity_verbose"))
         self.lbl_tab_cpp.setText(tr("tab_cpp"))
+        self.btn_cpp_syntax.setText(tr("btn_check_syntax"))
+        self.btn_cpp_skeleton.setText(tr("btn_c_skeleton"))
         self.btn_save_cpp.setText(tr("btn_save_cpp"))
         self.left_tabs.setTabText(0, tr("tab_asm"))
         self.left_tabs.setTabText(1, tr("tab_strings"))
@@ -876,7 +1161,15 @@ class MainWindow(QMainWindow):
 
             self._update_backend_status_label()
             self.ai_dock.agent_review_chk.setChecked(bool(config.get("agent_review_before_apply", True)))
+            self.ai_dock.update_ai_mode_banner()
             self.dock_terminal.set_default_baudrate(int(config.get("default_baudrate", 115200)))
+
+            new_verb = str(config.get("analysis_verbosity", "compact"))
+            if new_verb in ("compact", "verbose"):
+                v_idx = self.cmb_verbosity.findData(new_verb)
+                if v_idx >= 0:
+                    self.cmb_verbosity.setCurrentIndex(v_idx)
+            self.chk_substitute.setChecked(bool(config.get("analysis_substitute_operands", False)))
 
             if config.get("language") != prev_lang:
                 self.retranslate_ui()
@@ -1176,6 +1469,15 @@ class MainWindow(QMainWindow):
         )
 
     def action_ai_reconstruct(self):
+        if str(config.get("ai_provider", "offline")).strip().lower() == "offline":
+            QMessageBox.information(
+                self,
+                "Режим OFFLINE",
+                "Сейчас включён режим без AI (offline).\n\n"
+                "Для работы без сети используйте кнопку «Автоанализ (без AI)» и кнопку «C-скелет».\n"
+                "Чтобы включить AI-реконструкцию, выберите Ollama или API-провайдера в Настройках → Анализ и AI.",
+            )
+            return
         if not self.disasm_meta:
             raw = self._get_raw_asm()
             if not raw.strip():
@@ -1209,6 +1511,13 @@ class MainWindow(QMainWindow):
         )
 
     def action_run_agent(self, goal: str, read_only: bool = False, review: bool = False):
+        agent = self._build_firmware_agent()
+        if str(getattr(agent.orchestrator, "provider", "offline")).strip().lower() == "offline":
+            self.ai_dock.append_agent_log(
+                "ℹ AI отключён (режим offline). Запустите «Автоанализ (без AI)» или включите Ollama/API в Настройках."
+            )
+            self.statusBar().showMessage("AI-агент отключён в режиме offline.")
+            return
         raw_asm = self._get_raw_asm()
         if not raw_asm.strip() and not self.analysis_db.functions and self.binary_inspector is None:
             QMessageBox.warning(self, "Внимание", "Сначала дизассемблируйте прошивку или откройте проект с ASM.")
@@ -1216,7 +1525,6 @@ class MainWindow(QMainWindow):
 
         # Передаём в фоновый поток изолированную копию AnalysisDB (исключаем гонки данных)
         working_db = AnalysisDB.from_dict(self.analysis_db.to_dict())
-        agent = self._build_firmware_agent()
         mode_tag = "RO" if read_only else ("RW+review" if review else "RW[ai]")
         self.ai_dock.append_agent_log(f"\n>>> [{mode_tag}] {goal}")
 
@@ -1264,13 +1572,466 @@ class MainWindow(QMainWindow):
         if self.worker is not None and self.worker.isRunning():
             return
         try:
-            self.analysis_db.promote_symbol(symbol_key, from_layer="ai", to_layer="user")
+            self.analysis_db.promote_symbol(symbol_key, from_layer=None, to_layer="user")
         except KeyError as exc:
             QMessageBox.information(self, "Подтверждение", str(exc))
             return
         self._persist_analysis_db()
         self._refresh_analysis_views()
         self.statusBar().showMessage(f"Символ {symbol_key} подтверждён в слой user.")
+
+    # --- Статический автоанализ (без AI, всегда запускается по кнопке) ---
+
+    def action_static_analyze(self) -> None:
+        raw_asm = self._get_raw_asm()
+        if not raw_asm.strip():
+            QMessageBox.warning(self, "Внимание", "Сначала дизассемблируйте прошивку или откройте проект с ASM.")
+            return
+        working_db = AnalysisDB.from_dict(self.analysis_db.to_dict())
+        tc_bin = self.toolchain.avr_gcc.parent if self.toolchain and self.toolchain.avr_gcc else None
+        self._start_worker(
+            "static_analyze",
+            tr("status_static_progress"),
+            working_db=working_db,
+            raw_asm=raw_asm,
+            mcu_type=self.current_mcu,
+            board_id=self.current_board_id,
+            f_cpu=self.current_f_cpu,
+            toolchain_bin_dir=tc_bin,
+            inspector=self.binary_inspector,
+        )
+
+    def action_clear_auto_layer(self) -> None:
+        if self.worker is not None and self.worker.isRunning():
+            return
+        removed = self.analysis_db.clear_layer("auto")
+        if removed == 0:
+            self.statusBar().showMessage("В слое [AUTO] нет записей для очистки.")
+            return
+        self._persist_analysis_db()
+        self._refresh_analysis_views()
+        self.statusBar().showMessage(f"Слой [AUTO] очищен (удалено записей: {removed}). Можно отменить через Undo.")
+
+    # --- Интерактивные инструменты ASM и C++ ---
+
+    def _open_active_find(self, replace: bool = False) -> None:
+        fw = self.focusWidget()
+        if fw is self.cpp_editor or (fw is not None and self.cpp_find_bar.isAncestorOf(fw)):
+            self.cpp_find_bar.open_bar(replace=replace)
+        elif replace and self.asm_editor.isReadOnly():
+            self.cpp_find_bar.open_bar(replace=True)
+        else:
+            self.left_tabs.setCurrentIndex(0)
+            self.asm_find_bar.open_bar(replace=False)
+
+    def _open_active_goto(self) -> None:
+        fw = self.focusWidget()
+        is_cpp = fw is self.cpp_editor
+        self._open_goto_dialog(is_cpp=is_cpp)
+
+    def _open_goto_dialog(self, is_cpp: bool = False) -> None:
+        prompt = "Номер строки или имя функции:" if is_cpp else "Номер строки, адрес (0x004A) или имя метки/функции:"
+        text, ok = QInputDialog.getText(self, "Перейти к...", prompt)
+        if not ok or not text.strip():
+            return
+        target = text.strip()
+        if target.isdigit():
+            editor = self.cpp_editor if is_cpp else self.asm_editor
+            if not is_cpp:
+                self._push_asm_nav(self.asm_editor.textCursor().blockNumber() + 1)
+                self.left_tabs.setCurrentIndex(0)
+            editor.goto_line(int(target))
+            return
+        if is_cpp:
+            self._goto_cpp_symbol(target)
+        else:
+            self._jump_to_asm_target(target)
+
+    def _push_asm_nav(self, line_no: int) -> None:
+        if line_no <= 0:
+            return
+        if not self._nav_back or self._nav_back[-1] != line_no:
+            self._nav_back.append(line_no)
+            if len(self._nav_back) > 100:
+                self._nav_back = self._nav_back[-100:]
+        self._nav_forward.clear()
+        self._update_nav_buttons()
+
+    def _update_nav_buttons(self) -> None:
+        if hasattr(self, "btn_nav_back"):
+            self.btn_nav_back.setEnabled(bool(self._nav_back))
+            self.btn_nav_fwd.setEnabled(bool(self._nav_forward))
+
+    def _nav_asm_back(self) -> None:
+        if not self._nav_back:
+            return
+        cur = self.asm_editor.textCursor().blockNumber() + 1
+        target = self._nav_back.pop()
+        self._nav_forward.append(cur)
+        self._update_nav_buttons()
+        self.left_tabs.setCurrentIndex(0)
+        self.asm_editor.goto_line(target)
+
+    def _nav_asm_forward(self) -> None:
+        if not self._nav_forward:
+            return
+        cur = self.asm_editor.textCursor().blockNumber() + 1
+        target = self._nav_forward.pop()
+        self._nav_back.append(cur)
+        self._update_nav_buttons()
+        self.left_tabs.setCurrentIndex(0)
+        self.asm_editor.goto_line(target)
+
+    def _jump_to_asm_target(self, token: str, *, record_history: bool = True) -> None:
+        tok = str(token or "").strip().rstrip(":,;")
+        if not tok:
+            return
+        resolved_token = tok
+        for fn in self.analysis_db.functions.values():
+            rinfo = self.analysis_db.resolve_function_name(fn.address_hex)
+            if tok in (rinfo.get("name"), fn.original_name, fn.address_hex, f"func:{fn.address_hex}"):
+                resolved_token = fn.address_hex or fn.original_name
+                break
+        else:
+            sym = self.analysis_db.symbols.get(tok)
+            if sym is not None:
+                resolved_token = sym.address_hex or sym.original_name
+            else:
+                for sk, sv in self.analysis_db.symbols.items():
+                    rs = self.analysis_db.resolve_symbol(sk)
+                    if rs and tok in (rs.get("name"), sv.original_name):
+                        resolved_token = sv.address_hex or sv.original_name
+                        break
+        line_no = find_asm_symbol_line(self.asm_editor.toPlainText(), resolved_token)
+        if line_no is None and resolved_token != tok:
+            line_no = find_asm_symbol_line(self.asm_editor.toPlainText(), tok)
+        if line_no is None:
+            self.statusBar().showMessage(f"Символ или адрес не найден в ASM: {tok}")
+            return
+        if record_history:
+            cur = self.asm_editor.textCursor().blockNumber() + 1
+            if cur != line_no:
+                self._push_asm_nav(cur)
+        self.left_tabs.setCurrentIndex(0)
+        self.asm_editor.goto_line(line_no)
+        self.statusBar().showMessage(f"Переход: {tok} → строка {line_no}")
+
+    def _on_asm_bookmark_toggled(self, line_no: int) -> None:
+        block = self.asm_editor.document().findBlockByNumber(max(0, line_no - 1))
+        if not block.isValid():
+            return
+        addr = extract_asm_line_address(block.text())
+        if addr is None:
+            self.statusBar().showMessage("Закладки ставятся на строки с 0x-адресом инструкции.")
+            return
+        added = self.analysis_db.toggle_bookmark(addr)
+        self._persist_analysis_db()
+        self._sync_asm_bookmarks()
+        self.statusBar().showMessage(f"Закладка {addr} {'добавлена' if added else 'снята'}.")
+
+    def _resolve_symbol_at_asm_cursor(self) -> tuple[str | None, str | None, str]:
+        """Возвращает (kind, key_or_addr, display_name) для текущей строки/слова в ASM."""
+        cursor = self.asm_editor.textCursor()
+        line_text = cursor.block().text()
+        word = self.asm_editor.word_under_cursor()
+        label = extract_asm_label(line_text)
+        addr = extract_asm_line_address(line_text)
+
+        # 1. Проверяем функции (по оригинальному или переименованному имени)
+        for candidate in (word, label):
+            if not candidate:
+                continue
+            for fn in self.analysis_db.functions.values():
+                rinfo = self.analysis_db.resolve_function_name(fn.address_hex)
+                rname = str(rinfo.get("name") or fn.original_name)
+                if candidate in (fn.original_name, rname, fn.address_hex):
+                    return ("function", fn.address_hex, rname)
+            # 2. Проверяем переменные / глобальные символы
+            for sk, sv in self.analysis_db.symbols.items():
+                if sv.kind == "function":
+                    continue
+                rs = self.analysis_db.resolve_symbol(sk)
+                rname = str((rs or {}).get("name") or sv.original_name)
+                if candidate in (sv.original_name, rname, sk):
+                    return ("variable", sk, rname)
+
+        # 3. Функция или переменная по адресу строки
+        if addr is not None:
+            fn = self.analysis_db.functions.get(addr)
+            if fn is not None:
+                rinfo = self.analysis_db.resolve_function_name(addr)
+                return ("function", addr, str(rinfo.get("name") or fn.original_name))
+            return ("address", addr, addr)
+
+        return (None, None, "")
+
+    def _on_asm_overlay_shortcut(self, key: str) -> None:
+        if key == "N":
+            self._asm_rename_at_cursor()
+        elif key == ";":
+            self._asm_edit_comment_at_cursor("eol")
+        elif key == ":":
+            self._asm_edit_comment_at_cursor("pre")
+        elif key == "X":
+            self._asm_show_xrefs_at_cursor()
+        elif key == "P":
+            self._asm_promote_at_cursor()
+
+    def _show_asm_context_menu(self, pos) -> None:
+        menu = QMenu(self)
+        kind, key, disp = self._resolve_symbol_at_asm_cursor()
+        addr = extract_asm_line_address(self.asm_editor.textCursor().block().text())
+
+        act_rename = menu.addAction(f"Переименовать «{disp or '...'}» (N)")
+        act_rename.setEnabled(kind in ("function", "variable"))
+        act_rename.triggered.connect(self._asm_rename_at_cursor)
+
+        act_eol = menu.addAction("Комментарий в конце строки (;)")
+        act_eol.setEnabled(addr is not None)
+        act_eol.triggered.connect(lambda: self._asm_edit_comment_at_cursor("eol"))
+
+        act_pre = menu.addAction("Комментарий перед строкой (:)")
+        act_pre.setEnabled(addr is not None)
+        act_pre.triggered.connect(lambda: self._asm_edit_comment_at_cursor("pre"))
+
+        act_xrefs = menu.addAction("Перекрёстные ссылки Xrefs (X)")
+        act_xrefs.setEnabled(kind is not None or addr is not None)
+        act_xrefs.triggered.connect(self._asm_show_xrefs_at_cursor)
+
+        act_bm = menu.addAction("Поставить / снять закладку (Ctrl+B)")
+        act_bm.setEnabled(addr is not None)
+        act_bm.triggered.connect(lambda: self._on_asm_bookmark_toggled(self.asm_editor.textCursor().blockNumber() + 1))
+
+        act_promote = menu.addAction("Подтвердить имя в слой user (P)")
+        act_promote.setEnabled(kind in ("function", "variable"))
+        act_promote.triggered.connect(self._asm_promote_at_cursor)
+
+        menu.addSeparator()
+        act_decomp = menu.addAction("Декомпилировать в C (Rizin / rz-ghidra)")
+        orig_fw = self.pm.get_original_firmware_path() if self.current_project_dir else None
+        act_decomp.setEnabled(addr is not None and orig_fw is not None and orig_fw.is_file())
+        act_decomp.triggered.connect(self._asm_decompile_at_cursor)
+
+        menu.addSeparator()
+        std_menu = self.asm_editor.createStandardContextMenu()
+        for act in std_menu.actions():
+            menu.addAction(act)
+        menu.exec(self.asm_editor.mapToGlobal(pos))
+        std_menu.deleteLater()
+
+    def _asm_rename_at_cursor(self) -> None:
+        if self.worker is not None and self.worker.isRunning():
+            return
+        kind, key, disp = self._resolve_symbol_at_asm_cursor()
+        if kind not in ("function", "variable") or not key:
+            self.statusBar().showMessage("Поставьте курсор на функцию или переменную (RAM/SRAM).")
+            return
+        new_name, ok = QInputDialog.getText(
+            self,
+            "Переименовать символ",
+            f"Новое имя для «{key}» (слой user):",
+            text=disp,
+        )
+        if not ok or not new_name.strip():
+            return
+        try:
+            if kind == "function":
+                self.analysis_db.set_function_name(key, new_name.strip(), layer="user")
+            else:
+                sym = self.analysis_db.symbols.get(key)
+                if sym is None:
+                    return
+                self.analysis_db.set_variable_name(
+                    sym.original_name,
+                    new_name.strip(),
+                    scope=sym.scope,
+                    kind=sym.kind,
+                    var_type=sym.var_type,
+                    layer="user",
+                )
+        except Exception as exc:
+            QMessageBox.warning(self, "Ошибка переименования", str(exc))
+            return
+        self._persist_analysis_db()
+        self._refresh_analysis_views()
+        self.statusBar().showMessage(f"{key} → {new_name.strip()} [user]")
+
+    def _asm_edit_comment_at_cursor(self, kind: str = "eol") -> None:
+        if self.worker is not None and self.worker.isRunning():
+            return
+        addr = extract_asm_line_address(self.asm_editor.textCursor().block().text())
+        if addr is None:
+            self.statusBar().showMessage("В текущей строке нет 0x-адреса инструкции.")
+            return
+        existing_info = self.analysis_db.resolve_comment(addr, kind=kind)
+        existing = str((existing_info or {}).get("text") or "")
+        title = "Комментарий перед строкой" if kind == "pre" else "Комментарий в конце строки"
+        text, ok = QInputDialog.getText(
+            self,
+            title,
+            f"Адрес {addr} (оставьте пустым, чтобы удалить [user]-комментарий):",
+            text=existing or "",
+        )
+        if not ok:
+            return
+        cleaned = text.strip()
+        if not cleaned:
+            self.analysis_db.delete_comment(addr, kind=kind, layer="user")
+        else:
+            self.analysis_db.set_comment(addr, cleaned, kind=kind, layer="user")
+        self._persist_analysis_db()
+        if not self._overlay_enabled and cleaned:
+            self.chk_overlay.setChecked(True)
+        else:
+            self._refresh_analysis_views()
+        self.statusBar().showMessage(f"Комментарий ({kind}) для {addr} обновлён.")
+
+    def _asm_promote_at_cursor(self) -> None:
+        kind, key, _ = self._resolve_symbol_at_asm_cursor()
+        if kind == "function" and key:
+            self.action_promote_symbol(f"func:{key}")
+        elif kind == "variable" and key:
+            self.action_promote_symbol(key)
+        else:
+            self.statusBar().showMessage("Курсор не на символе из AnalysisDB.")
+
+    def _asm_show_xrefs_at_cursor(self) -> None:
+        kind, key, disp = self._resolve_symbol_at_asm_cursor()
+        target_addr: str | None = None
+        if kind == "function" and key in self.analysis_db.functions:
+            target_addr = self.analysis_db.functions[key].address_hex
+        elif kind == "variable" and key in self.analysis_db.symbols:
+            target_addr = self.analysis_db.symbols[key].address_hex
+        elif kind == "address":
+            target_addr = key
+        else:
+            target_addr = extract_asm_line_address(self.asm_editor.textCursor().block().text())
+        if not target_addr:
+            self.statusBar().showMessage("Не удалось определить адрес для поиска Xrefs.")
+            return
+        xrefs = self.analysis_db.get_xrefs(target_addr)
+        if not xrefs:
+            QMessageBox.information(
+                self,
+                "Xrefs",
+                f"Входящих ссылок на {disp or target_addr} ({target_addr}) не найдено.\n"
+                "(Если автоанализ ещё не запускался — нажмите «Автоанализ (без AI)».)",
+            )
+            return
+        dlg = XrefsDialog(disp or target_addr, target_addr, xrefs, parent=self)
+        dlg.address_selected.connect(self._jump_to_asm_target)
+        dlg.exec()
+
+    def _asm_decompile_at_cursor(self) -> None:
+        orig_fw = self.pm.get_original_firmware_path() if self.current_project_dir else None
+        if orig_fw is None or not orig_fw.is_file():
+            QMessageBox.warning(self, "Внимание", "Сначала откройте проект с оригинальной прошивкой.")
+            return
+        kind, key, _ = self._resolve_symbol_at_asm_cursor()
+        addr_hex = None
+        if kind == "function" and key in self.analysis_db.functions:
+            addr_hex = self.analysis_db.functions[key].address_hex
+        if not addr_hex:
+            addr_hex = extract_asm_line_address(self.asm_editor.textCursor().block().text())
+        if not addr_hex:
+            self.statusBar().showMessage("Не удалось определить адрес функции для декомпиляции.")
+            return
+        addr_int, _ = normalize_address(addr_hex)
+        self._start_worker(
+            "rizin_decompile",
+            f"Декомпиляция {addr_hex} через Rizin + rz-ghidra...",
+            firmware_path=orig_fw,
+            address=addr_int,
+            mcu_type=self.current_mcu,
+            custom_rizin_path=config.get("custom_rizin_path") or None,
+        )
+
+    def action_export_renamed_asm(self) -> None:
+        raw = self._get_raw_asm()
+        if not raw.strip():
+            QMessageBox.warning(self, "Внимание", "Нет ASM для экспорта.")
+            return
+        rendered = self._render_asm_overlay(raw) if self._overlay_enabled else self.analysis_db.export_renamed_asm(raw)[0]
+        default_dir = str(self.current_project_dir) if self.current_project_dir else ""
+        out_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Экспортировать аннотированный ASM",
+            os.path.join(default_dir, "firmware_annotated.asm") if default_dir else "firmware_annotated.asm",
+            "Assembly (*.asm *.S *.s);;All (*.*)",
+        )
+        if not out_path:
+            return
+        try:
+            Path(out_path).write_text(rendered, encoding="utf-8")
+            self.statusBar().showMessage(f"ASM экспортирован: {out_path}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Ошибка экспорта", str(exc))
+
+    def _refresh_cpp_outline(self) -> None:
+        items = extract_cpp_outline(self.cpp_editor.toPlainText())
+        self.cpp_outline_combo.blockSignals(True)
+        self.cpp_outline_combo.clear()
+        if not items:
+            self.cpp_outline_combo.addItem("(оглавление)", -1)
+        else:
+            for item in items:
+                self.cpp_outline_combo.addItem(f"{item['name']}  :{item['line']}", int(item["line"]))
+        self.cpp_outline_combo.blockSignals(False)
+
+    def _on_cpp_outline_selected(self, index: int) -> None:
+        line_no = self.cpp_outline_combo.itemData(index)
+        if isinstance(line_no, int) and line_no > 0:
+            self.cpp_editor.goto_line(line_no)
+
+    def _goto_cpp_symbol(self, token: str) -> None:
+        line_no = find_cpp_definition(self.cpp_editor.toPlainText(), token)
+        if line_no is None:
+            self.statusBar().showMessage(f"Определение «{token}» в C++ не найдено.")
+            return
+        self.cpp_editor.goto_line(line_no)
+        self.statusBar().showMessage(f"C++: {token} → строка {line_no}")
+
+    def action_check_cpp_syntax(self) -> None:
+        code = self.cpp_editor.toPlainText()
+        if not code.strip():
+            QMessageBox.warning(self, "Внимание", "Редактор C++ пуст.")
+            return
+        self._start_worker(
+            "check_syntax",
+            "Проверка синтаксиса C++ (avr-g++ -fsyntax-only)...",
+            compiler=self.compiler,
+            cpp_code=code,
+            mcu_type=self.current_mcu,
+            f_cpu=self.current_f_cpu,
+        )
+
+    def action_generate_c_skeleton(self) -> None:
+        if not self.analysis_db.functions and not self.analysis_db.symbols:
+            QMessageBox.information(
+                self,
+                "C-скелет",
+                "В AnalysisDB пока нет функций или переменных.\n"
+                "Сначала выполните дизассемблирование и нажмите «Автоанализ (без AI)».",
+            )
+            return
+        if self.cpp_editor.toPlainText().strip():
+            ans = QMessageBox.question(
+                self,
+                "Заменить код в редакторе C++?",
+                "В редакторе C++ уже есть код. Заменить его новым сгенерированным C-скелетом?\n"
+                "(Несохранённые изменения будут потеряны.)",
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        skeleton = generate_c_skeleton(
+            self.analysis_db,
+            mcu_type=self.current_mcu,
+            f_cpu=self.current_f_cpu,
+            board_id=self.current_board_id,
+        )
+        self.cpp_editor.setPlainText(skeleton)
+        self._refresh_cpp_outline()
+        self.statusBar().showMessage("Оффлайн C/C++ скелет сгенерирован из AnalysisDB.")
 
     def action_compile_cpp(self):
         code = self.cpp_editor.toPlainText()
@@ -1582,6 +2343,67 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(f"Ошибка AI: {err}")
                 QMessageBox.warning(self, "Ошибка AI-реконструкции", err)
 
+        elif w_type == "static_analyze":
+            report = res.get("report")
+            db_dict = res.get("db_dict")
+            if isinstance(db_dict, dict):
+                self.analysis_db = AnalysisDB.from_dict(db_dict)
+                self._persist_analysis_db()
+            if not self.chk_overlay.isChecked():
+                self.chk_overlay.blockSignals(True)
+                self.chk_overlay.setChecked(True)
+                self.chk_overlay.blockSignals(False)
+                self._raw_asm_cache = self.asm_editor.toPlainText()
+                self._overlay_enabled = True
+                self.asm_editor.setReadOnly(True)
+                self.cmb_verbosity.setEnabled(True)
+                self.chk_substitute.setEnabled(True)
+                self.chk_hide_auto.setEnabled(True)
+            self._refresh_analysis_views()
+            if report is not None:
+                self.ai_dock.set_notes(report.format_summary())
+                self.ai_dock.tabs.setCurrentIndex(0)
+                if report.cancelled:
+                    self.statusBar().showMessage("Статический автоанализ отменён пользователем.")
+                else:
+                    self.statusBar().showMessage(
+                        f"Автоанализ завершён за {report.elapsed_s:.2f} с: "
+                        f"SFR={report.sfr_hits}, ф-ций={report.functions_renamed}, "
+                        f"Xrefs={report.xrefs_total}, находок={report.findings_added}."
+                    )
+                    self._auto_commit("Static auto-analysis [auto]")
+
+        elif w_type == "check_syntax":
+            if res.get("success"):
+                warns = [d for d in (res.get("diagnostics") or []) if d.get("severity") == "warning"]
+                extra = f" (предупреждений: {len(warns)})" if warns else ""
+                self.statusBar().showMessage(f"✓ Синтаксис C++ корректен{extra}.")
+                if warns:
+                    msg = "\n".join(f"Строка {d['line']}: {d['message']}" for d in warns[:20])
+                    QMessageBox.information(self, "Проверка синтаксиса OK", f"Ошибок нет.{extra}\n\n{msg}")
+            else:
+                diags = res.get("diagnostics") or []
+                first_err = next((d for d in diags if d.get("severity") == "error" and d.get("line", 0) > 0), None)
+                if first_err:
+                    self.cpp_editor.goto_line(int(first_err["line"]))
+                err_txt = str(res.get("error") or "Ошибки синтаксиса")
+                self.statusBar().showMessage("✗ Найдены ошибки синтаксиса C++.")
+                QMessageBox.warning(self, "Ошибки синтаксиса C++", err_txt[:3000])
+
+        elif w_type == "rizin_decompile":
+            if res.get("success"):
+                code = str(res.get("code") or "").strip()
+                if code:
+                    header = f"\n// === Декомпиляция Rizin + rz-ghidra @ {res.get('address_hex')} ===\n"
+                    existing = self.cpp_editor.toPlainText()
+                    self.cpp_editor.setPlainText((existing.rstrip() + "\n" + header + code + "\n") if existing.strip() else (header + code + "\n"))
+                    self._refresh_cpp_outline()
+                    self.statusBar().showMessage(f"Декомпиляция {res.get('address_hex')} добавлена в редактор C++.")
+                else:
+                    QMessageBox.information(self, "Декомпиляция", "rz-ghidra вернул пустой результат.")
+            else:
+                QMessageBox.warning(self, "Rizin / rz-ghidra", str(res.get("error") or "Ошибка декомпиляции."))
+
         elif w_type == "verify_io":
             is_match = bool(res.get("is_io_match", False))
             match_pct = float(res.get("match_percent", 0.0))
@@ -1633,6 +2455,11 @@ class MainWindow(QMainWindow):
         """Останавливает фоновые потоки и закрывает COM-порт до уничтожения окна."""
         try:
             self.dock_terminal.shutdown()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "git_window", None) is not None:
+                self.git_window.close()
         except Exception:
             pass
 

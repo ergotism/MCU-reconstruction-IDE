@@ -1,8 +1,16 @@
+# Обязательные Python-зависимости (офлайн-режим работает полностью без API-ключей)
 PySide6>=6.5.0
 pyserial>=3.5
 intelhex>=2.3.0
-litellm>=1.30.0
 pydantic>=2.0.0
+
+# Опционально: облачные и локальные LLM (OpenAI / Anthropic / DeepSeek / Ollama)
+# litellm>=1.30.0
 
 # Опциональный in-process дизассемблер (ARM Cortex-M, RISC-V, PowerPC, TriCore, AVR):
 # capstone>=5.0.0
+
+# Опциональные нативные инструменты (не устанавливаются через pip):
+# - AVR GNU Toolchain + avrdude (для дампа, прошивки и bit-exact round-trip)
+# - Rizin + плагин rz-ghidra (декомпилятор в псевдо-C без Java и без AI):
+#     python tools/install_rizin.py

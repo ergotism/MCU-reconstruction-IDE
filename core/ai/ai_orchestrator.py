@@ -30,6 +30,7 @@ from core.ai.prompts import (
 from core.mcu_profiles import MCU_PROFILES
 
 PROVIDER_ENV_KEYS: dict[str, str | None] = {
+    "offline": None,
     "openai": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
     "deepseek": "DEEPSEEK_API_KEY",
@@ -285,7 +286,7 @@ class AIOrchestrator:
         # Строгая изоляция API-ключей по провайдеру (без утечки OPENAI_API_KEY в чужой провайдер)
         env_var = PROVIDER_ENV_KEYS.get(self.provider)
         explicit_key = (api_key or "").strip() if api_key else ""
-        if self.provider == "ollama":
+        if self.provider in ("ollama", "offline"):
             self.api_key: str | None = None
         else:
             self.api_key = explicit_key or (os.environ.get(env_var, "").strip() if env_var else "") or None
@@ -296,7 +297,12 @@ class AIOrchestrator:
         self.custom_api_base: str | None = base or None
 
     def _validate_endpoint_policy(self) -> None:
-        """Проверяет политику local_only и запрещает отправку API-ключа по открытому HTTP наружу."""
+        """Проверяет режим offline, политику local_only и запрет открытого HTTP с ключом."""
+        if self.provider == "offline":
+            raise PermissionError(
+                "Включён режим 'offline' (без AI). Используйте встроенный статический "
+                "«Автоанализ» или выберите провайдера (Ollama / API) в Настройках."
+            )
         if self.custom_api_base:
             parsed = urlparse(self.custom_api_base)
             if parsed.scheme not in ("http", "https") or not parsed.hostname:

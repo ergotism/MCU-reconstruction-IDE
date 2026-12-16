@@ -1,4 +1,5 @@
 # gui/widgets/ai_dock.py
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,7 @@ while _root.parent != _root:
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
+    QCheckBox, QComboBox, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit,
     QProgressBar, QPushButton, QTabWidget, QTextEdit,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
@@ -21,11 +22,12 @@ from PySide6.QtWidgets import (
 from core.config_manager import config
 from core.i18n import tr
 from gui.theme_manager import get_editor_palette
-from gui.widgets.git_widget import GitWidget
+
+_FINDING_ADDR_RE = re.compile(r"@\s*(0x[0-9a-fA-F]+)")
 
 
 class AIDockWidget(QWidget):
-    """Панель аудита, интерактивного внутреннего AI-агента, слоёв символов и Git."""
+    """Панель анализа, аудита, слоёв символов и опционального AI-агента (Git вынесен в отдельное окно)."""
 
     run_agent_requested = Signal(str, bool)   # (goal, read_only)
     stop_agent_requested = Signal()
@@ -33,10 +35,14 @@ class AIDockWidget(QWidget):
     undo_requested = Signal()
     redo_requested = Signal()
     promote_symbol_requested = Signal(str)    # symbol_key
+    symbol_activated = Signal(str)            # address_hex or symbol key
+    finding_activated = Signal(str)           # address_hex
+    open_settings_requested = Signal()
 
     def __init__(self, parent=None, theme_name: str = "dark"):
         super().__init__(parent)
         self._pal = get_editor_palette(theme_name)
+        self._all_symbols: list[dict[str, Any]] = []
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
 
@@ -74,6 +80,8 @@ class AIDockWidget(QWidget):
         self.bugs_group = QGroupBox(tr("bugs_title"))
         bugs_lay = QVBoxLayout(self.bugs_group)
         self.bugs_list = QListWidget()
+        self.bugs_list.setToolTip("Двойной клик по находке — переход к адресу в ASM")
+        self.bugs_list.itemDoubleClicked.connect(self._on_finding_double_clicked)
         bugs_lay.addWidget(self.bugs_list)
         audit_lay.addWidget(self.bugs_group)
 
@@ -86,10 +94,15 @@ class AIDockWidget(QWidget):
 
         self.tabs.addTab(audit_tab, tr("ai_tab_audit"))
 
-        # --- Вкладка 2: Внутренний AI-агент ---
+        # --- Вкладка 2: Внутренний AI-агент (опционально) ---
         agent_tab = QWidget()
         agent_lay = QVBoxLayout(agent_tab)
         agent_lay.setContentsMargins(4, 6, 4, 4)
+
+        self.lbl_ai_mode_banner = QLabel()
+        self.lbl_ai_mode_banner.setWordWrap(True)
+        self.lbl_ai_mode_banner.setStyleSheet("padding: 4px 6px; font-size: 11px; border-radius: 4px;")
+        agent_lay.addWidget(self.lbl_ai_mode_banner)
 
         preset_row = QHBoxLayout()
         for label, prompt in (
@@ -154,17 +167,32 @@ class AIDockWidget(QWidget):
 
         self.tabs.addTab(agent_tab, tr("ai_tab_agent"))
 
-        # --- Вкладка 3: Символы и слои (user > imported > ai) ---
+        # --- Вкладка 3: Символы и слои (user > imported > ai > auto) ---
         sym_tab = QWidget()
         sym_lay = QVBoxLayout(sym_tab)
         sym_lay.setContentsMargins(4, 6, 4, 4)
 
+        sym_filter_row = QHBoxLayout()
+        self.sym_search_input = QLineEdit()
+        self.sym_search_input.setPlaceholderText("Фильтр по имени/адресу...")
+        self.sym_search_input.textChanged.connect(self._render_symbols)
+        sym_filter_row.addWidget(self.sym_search_input, 1)
+
+        self.sym_layer_combo = QComboBox()
+        for val, lbl in (("all", "Все слои"), ("user", "user"), ("imported", "imported"), ("ai", "ai"), ("auto", "auto")):
+            self.sym_layer_combo.addItem(lbl, val)
+        self.sym_layer_combo.currentIndexChanged.connect(self._render_symbols)
+        sym_filter_row.addWidget(self.sym_layer_combo)
+        sym_lay.addLayout(sym_filter_row)
+
         self.symbols_tree = QTreeWidget()
         self.symbols_tree.setColumnCount(4)
-        self.symbols_tree.setHeaderLabels(["Исходное", "Имя", "Слой", "AI-предл."])
+        self.symbols_tree.setHeaderLabels(["Исходное", "Имя", "Слой", "Тип / AI"])
         self.symbols_tree.setRootIsDecorated(False)
+        self.symbols_tree.setToolTip("Двойной клик — перейти к символу в ASM")
         self.symbols_tree.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.symbols_tree.header().setStretchLastSection(True)
+        self.symbols_tree.itemDoubleClicked.connect(self._on_symbol_double_clicked)
         sym_lay.addWidget(self.symbols_tree, 1)
 
         sym_btns = QHBoxLayout()
@@ -179,11 +207,36 @@ class AIDockWidget(QWidget):
 
         self.tabs.addTab(sym_tab, tr("ai_tab_symbols"))
 
-        # --- Вкладка 4: Git проекта ---
-        self.git_widget = GitWidget(self)
-        self.tabs.addTab(self.git_widget, tr("ai_tab_git"))
-
+        self.update_ai_mode_banner()
         self.apply_theme(theme_name)
+
+    def update_ai_mode_banner(self) -> None:
+        provider = str(config.get("ai_provider", "offline")).strip().lower()
+        model = str(config.get("ai_model", "")).strip()
+        if provider == "offline":
+            self.lbl_ai_mode_banner.setText(
+                "Режим: OFFLINE (без AI). Используйте «Автоанализ» на панели инструментов. "
+                "Чтобы включить AI-агента, выберите Ollama или API-провайдера в Настройках."
+            )
+            self.lbl_ai_mode_banner.setStyleSheet(
+                f"padding: 4px 6px; font-size: 11px; border: 1px solid {self._pal['border']}; "
+                f"color: {self._pal['text_muted']}; background: {self._pal['gutter_bg']};"
+            )
+        elif provider == "ollama":
+            self.lbl_ai_mode_banner.setText(f"AI-режим: локальный Ollama · {model or '(модель не задана)'}")
+            self.lbl_ai_mode_banner.setStyleSheet(
+                f"padding: 4px 6px; font-size: 11px; border: 1px solid {self._pal['border']}; "
+                f"color: {self._pal['term_ok']}; background: {self._pal['gutter_bg']};"
+            )
+        else:
+            has_key = bool(config.get(f"{provider}_api_key"))
+            status = "ключ задан" if has_key else "ключ не задан"
+            color = self._pal["hl_label"] if has_key else self._pal["term_err"]
+            self.lbl_ai_mode_banner.setText(f"AI-режим: {provider} · {model or '—'} ({status})")
+            self.lbl_ai_mode_banner.setStyleSheet(
+                f"padding: 4px 6px; font-size: 11px; border: 1px solid {self._pal['border']}; "
+                f"color: {color}; background: {self._pal['gutter_bg']};"
+            )
 
     def _emit_run_agent(self) -> None:
         goal = self.agent_input.text().strip()
@@ -209,6 +262,21 @@ class AIDockWidget(QWidget):
         if key:
             self.promote_symbol_requested.emit(str(key))
 
+    def _on_symbol_double_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
+        addr = item.data(1, Qt.ItemDataRole.UserRole)
+        key = item.data(0, Qt.ItemDataRole.UserRole)
+        target = str(addr or key or "")
+        if target:
+            self.symbol_activated.emit(target)
+
+    def _on_finding_double_clicked(self, item: QListWidgetItem) -> None:
+        addr = item.data(Qt.ItemDataRole.UserRole)
+        if not addr:
+            m = _FINDING_ADDR_RE.search(item.text())
+            addr = m.group(1) if m else ""
+        if addr:
+            self.finding_activated.emit(str(addr))
+
     def set_agent_busy(self, busy: bool) -> None:
         self.btn_agent_run.setEnabled(not busy)
         self.agent_input.setEnabled(not busy)
@@ -227,19 +295,36 @@ class AIDockWidget(QWidget):
         self.lbl_history.setText(f"История: {int(count)}")
 
     def set_symbols(self, symbols: list[dict[str, Any]]) -> None:
+        self._all_symbols = list(symbols or [])
+        self._render_symbols()
+
+    def _render_symbols(self) -> None:
         self.symbols_tree.clear()
-        for sym in symbols:
+        q = self.sym_search_input.text().strip().lower()
+        layer_filter = str(self.sym_layer_combo.currentData() or "all")
+        shown = 0
+        for sym in self._all_symbols:
+            layer = str(sym.get("layer") or "original")
+            if layer_filter != "all" and layer != layer_filter:
+                continue
             orig = str(sym.get("original_name") or sym.get("key", ""))
             scope = str(sym.get("scope") or "")
             if scope:
                 orig = f"{scope}.{orig}"
             name = str(sym.get("name") or "")
-            layer = str(sym.get("layer") or "original")
+            addr = str(sym.get("address") or "")
+            vtype = str(sym.get("var_type") or "")
             shadowed = str(sym.get("shadowed_ai") or "")
-            row = QTreeWidgetItem([orig, name, layer, shadowed])
+            extra_col = f"{vtype}" + (f" | AI: {shadowed}" if shadowed else "") if vtype else shadowed
+            if q and q not in orig.lower() and q not in name.lower() and q not in addr.lower() and q not in vtype.lower():
+                continue
+            row = QTreeWidgetItem([orig, name, layer, extra_col])
             row.setData(0, Qt.ItemDataRole.UserRole, str(sym.get("key", "")))
+            row.setData(1, Qt.ItemDataRole.UserRole, addr or orig)
             self.symbols_tree.addTopLevelItem(row)
-        self.lbl_symbols_count.setText(f"Всего: {len(symbols)}")
+            shown += 1
+        total = len(self._all_symbols)
+        self.lbl_symbols_count.setText(f"Показано: {shown} / {total}" if shown != total else f"Всего: {total}")
 
     def apply_theme(self, theme_name: str = "dark") -> None:
         self._pal = get_editor_palette(theme_name)
@@ -250,12 +335,12 @@ class AIDockWidget(QWidget):
         self.v1_sha.setStyleSheet(f"font-size: 10px; color: {self._pal['text_muted']};")
         self.lbl_history.setStyleSheet(f"font-size: 11px; color: {self._pal['text_muted']};")
         self.lbl_symbols_count.setStyleSheet(f"font-size: 11px; color: {self._pal['text_muted']};")
+        self.update_ai_mode_banner()
 
     def retranslate_ui(self) -> None:
         self.tabs.setTabText(0, tr("ai_tab_audit"))
         self.tabs.setTabText(1, tr("ai_tab_agent"))
         self.tabs.setTabText(2, tr("ai_tab_symbols"))
-        self.tabs.setTabText(3, tr("ai_tab_git"))
         self.v1_group.setTitle(tr("v1_title"))
         self.v2_group.setTitle(tr("v2_title"))
         self.bugs_group.setTitle(tr("bugs_title"))
@@ -269,6 +354,7 @@ class AIDockWidget(QWidget):
         self.btn_undo.setText(tr("agent_undo"))
         self.btn_redo.setText(tr("agent_redo"))
         self.btn_promote.setText(tr("symbols_promote"))
+        self.update_ai_mode_banner()
 
     def set_v1_status(self, is_exact: bool, match_pct: float, sha256_val: str):
         pct = max(0.0, min(100.0, float(match_pct)))
@@ -318,14 +404,20 @@ class AIDockWidget(QWidget):
             self.bugs_list.addItem(QListWidgetItem("No critical security bugs detected."))
             return
         for b in bugs:
+            addr = ""
             if isinstance(b, dict):
                 sev = str(b.get("severity", "INFO"))
                 addr = str(b.get("line_or_address") or b.get("address") or "")
                 desc = str(b.get("description", ""))
-                text = f"[{sev}] @ {addr}: {desc}" if addr else f"[{sev}]: {desc}"
+                layer = str(b.get("layer") or "")
+                ltag = f"[{layer}] " if layer else ""
+                text = f"{ltag}[{sev}] @ {addr}: {desc}" if addr else f"{ltag}[{sev}]: {desc}"
             else:
                 text = f"[INFO]: {b}"
-            self.bugs_list.addItem(QListWidgetItem(text))
+            item = QListWidgetItem(text)
+            if addr:
+                item.setData(Qt.ItemDataRole.UserRole, addr)
+            self.bugs_list.addItem(item)
 
     def set_notes(self, notes: str):
         # Используем setPlainText вместо setText, чтобы исключить HTML/rich-text инъекцию от LLM

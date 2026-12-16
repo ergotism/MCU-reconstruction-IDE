@@ -10,17 +10,47 @@ while _root.parent != _root:
         break
     _root = _root.parent
 
+from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QIntValidator
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
-    QHBoxLayout, QLineEdit, QMessageBox, QPushButton, QSpinBox,
-    QTabWidget, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressDialog,
+    QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
+from core.backends.rizin_backend import RizinBackend
 from core.config_manager import config
 from core.mcu_profiles import MAX_BAUDRATE, MCU_PROFILES, MIN_BAUDRATE, STANDARD_BAUDRATES
 from gui.theme_manager import THEMES, normalize_theme_name
 
 BAUDRATES = list(STANDARD_BAUDRATES)
+
+
+class _RizinInstallWorker(QThread):
+    progress = Signal(str, int, int)
+    finished_install = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, with_ghidra: bool = True, parent=None):
+        super().__init__(parent)
+        self.with_ghidra = with_ghidra
+        self._cancelled = False
+
+    def request_cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        try:
+            from tools.install_rizin import install_rizin
+
+            res = install_rizin(
+                with_ghidra=self.with_ghidra,
+                save_config=True,
+                progress_cb=lambda s, d, t: self.progress.emit(str(s), int(d), int(t)),
+                cancel_check=lambda: self._cancelled,
+            )
+            self.finished_install.emit(res)
+        except Exception as exc:
+            self.failed.emit(str(exc))
 
 
 class SettingsDialog(QDialog):
@@ -43,9 +73,14 @@ class SettingsDialog(QDialog):
         ai_lay.addRow("Приватность:", self.local_only_chk)
 
         self.ai_prov_combo = QComboBox()
-        self.ai_prov_combo.addItems(["openai", "anthropic", "deepseek", "ollama"])
-        self.ai_prov_combo.setCurrentText(str(config.get("ai_provider", "openai")))
-        ai_lay.addRow("AI Provider:", self.ai_prov_combo)
+        self.ai_prov_combo.addItems(["offline", "openai", "anthropic", "deepseek", "ollama"])
+        saved_prov = str(config.get("ai_provider", "offline")).strip().lower()
+        if self.ai_prov_combo.findText(saved_prov) >= 0:
+            self.ai_prov_combo.setCurrentText(saved_prov)
+        else:
+            self.ai_prov_combo.setCurrentText("offline")
+        self.ai_prov_combo.setToolTip("offline — без AI (используется статический автоанализ); AI можно включить позже.")
+        ai_lay.addRow("Режим / AI Provider:", self.ai_prov_combo)
 
         self.ai_model_input = QLineEdit(str(config.get("ai_model", "gpt-4o-mini")))
         ai_lay.addRow("Model Name:", self.ai_model_input)
@@ -88,7 +123,18 @@ class SettingsDialog(QDialog):
         self.git_auto_commit_chk = QCheckBox("Авто-коммит в Git проекта (если Git включён в проекте)")
         self.git_auto_commit_chk.setChecked(bool(config.get("git_auto_commit", True)))
         ai_lay.addRow("Git проекта:", self.git_auto_commit_chk)
-        tabs.addTab(ai_tab, "AI & LLM")
+
+        self.analysis_verbosity_combo = QComboBox()
+        self.analysis_verbosity_combo.addItem("Компактный (только значимые SFR/идиомы)", "compact")
+        self.analysis_verbosity_combo.addItem("Подробный (плюс стек, SRAM, __zero_reg__, LPM)", "verbose")
+        av_idx = self.analysis_verbosity_combo.findData(str(config.get("analysis_verbosity", "compact")))
+        self.analysis_verbosity_combo.setCurrentIndex(av_idx if av_idx >= 0 else 0)
+        ai_lay.addRow("Комментарии автоанализа:", self.analysis_verbosity_combo)
+
+        self.analysis_subst_chk = QCheckBox("Подменять числовые адреса SFR/имена функций в overlay ASM")
+        self.analysis_subst_chk.setChecked(bool(config.get("analysis_substitute_operands", False)))
+        ai_lay.addRow("Просмотр ASM overlay:", self.analysis_subst_chk)
+        tabs.addTab(ai_tab, "Анализ и AI")
 
         # Вкладка 2: Тулчейн и пути
         tools_tab = QWidget()
@@ -133,10 +179,23 @@ class SettingsDialog(QDialog):
         self.rizin_path.setPlaceholderText("Автопоиск rizin / r2, если пусто")
         btn_browse_rz = QPushButton("Обзор...")
         btn_browse_rz.clicked.connect(lambda: self._browse_file(self.rizin_path, "rizin"))
+        btn_check_rz = QPushButton("Проверить")
+        btn_check_rz.clicked.connect(self._check_rizin_status)
+        self.btn_install_rz = QPushButton("Скачать + rz-ghidra")
+        self.btn_install_rz.setToolTip("Скачать официальную сборку Rizin + плагин rz-ghidra с github.com/rizinorg")
+        self.btn_install_rz.clicked.connect(self._install_rizin)
         h5 = QHBoxLayout()
-        h5.addWidget(self.rizin_path)
+        h5.addWidget(self.rizin_path, 1)
         h5.addWidget(btn_browse_rz)
+        h5.addWidget(btn_check_rz)
+        h5.addWidget(self.btn_install_rz)
         tools_lay.addRow("Путь к Rizin / r2:", h5)
+
+        self.lbl_rizin_status = QLabel("Нажмите «Проверить» для проверки Rizin и rz-ghidra")
+        self.lbl_rizin_status.setStyleSheet("font-size: 11px; color: #94A3B8;")
+        self.lbl_rizin_status.setWordWrap(True)
+        tools_lay.addRow("", self.lbl_rizin_status)
+        self._rz_worker = None
 
         self.ghidra_dir = QLineEdit(str(config.get("custom_ghidra_dir", "")))
         self.ghidra_dir.setPlaceholderText("Каталог Ghidra (или GHIDRA_INSTALL_DIR)")
@@ -217,6 +276,82 @@ class SettingsDialog(QDialog):
         btn_box.addWidget(cancel_btn)
         main_lay.addLayout(btn_box)
 
+    def _check_rizin_status(self) -> None:
+        custom = self.rizin_path.text().strip() or None
+        info = RizinBackend(custom_rizin_path=custom).get_version_info()
+        if info["installed"]:
+            gh = "OK (декомпилятор pdg)" if info["has_ghidra"] else "НЕ найден"
+            ver = info["version"] or "версия не определена"
+            self.lbl_rizin_status.setText(f"✓ Найден: {ver} | rz-ghidra: {gh}")
+            self.lbl_rizin_status.setStyleSheet("font-size: 11px; color: #4ADE80;")
+            if not custom and info["path"]:
+                self.rizin_path.setPlaceholderText(str(info["path"]))
+        else:
+            self.lbl_rizin_status.setText("✗ Rizin не найден. Нажмите «Скачать + rz-ghidra» или выполните: python tools/install_rizin.py")
+            self.lbl_rizin_status.setStyleSheet("font-size: 11px; color: #FBBF24;")
+
+    def _install_rizin(self) -> None:
+        if self._rz_worker is not None and self._rz_worker.isRunning():
+            return
+        warn_local = (
+            "\n\nВнимание: включён режим 'Только локально'. Подтвердите, что разрешаете "
+            "разовое скачивание официального релиза с github.com/rizinorg."
+            if self.local_only_chk.isChecked()
+            else ""
+        )
+        ans = QMessageBox.question(
+            self,
+            "Установка Rizin + rz-ghidra",
+            "Скачать официальный релиз Rizin + плагин rz-ghidra с github.com/rizinorg?\n"
+            "(На Windows это официальный архив Cutter с готовыми rizin.exe и core_ghidra.dll, ~134 МБ; "
+            "он сохранится в локальный каталог утилит IDE.)" + warn_local,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
+        prog = QProgressDialog("Подготовка загрузки Rizin + rz-ghidra...", "Отмена", 0, 100, self)
+        prog.setWindowTitle("Установка Rizin")
+        prog.setWindowModality(Qt.WindowModality.WindowModal)
+        prog.setMinimumDuration(0)
+        prog.setValue(0)
+        prog.show()
+
+        worker = _RizinInstallWorker(with_ghidra=True, parent=self)
+        prog.canceled.connect(worker.request_cancel)
+
+        def _on_prog(stage: str, done: int, total: int) -> None:
+            if stage == "download" and total > 0:
+                prog.setMaximum(100)
+                prog.setValue(min(100, int(done * 100 / total)))
+                prog.setLabelText(f"Скачивание: {done / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} МБ")
+            elif stage != "download":
+                prog.setMaximum(0)
+                prog.setLabelText(stage)
+
+        def _on_done(res: dict) -> None:
+            prog.close()
+            if res.get("path"):
+                self.rizin_path.setText(str(res["path"]))
+            self._check_rizin_status()
+            note = f"\n\n{res['note']}" if res.get("note") else ""
+            QMessageBox.information(
+                self,
+                "Rizin установлен",
+                f"Rizin успешно установлен:\n{res.get('path')}\n"
+                f"rz-ghidra: {'OK' if res.get('has_ghidra') else 'не найден'}{note}",
+            )
+
+        def _on_fail(err: str) -> None:
+            prog.close()
+            QMessageBox.warning(self, "Ошибка установки Rizin", err)
+
+        worker.progress.connect(_on_prog)
+        worker.finished_install.connect(_on_done)
+        worker.failed.connect(_on_fail)
+        worker.finished.connect(worker.deleteLater)
+        self._rz_worker = worker
+        worker.start()
+
     def _browse_dir(self, line_edit: QLineEdit):
         d = QFileDialog.getExistingDirectory(self, "Выберите папку")
         if d:
@@ -250,6 +385,8 @@ class SettingsDialog(QDialog):
             "agent_max_steps": int(self.agent_steps_spin.value()),
             "agent_review_before_apply": self.agent_review_chk.isChecked(),
             "git_auto_commit": self.git_auto_commit_chk.isChecked(),
+            "analysis_verbosity": self.analysis_verbosity_combo.currentData(),
+            "analysis_substitute_operands": self.analysis_subst_chk.isChecked(),
             "custom_toolchain_dir": self.toolchain_dir.text().strip(),
             "custom_avrdude_path": self.avrdude_path.text().strip(),
             "custom_simavr_path": self.simavr_path.text().strip(),

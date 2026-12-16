@@ -2,7 +2,7 @@
 Постоянная база анализа прошивки (AnalysisDB / IR) со слоями аннотаций и Undo/Redo.
 
 Приоритет слоёв (от высшего к низшему):
-    user > imported > ai > исходное имя / значение
+    user > imported > ai > auto > исходное имя / значение
 
 Внутренний AI-агент пишет строго в слой "ai" и никогда не перезаписывает
 ручную разметку пользователя ("user") или импортированные символы ("imported").
@@ -23,13 +23,14 @@ from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
-AnnotationLayer = Literal["user", "imported", "ai"]
+AnnotationLayer = Literal["user", "imported", "ai", "auto"]
 CommentKind = Literal["eol", "pre", "post", "function"]
+CommentVerbosity = Literal["compact", "verbose"]
 SymbolKind = Literal["function", "variable", "global", "label", "register"]
 FindingSeverity = Literal["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
 FindingStatus = Literal["open", "confirmed", "dismissed"]
 
-LAYER_PRIORITY: Tuple[AnnotationLayer, ...] = ("user", "imported", "ai")
+LAYER_PRIORITY: Tuple[AnnotationLayer, ...] = ("user", "imported", "ai", "auto")
 _LAYER_RANK: Dict[str, int] = {name: idx for idx, name in enumerate(LAYER_PRIORITY)}
 
 SCHEMA_VERSION = 1
@@ -124,6 +125,7 @@ class LayeredValue(BaseModel):
     updated_at: str = Field(default_factory=_utc_now_iso)
     confidence: Optional[float] = None
     rationale: str = ""
+    verbosity: CommentVerbosity = "compact"
 
 
 class FunctionRecord(BaseModel):
@@ -212,11 +214,21 @@ class TransactionRecord(BaseModel):
     ops: List[_MutationOp] = Field(default_factory=list)
 
 
-def _resolve_layers(layers: Dict[str, LayeredValue]) -> Tuple[Optional[LayeredValue], Optional[AnnotationLayer]]:
-    """Возвращает (победивший LayeredValue, слой) по приоритету user > imported > ai."""
+def _resolve_layers(
+    layers: Dict[str, LayeredValue],
+    *,
+    hidden_layers: Iterable[str] = (),
+    verbosity: Optional[CommentVerbosity] = None,
+) -> Tuple[Optional[LayeredValue], Optional[AnnotationLayer]]:
+    """Возвращает (победивший LayeredValue, слой) по приоритету user > imported > ai > auto."""
+    hidden = set(hidden_layers) if hidden_layers else set()
     for layer_name in LAYER_PRIORITY:
+        if layer_name in hidden:
+            continue
         lv = layers.get(layer_name)
         if lv is not None and lv.value != "":
+            if verbosity == "compact" and getattr(lv, "verbosity", "compact") == "verbose":
+                continue
             return lv, layer_name
     return None, None
 
@@ -260,6 +272,8 @@ class AnalysisDB:
         self.findings: Dict[str, FindingRecord] = {}      # key = finding.id
         self.data_types: Dict[str, DataTypeRecord] = {}   # key = type name
         self.regions: Dict[str, MemoryRegion] = {}        # key = region name
+        self.xrefs: Dict[str, List[Dict[str, Any]]] = {}  # key = target address_hex
+        self.bookmarks: List[str] = []                    # отсортированные address_hex
 
         self._undo_stack: List[TransactionRecord] = []
         self._redo_stack: List[TransactionRecord] = []
@@ -616,7 +630,12 @@ class AnalysisDB:
                 return fn
         return None
 
-    def resolve_function_name(self, address: int | str) -> Dict[str, Any]:
+    def resolve_function_name(
+        self,
+        address: int | str,
+        *,
+        hidden_layers: Iterable[str] = (),
+    ) -> Dict[str, Any]:
         _, addr_hex = normalize_address(address)
         fn = self.functions.get(addr_hex)
         orig = fn.original_name if fn else f"sub_{addr_hex[2:].lower()}"
@@ -629,7 +648,7 @@ class AnalysisDB:
                 "layer": "original",
                 "shadowed_ai": None,
             }
-        winner, w_layer = _resolve_layers(sym.layers)
+        winner, w_layer = _resolve_layers(sym.layers, hidden_layers=hidden_layers)
         ai_lv = sym.layers.get("ai")
         shadowed_ai = ai_lv.value if (ai_lv and w_layer != "ai" and ai_lv.value != (winner.value if winner else orig)) else None
         return {
@@ -640,11 +659,16 @@ class AnalysisDB:
             "shadowed_ai": shadowed_ai,
         }
 
-    def resolve_symbol(self, key: str) -> Optional[Dict[str, Any]]:
+    def resolve_symbol(
+        self,
+        key: str,
+        *,
+        hidden_layers: Iterable[str] = (),
+    ) -> Optional[Dict[str, Any]]:
         sym = self.symbols.get(key)
         if sym is None:
             return None
-        winner, w_layer = _resolve_layers(sym.layers)
+        winner, w_layer = _resolve_layers(sym.layers, hidden_layers=hidden_layers)
         ai_lv = sym.layers.get("ai")
         shadowed_ai = ai_lv.value if (ai_lv and w_layer != "ai" and winner and ai_lv.value != winner.value) else None
         return {
@@ -660,12 +684,19 @@ class AnalysisDB:
             "layers": {k: v.model_dump() for k, v in sym.layers.items()},
         }
 
-    def resolve_comment(self, address: int | str, kind: CommentKind = "eol") -> Optional[Dict[str, Any]]:
+    def resolve_comment(
+        self,
+        address: int | str,
+        kind: CommentKind = "eol",
+        *,
+        verbosity: Optional[CommentVerbosity] = None,
+        hidden_layers: Iterable[str] = (),
+    ) -> Optional[Dict[str, Any]]:
         _, addr_hex = normalize_address(address)
         entry = self.comments.get(f"{addr_hex}:{kind}")
         if entry is None:
             return None
-        winner, w_layer = _resolve_layers(entry.layers)
+        winner, w_layer = _resolve_layers(entry.layers, hidden_layers=hidden_layers, verbosity=verbosity)
         if winner is None:
             return None
         return {
@@ -673,6 +704,7 @@ class AnalysisDB:
             "kind": kind,
             "text": winner.value,
             "layer": w_layer,
+            "verbosity": getattr(winner, "verbosity", "compact"),
             "layers": {k: v.model_dump() for k, v in entry.layers.items()},
         }
 
@@ -818,10 +850,13 @@ class AnalysisDB:
         layer: AnnotationLayer = "user",
         author: str = "",
         rationale: str = "",
+        verbosity: CommentVerbosity = "compact",
     ) -> Dict[str, Any]:
         _validate_layer(layer)
         if kind not in ("eol", "pre", "post", "function"):
             raise ValueError(f"Недопустимый тип комментария: {kind!r}")
+        if verbosity not in ("compact", "verbose"):
+            raise ValueError(f"Недопустимый уровень подробности: {verbosity!r}")
         addr_int, addr_hex = normalize_address(address)
         cleaned = _sanitize_comment_text(text, multiline=(kind != "eol"))
         if not cleaned:
@@ -837,6 +872,7 @@ class AnalysisDB:
             layer=layer,
             author=author or layer,
             rationale=rationale,
+            verbosity=verbosity,
         )
         changed = self._mutate("comments", ckey, entry, f"Comment {addr_hex} ({kind}) [{layer}]", layer)
         resolved = self.resolve_comment(addr_hex, kind)
@@ -852,6 +888,25 @@ class AnalysisDB:
             "effective_layer": resolved["layer"],
             "shadowed_by": shadowed_by,
         }
+
+    def delete_comment(
+        self,
+        address: int | str,
+        *,
+        kind: CommentKind = "eol",
+        layer: AnnotationLayer = "user",
+    ) -> bool:
+        """Удаляет комментарий указанного слоя на адресе (если слоёв не осталось — удаляет запись)."""
+        _validate_layer(layer)
+        _, addr_hex = normalize_address(address)
+        ckey = f"{addr_hex}:{kind}"
+        existing = self.comments.get(ckey)
+        if existing is None or layer not in existing.layers:
+            return False
+        updated = existing.model_copy(deep=True)
+        updated.layers.pop(layer, None)
+        new_obj = updated if updated.layers else None
+        return self._mutate("comments", ckey, new_obj, f"Delete comment {addr_hex} ({kind}) [{layer}]", layer)
 
     def set_function_summary(
         self,
@@ -978,18 +1033,103 @@ class AnalysisDB:
             "shadowed_by": w_layer if w_layer != layer else None,
         }
 
+    def clear_layer(self, layer: AnnotationLayer) -> int:
+        """Удаляет все записи указанного слоя (удобно для чистого перезапуска 'auto')."""
+        _validate_layer(layer)
+        removed = 0
+        with self.transaction(f"Clear layer [{layer}]", layer=layer):
+            for key in list(self.symbols.keys()):
+                sym = self.symbols[key]
+                if layer in sym.layers:
+                    updated = sym.model_copy(deep=True)
+                    updated.layers.pop(layer, None)
+                    self._mutate("symbols", key, updated if updated.layers else None, f"Clear symbol {key}", layer)
+                    removed += 1
+            for key in list(self.comments.keys()):
+                cmt = self.comments[key]
+                if layer in cmt.layers:
+                    updated = cmt.model_copy(deep=True)
+                    updated.layers.pop(layer, None)
+                    self._mutate("comments", key, updated if updated.layers else None, f"Clear comment {key}", layer)
+                    removed += 1
+            for key in list(self.functions.keys()):
+                fn = self.functions[key]
+                if layer in fn.summary_layers or layer in fn.prototype_layers:
+                    updated = fn.model_copy(deep=True)
+                    updated.summary_layers.pop(layer, None)
+                    updated.prototype_layers.pop(layer, None)
+                    self._mutate("functions", key, updated, f"Clear function meta {key}", layer)
+                    removed += 1
+            for key in list(self.findings.keys()):
+                fnd = self.findings[key]
+                if fnd.layer == layer:
+                    self._mutate("findings", key, None, f"Clear finding {key}", layer)
+                    removed += 1
+        return removed
+
+    def set_xrefs(self, xrefs_map: Dict[str, List[Dict[str, Any]]]) -> None:
+        """Заменяет карту перекрёстных ссылок (target_addr_hex -> список ссылок)."""
+        cleaned: Dict[str, List[Dict[str, Any]]] = {}
+        for k, items in (xrefs_map or {}).items():
+            try:
+                _, norm_k = normalize_address(k)
+            except Exception:
+                norm_k = str(k)
+            if items:
+                cleaned[norm_k] = [dict(it) for it in items]
+        self.xrefs = cleaned
+
+    def get_xrefs(self, address: int | str) -> List[Dict[str, Any]]:
+        """Возвращает входящие перекрёстные ссылки на указанный адрес."""
+        try:
+            _, norm_k = normalize_address(address)
+        except Exception:
+            norm_k = str(address)
+        return [dict(it) for it in self.xrefs.get(norm_k, [])]
+
+    def toggle_bookmark(self, address: int | str) -> bool:
+        """Переключает закладку на адресе. Возвращает True, если закладка добавлена."""
+        _, addr_hex = normalize_address(address)
+        if addr_hex in self.bookmarks:
+            self.bookmarks = [b for b in self.bookmarks if b != addr_hex]
+            return False
+        self.bookmarks = sorted(set(self.bookmarks) | {addr_hex})
+        return True
+
+    def has_bookmark(self, address: int | str) -> bool:
+        try:
+            _, addr_hex = normalize_address(address)
+        except Exception:
+            return False
+        return addr_hex in self.bookmarks
+
+    def list_bookmarks(self) -> List[str]:
+        return list(self.bookmarks)
+
     def promote_symbol(
         self,
         symbol_key: str,
-        from_layer: AnnotationLayer = "ai",
+        from_layer: Optional[AnnotationLayer] = None,
         to_layer: AnnotationLayer = "user",
     ) -> Dict[str, Any]:
-        """Подтверждает предложение из слоя `from_layer` (например, `ai`), копируя его в `to_layer` (`user`)."""
-        _validate_layer(from_layer)
+        """Подтверждает предложение из слоя `from_layer` (по умолчанию первый из ai/auto/imported), копируя в `to_layer`."""
         _validate_layer(to_layer)
         sym = self.symbols.get(symbol_key)
-        if sym is None or from_layer not in sym.layers:
-            raise KeyError(f"В символе {symbol_key!r} отсутствует слой {from_layer!r}.")
+        if sym is None:
+            raise KeyError(f"Символ {symbol_key!r} не найден.")
+        if from_layer is None:
+            chosen: Optional[AnnotationLayer] = None
+            for cand in ("ai", "auto", "imported"):
+                if cand in sym.layers and cand != to_layer:
+                    chosen = cand  # type: ignore[assignment]
+                    break
+            if chosen is None:
+                raise KeyError(f"В символе {symbol_key!r} нет слоя ai/auto/imported для подтверждения.")
+            from_layer = chosen
+        else:
+            _validate_layer(from_layer)
+            if from_layer not in sym.layers:
+                raise KeyError(f"В символе {symbol_key!r} отсутствует слой {from_layer!r}.")
         src = sym.layers[from_layer]
         updated = sym.model_copy(deep=True)
         updated.layers[to_layer] = LayeredValue(
@@ -1006,18 +1146,106 @@ class AnalysisDB:
     # Безопасное наложение аннотаций на ASM-листинг
     # ------------------------------------------------------------------
 
-    def render_annotated_asm(self, raw_asm: str) -> str:
+    def render_annotated_asm(
+        self,
+        raw_asm: str,
+        *,
+        verbosity: CommentVerbosity = "compact",
+        substitute_operands: bool = False,
+        hidden_layers: Iterable[str] = (),
+        io_register_map: Optional[Dict[int, str]] = None,
+        mem_register_map: Optional[Dict[int, str]] = None,
+    ) -> str:
         """
         Возвращает отображаемый ASM с добавленными комментариями и заголовками функций
-        из активных слоёв (`user > imported > ai`). Исходные мнемоники и метки не
-        изменяются — вывод остаётся валидным для чтения и не портит `firmware.asm`.
+        из активных слоёв (`user > imported > ai > auto`).
+        При `substitute_operands=True` визуально заменяет числовые адреса SFR/SRAM и
+        метки `sub_XXXX` в операндах на их имена (исходный `firmware.asm` не изменяется).
         """
         if not raw_asm:
             return ""
+        hidden = set(hidden_layers) if hidden_layers else set()
         # Быстрые индексы по исходному имени функции и адресу
         name_to_fn: Dict[str, FunctionRecord] = {
             fn.original_name: fn for fn in self.functions.values()
         }
+        func_rename_map: Dict[str, str] = {}
+        mem_sym_map: Dict[int, str] = dict(mem_register_map or {})
+        io_map: Dict[int, str] = dict(io_register_map or {})
+        if substitute_operands:
+            for fn in self.functions.values():
+                rn = self.resolve_function_name(fn.address_hex, hidden_layers=hidden)
+                if rn["name"] and rn["name"] != fn.original_name:
+                    func_rename_map[fn.original_name] = rn["name"]
+            for key, sym in self.symbols.items():
+                if sym.kind not in ("global", "variable", "register") or not sym.address_hex:
+                    continue
+                res_s = self.resolve_symbol(key, hidden_layers=hidden)
+                if not res_s or not res_s["name"] or res_s["name"] == sym.original_name:
+                    continue
+                try:
+                    a_int, _ = normalize_address(sym.address_hex)
+                except Exception:
+                    continue
+                # Имена пользовательских/автопеременных в SRAM не перезаписывают регистры SFR
+                mem_sym_map.setdefault(a_int, res_s["name"])
+
+        def _apply_operand_subst(line_text: str) -> str:
+            if not substitute_operands:
+                return line_text
+            if ";" in line_text:
+                code_part, tail = line_text.split(";", 1)
+                tail = ";" + tail
+            else:
+                code_part, tail = line_text, ""
+            m_ins = re.match(r"^(\s*)([A-Za-z][A-Za-z0-9]*)(\s+)(.+?)(\s*)$", code_part)
+            if not m_ins:
+                return line_text
+            indent, mnem, sp, ops, trail = m_ins.groups()
+            ml = mnem.lower()
+            new_ops = ops
+            if ml in ("in", "out", "sbi", "cbi", "sbic", "sbis") and io_map:
+                parts = [p.strip() for p in ops.split(",")]
+                if ml == "in" and len(parts) == 2:
+                    m_num = re.fullmatch(r"0x([0-9a-fA-F]+)|([0-9]+)", parts[1])
+                    if m_num:
+                        v = int(m_num.group(1), 16) if m_num.group(1) else int(m_num.group(2))
+                        if v in io_map:
+                            parts[1] = io_map[v]
+                            new_ops = ", ".join(parts)
+                elif ml in ("out", "sbi", "cbi", "sbic", "sbis") and len(parts) == 2:
+                    m_num = re.fullmatch(r"0x([0-9a-fA-F]+)|([0-9]+)", parts[0])
+                    if m_num:
+                        v = int(m_num.group(1), 16) if m_num.group(1) else int(m_num.group(2))
+                        if v in io_map:
+                            parts[0] = io_map[v]
+                            new_ops = ", ".join(parts)
+            elif ml in ("lds", "sts") and mem_sym_map:
+                parts = [p.strip() for p in ops.split(",")]
+                if ml == "lds" and len(parts) == 2:
+                    m_num = re.fullmatch(r"0x([0-9a-fA-F]+)|([0-9]+)", parts[1])
+                    if m_num:
+                        v = int(m_num.group(1), 16) if m_num.group(1) else int(m_num.group(2))
+                        if v in mem_sym_map:
+                            parts[1] = mem_sym_map[v]
+                            new_ops = ", ".join(parts)
+                elif ml == "sts" and len(parts) == 2:
+                    m_num = re.fullmatch(r"0x([0-9a-fA-F]+)|([0-9]+)", parts[0])
+                    if m_num:
+                        v = int(m_num.group(1), 16) if m_num.group(1) else int(m_num.group(2))
+                        if v in mem_sym_map:
+                            parts[0] = mem_sym_map[v]
+                            new_ops = ", ".join(parts)
+            elif func_rename_map and (ml in ("call", "rcall", "jmp", "rjmp") or (ml.startswith("br") and ml != "break")):
+                new_ops = re.sub(
+                    r"\b([A-Za-z_][A-Za-z0-9_]*)\b",
+                    lambda m: func_rename_map.get(m.group(1), m.group(1)),
+                    ops,
+                )
+            if new_ops == ops:
+                return line_text
+            return f"{indent}{mnem}{sp}{new_ops}{trail}{tail}"
+
         out_lines: List[str] = []
         for line in raw_asm.splitlines():
             m_lbl = _LABEL_LINE_RE.match(line.strip())
@@ -1025,10 +1253,10 @@ class AnalysisDB:
                 lbl = m_lbl.group(1)
                 fn = name_to_fn.get(lbl)
                 if fn is not None:
-                    res_name = self.resolve_function_name(fn.address_hex)
-                    w_sum, sum_layer = _resolve_layers(fn.summary_layers)
-                    w_proto, _ = _resolve_layers(fn.prototype_layers)
-                    fn_cmt = self.resolve_comment(fn.address_hex, "function")
+                    res_name = self.resolve_function_name(fn.address_hex, hidden_layers=hidden)
+                    w_sum, sum_layer = _resolve_layers(fn.summary_layers, hidden_layers=hidden)
+                    w_proto, _ = _resolve_layers(fn.prototype_layers, hidden_layers=hidden)
+                    fn_cmt = self.resolve_comment(fn.address_hex, "function", verbosity=verbosity, hidden_layers=hidden)
                     banner: List[str] = []
                     if res_name["name"] != fn.original_name:
                         tag = res_name["layer"].upper()
@@ -1048,6 +1276,9 @@ class AnalysisDB:
                     if banner:
                         out_lines.append("; ------------------------------------------------------------------")
                         out_lines.extend(banner)
+                    if substitute_operands and res_name["name"] != fn.original_name:
+                        out_lines.append(f"{res_name['name']}:  ; orig: {fn.original_name}")
+                        continue
                 out_lines.append(line)
                 continue
 
@@ -1055,25 +1286,26 @@ class AnalysisDB:
             if m_addr:
                 addr_int = int(m_addr.group(1), 16)
                 _, addr_hex = normalize_address(addr_int)
-                pre = self.resolve_comment(addr_hex, "pre")
-                eol = self.resolve_comment(addr_hex, "eol")
-                post = self.resolve_comment(addr_hex, "post")
+                pre = self.resolve_comment(addr_hex, "pre", verbosity=verbosity, hidden_layers=hidden)
+                eol = self.resolve_comment(addr_hex, "eol", verbosity=verbosity, hidden_layers=hidden)
+                post = self.resolve_comment(addr_hex, "post", verbosity=verbosity, hidden_layers=hidden)
+                disp_line = _apply_operand_subst(line)
                 if pre:
                     tag = str(pre["layer"]).upper()
                     for pl in str(pre["text"]).splitlines():
                         out_lines.append(f"    ; [{tag}] {pl}")
                 if eol:
                     tag = str(eol["layer"]).upper()
-                    out_lines.append(f"{line}  ; [{tag}] {eol['text']}")
+                    out_lines.append(f"{disp_line}  ; [{tag}] {eol['text']}")
                 else:
-                    out_lines.append(line)
+                    out_lines.append(disp_line)
                 if post:
                     tag = str(post["layer"]).upper()
                     for pl in str(post["text"]).splitlines():
                         out_lines.append(f"    ; [{tag}] {pl}")
                 continue
 
-            out_lines.append(line)
+            out_lines.append(_apply_operand_subst(line))
 
         return "\n".join(out_lines) + ("\n" if raw_asm.endswith("\n") else "")
 
@@ -1134,6 +1366,8 @@ class AnalysisDB:
             "findings": {k: v.model_dump() for k, v in self.findings.items()},
             "data_types": {k: v.model_dump() for k, v in self.data_types.items()},
             "regions": {k: v.model_dump() for k, v in self.regions.items()},
+            "xrefs": copy.deepcopy(self.xrefs),
+            "bookmarks": list(self.bookmarks),
             "undo_stack": [tx.model_dump() for tx in self._undo_stack],
             "redo_stack": [tx.model_dump() for tx in self._redo_stack],
         }
@@ -1159,6 +1393,10 @@ class AnalysisDB:
             db.data_types[str(k)] = DataTypeRecord.model_validate(v)
         for k, v in (data.get("regions") or {}).items():
             db.regions[str(k)] = MemoryRegion.model_validate(v)
+        if isinstance(data.get("xrefs"), dict):
+            db.set_xrefs(data["xrefs"])
+        if isinstance(data.get("bookmarks"), list):
+            db.bookmarks = [str(b) for b in data["bookmarks"] if b]
         db._undo_stack = [TransactionRecord.model_validate(t) for t in (data.get("undo_stack") or [])]
         db._redo_stack = [TransactionRecord.model_validate(t) for t in (data.get("redo_stack") or [])]
         return db

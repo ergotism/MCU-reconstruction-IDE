@@ -1,10 +1,11 @@
-"""Постоянная база анализа прошивок (IR), слои аннотаций и чанкинг больших листингов."""
+"""Постоянная база анализа прошивок (IR), слои аннотаций, статический анализ и чанкинг."""
 
 from core.analysis.analysis_db import (
     LAYER_PRIORITY,
     AnalysisDB,
     AnnotationLayer,
     CommentEntry,
+    CommentVerbosity,
     DataTypeRecord,
     FindingRecord,
     FunctionRecord,
@@ -14,31 +15,62 @@ from core.analysis.analysis_db import (
     is_valid_identifier,
     normalize_address,
 )
+from core.analysis.avr_hardware_defs import HardwareDefs, RegisterInfo, get_hardware_defs
 from core.analysis.binary_inspector import (
     BinaryInspector,
     EntropyBlock,
     ExtractedString,
     shannon_entropy,
 )
+from core.analysis.c_skeleton import generate_c_skeleton
 from core.analysis.chunker import CodeChunk, chunk_asm_by_functions, chunk_text
+from core.analysis.code_tools import (
+    extract_asm_label,
+    extract_asm_line_address,
+    extract_cpp_outline,
+    find_asm_symbol_line,
+    find_cpp_definition,
+)
+from core.analysis.static_analyzer import (
+    AnalysisCancelled,
+    AnalysisContext,
+    AnalysisPass,
+    StaticAnalysisPipeline,
+    StaticAnalysisReport,
+)
 
 __all__ = [
     "LAYER_PRIORITY",
+    "AnalysisCancelled",
+    "AnalysisContext",
     "AnalysisDB",
+    "AnalysisPass",
     "AnnotationLayer",
     "BinaryInspector",
     "CodeChunk",
     "CommentEntry",
+    "CommentVerbosity",
     "DataTypeRecord",
     "EntropyBlock",
     "ExtractedString",
     "FindingRecord",
     "FunctionRecord",
+    "HardwareDefs",
     "LayeredValue",
     "MemoryRegion",
+    "RegisterInfo",
+    "StaticAnalysisPipeline",
+    "StaticAnalysisReport",
     "SymbolAnnotation",
     "chunk_asm_by_functions",
     "chunk_text",
+    "extract_asm_label",
+    "extract_asm_line_address",
+    "extract_cpp_outline",
+    "find_asm_symbol_line",
+    "find_cpp_definition",
+    "generate_c_skeleton",
+    "get_hardware_defs",
     "is_valid_identifier",
     "normalize_address",
     "shannon_entropy",

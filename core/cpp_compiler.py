@@ -198,3 +198,79 @@ class CppCompiler:
                 return {"success": False, "stage": "objcopy", "error": res_copy.stderr.strip()}
 
         return {"success": True, "hex_path": output_hex}
+
+    def check_syntax(
+        self,
+        cpp_code: str,
+        mcu_type: str = "atmega328p",
+        f_cpu: int | None = None,
+    ) -> dict:
+        """Быстрая проверка синтаксиса и предупреждений через avr-g++ -fsyntax-only."""
+        safety_err = check_cpp_safety(cpp_code)
+        if safety_err:
+            return {"success": False, "stage": "security_check", "error": safety_err, "diagnostics": []}
+
+        if not self.check_tools():
+            return {
+                "success": False,
+                "stage": "tools",
+                "error": "avr-gcc / avr-g++ не найден в системе.",
+                "diagnostics": [],
+            }
+
+        compiler = self.gpp_path or self.gcc_path
+        profile = MCU_PROFILES.get(mcu_type, {})
+        gcc_mcu_name = profile.get("gcc_mcu", mcu_type)
+        effective_f_cpu = int(profile.get("f_cpu", 16_000_000) if f_cpu is None else f_cpu)
+        if effective_f_cpu <= 0:
+            return {"success": False, "stage": "config", "error": f"Некорректная F_CPU: {effective_f_cpu}.", "diagnostics": []}
+
+        flags = 0x08000000 if sys.platform == "win32" else 0
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            src_file = Path(tmp_dir) / "reconstructed.cpp"
+            src_file.write_text(cpp_code, encoding="utf-8")
+            cmd = [
+                str(compiler),
+                "-fsyntax-only",
+                f"-mmcu={gcc_mcu_name}",
+                f"-DF_CPU={effective_f_cpu}UL",
+                "-Wall",
+                "-Wextra",
+                "-std=c++14",
+                str(src_file),
+            ]
+            try:
+                res = subprocess.run(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    errors="replace",
+                    creationflags=flags,
+                    timeout=_COMPILE_TIMEOUT_SEC,
+                )
+            except subprocess.TimeoutExpired:
+                return {"success": False, "stage": "syntax", "error": "Таймаут проверки синтаксиса.", "diagnostics": []}
+            except OSError as exc:
+                return {"success": False, "stage": "syntax", "error": str(exc), "diagnostics": []}
+
+        raw_err = (res.stderr or "").strip()
+        diag_lines: list[dict] = []
+        pat = re.compile(r"reconstructed\.cpp:(\d+):(\d+):\s*(warning|error|fatal error|note):\s*(.*)")
+        for ln in raw_err.splitlines():
+            m = pat.search(ln)
+            if m:
+                diag_lines.append({
+                    "line": int(m.group(1)),
+                    "column": int(m.group(2)),
+                    "severity": m.group(3),
+                    "message": m.group(4).strip(),
+                })
+        return {
+            "success": res.returncode == 0,
+            "stage": "syntax",
+            "output": raw_err,
+            "diagnostics": diag_lines,
+            "warnings": sum(1 for d in diag_lines if d["severity"] == "warning"),
+            "errors": sum(1 for d in diag_lines if "error" in d["severity"]),
+        }

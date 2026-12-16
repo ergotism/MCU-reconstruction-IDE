@@ -26,3 +26,4 @@ test_report.txt
 .mypy_cache/
 .ruff_cache/
 .coverage
+tools/rizin/

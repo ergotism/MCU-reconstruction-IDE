@@ -26,9 +26,30 @@ from core.backends._common import (
     win_creation_flags,
 )
 from core.backends.base_backend import BaseBackend
+from core.config_manager import get_default_tools_dir
 from core.mcu_profiles import get_mcu_profile
 
 _MAX_DISASM_INSNS = 25_000
+
+
+def _iter_rizin_candidates(base_dir: Path) -> List[Path]:
+    """Ищет исполняемые файлы rizin / r2 в каталоге, bin/ и вложенных папках Cutter-*/rizin-*."""
+    names = ("rizin.exe", "rizin", "r2.exe", "r2") if os.name == "nt" else ("rizin", "r2", "rizin.exe", "r2.exe")
+    out: List[Path] = []
+    if not base_dir.is_dir():
+        return out
+    for sub in (base_dir, base_dir / "bin"):
+        for nm in names:
+            out.append(sub / nm)
+    try:
+        for child in sorted(base_dir.iterdir()):
+            if child.is_dir() and child.name.lower().startswith(("rizin", "cutter")):
+                for sub in (child, child / "bin"):
+                    for nm in names:
+                        out.append(sub / nm)
+    except OSError:
+        pass
+    return out
 
 
 def _find_rizin_binary(custom_path: Optional[Union[str, Path]] = None) -> Optional[Path]:
@@ -36,15 +57,19 @@ def _find_rizin_binary(custom_path: Optional[Union[str, Path]] = None) -> Option
         p = Path(custom_path).expanduser()
         if p.is_file() and (os.name == "nt" or os.access(p, os.X_OK)):
             return p.resolve()
-        if p.is_dir():
-            for name in ("rizin", "rizin.exe", "r2", "r2.exe"):
-                cand = p / name
-                if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
-                    return cand.resolve()
+        for cand in _iter_rizin_candidates(p):
+            if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
+                return cand.resolve()
     for name in ("rizin", "r2"):
         found = shutil.which(name)
         if found:
             return Path(found).resolve()
+    # Локально скачанные утилиты (tools/install_rizin.py)
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    for base in (get_default_tools_dir() / "rizin", repo_root / "tools" / "rizin"):
+        for cand in _iter_rizin_candidates(base):
+            if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
+                return cand.resolve()
     return None
 
 
@@ -68,6 +93,109 @@ class RizinBackend(BaseBackend):
         if _find_rizin_binary(self.custom_rizin_path) is not None:
             return True, []
         return False, ["rizin (или radare2 r2)"]
+
+    def get_version_info(self) -> Dict[str, Any]:
+        """Возвращает сведения о найденном Rizin и наличии плагина rz-ghidra."""
+        exe = _find_rizin_binary(self.custom_rizin_path)
+        if exe is None:
+            return {"installed": False, "path": None, "version": "", "has_ghidra": False}
+        version = ""
+        has_ghidra = False
+        try:
+            pv = subprocess.run(
+                [str(exe), "-v"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                creationflags=win_creation_flags(),
+                timeout=8,
+            )
+            txt = (pv.stdout or pv.stderr or "").strip()
+            version = next((ln.strip() for ln in txt.splitlines() if ln.strip()), "")[:120]
+        except Exception:
+            pass
+        try:
+            # Проверяем список core-плагинов (Lc)
+            pl = subprocess.run(
+                [str(exe), "-N", "-q", "-e", "scr.color=0", "-c", "Lc", "-"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                creationflags=win_creation_flags(),
+                timeout=10,
+            )
+            has_ghidra = "ghidra" in (pl.stdout or "").lower()
+        except Exception:
+            pass
+        if not has_ghidra:
+            # Дополнительная проверка наличия core_ghidra.dll/.so рядом с rizin.exe
+            root_dir = exe.parent.parent if exe.parent.name.lower() == "bin" else exe.parent
+            for pat in ("core_ghidra.dll", "core_ghidra.so", "core_ghidra.dylib"):
+                if any(root_dir.glob(f"lib/**/plugins/{pat}")):
+                    has_ghidra = True
+                    break
+        return {"installed": True, "path": str(exe), "version": version, "has_ghidra": has_ghidra}
+
+    def decompile_function(
+        self,
+        input_firmware: Union[str, Path],
+        address: int,
+        mcu_type: str = "atmega328p",
+    ) -> Dict[str, Any]:
+        """Декомпилирует функцию по адресу через Rizin + плагин rz-ghidra (`pdg`)."""
+        info = self.get_version_info()
+        if not info["installed"]:
+            return {
+                "success": False,
+                "error": "Rizin не найден. Установите его через Настройки → Тулчейн или `python tools/install_rizin.py`.",
+            }
+        if not info["has_ghidra"]:
+            return {
+                "success": False,
+                "error": "Плагин rz-ghidra не найден в установленном Rizin. Установите сборку с --with-ghidra.",
+            }
+        prof = get_mcu_profile(mcu_type)
+        if not prof:
+            return {"success": False, "error": f"Неизвестный профиль МК: {mcu_type}"}
+
+        rz_arch, rz_bits = prof.get("rizin_arch", (prof.get("architecture", "arm"), 32))
+        rz_cpu = prof.get("rizin_cpu")
+        big_endian = prof.get("endianness") == "big"
+        loaded = load_firmware_segments(Path(input_firmware), default_base_addr=int(prof.get("default_base_addr", 0)))
+        if not loaded:
+            return {"success": False, "error": "Файл прошивки пуст."}
+
+        target_addr = max(0, int(address))
+        # Выбираем сегмент, содержащий адрес (или первый)
+        chosen = loaded[0]
+        for seg in loaded:
+            if seg[1] <= target_addr < seg[1] + len(seg[2]):
+                chosen = seg
+                break
+
+        with tempfile.TemporaryDirectory(prefix="rz_decomp_") as td:
+            bin_file = Path(td) / "seg.bin"
+            bin_file.write_bytes(chosen[2])
+            try:
+                out = self._run_rizin_cmd(
+                    Path(info["path"]),
+                    bin_file,
+                    arch=rz_arch,
+                    bits=int(rz_bits),
+                    base_addr=int(chosen[1]),
+                    big_endian=big_endian,
+                    cpu=rz_cpu,
+                    commands=f"aa; s 0x{target_addr:x}; af; pdg",
+                )
+            except Exception as exc:
+                return {"success": False, "error": str(exc)}
+
+        code = (out or "").strip()
+        if not code:
+            return {"success": False, "error": f"rz-ghidra не вернул псевдо-C для адреса 0x{target_addr:04X}."}
+        return {"success": True, "address": target_addr, "code": code, "version": info["version"]}
 
     def _run_rizin_cmd(
         self,
