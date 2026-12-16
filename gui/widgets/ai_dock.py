@@ -18,15 +18,18 @@ from PySide6.QtWidgets import (
     QProgressBar, QPushButton, QTabWidget, QTextEdit,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
+from core.config_manager import config
 from core.i18n import tr
 from gui.theme_manager import get_editor_palette
+from gui.widgets.git_widget import GitWidget
 
 
 class AIDockWidget(QWidget):
-    """Панель аудита, интерактивного внутреннего AI-агента и слоёв символов."""
+    """Панель аудита, интерактивного внутреннего AI-агента, слоёв символов и Git."""
 
     run_agent_requested = Signal(str, bool)   # (goal, read_only)
     stop_agent_requested = Signal()
+    clear_agent_requested = Signal()
     undo_requested = Signal()
     redo_requested = Signal()
     promote_symbol_requested = Signal(str)    # symbol_key
@@ -92,6 +95,7 @@ class AIDockWidget(QWidget):
         for label, prompt in (
             ("Аннотировать", "Проанализируй и проаннотируй основные функции: задай понятные имена, описания и комментарии."),
             ("Баги", "Найди потенциальные баги, гонки ISR, отсутствующий volatile и переполнения, добавь находки."),
+            ("Строки", "Изучи строки прошивки через list_strings и объясни, на какие протоколы, версии или режимы они указывают."),
             ("Обзор", "Сделай краткий обзор архитектуры и точек входа прошивки."),
         ):
             btn = QPushButton(label)
@@ -105,8 +109,19 @@ class AIDockWidget(QWidget):
         self.agent_log.setPlaceholderText("Журнал вызовов инструментов и ответов внутреннего AI-агента...")
         agent_lay.addWidget(self.agent_log, 1)
 
+        opts_row = QHBoxLayout()
         self.agent_read_only_chk = QCheckBox(tr("agent_read_only"))
-        agent_lay.addWidget(self.agent_read_only_chk)
+        self.agent_review_chk = QCheckBox(tr("agent_review_chk"))
+        self.agent_review_chk.setChecked(bool(config.get("agent_review_before_apply", True)))
+        self.agent_review_chk.setToolTip("Показать диалог «Было → Стало» перед применением правок агента.")
+        self.btn_agent_clear = QPushButton(tr("agent_clear_chat"))
+        self.btn_agent_clear.setStyleSheet("padding: 2px 6px; font-size: 11px;")
+        self.btn_agent_clear.clicked.connect(self._emit_clear_agent)
+        opts_row.addWidget(self.agent_read_only_chk)
+        opts_row.addWidget(self.agent_review_chk)
+        opts_row.addStretch()
+        opts_row.addWidget(self.btn_agent_clear)
+        agent_lay.addLayout(opts_row)
 
         input_row = QHBoxLayout()
         self.agent_input = QLineEdit()
@@ -164,6 +179,10 @@ class AIDockWidget(QWidget):
 
         self.tabs.addTab(sym_tab, tr("ai_tab_symbols"))
 
+        # --- Вкладка 4: Git проекта ---
+        self.git_widget = GitWidget(self)
+        self.tabs.addTab(self.git_widget, tr("ai_tab_git"))
+
         self.apply_theme(theme_name)
 
     def _emit_run_agent(self) -> None:
@@ -171,6 +190,16 @@ class AIDockWidget(QWidget):
         if not goal:
             return
         self.run_agent_requested.emit(goal, self.agent_read_only_chk.isChecked())
+
+    def _emit_clear_agent(self) -> None:
+        self.clear_agent_chat()
+        self.clear_agent_requested.emit()
+
+    def clear_agent_chat(self) -> None:
+        self.agent_log.clear()
+
+    def review_before_apply(self) -> bool:
+        return self.agent_review_chk.isChecked()
 
     def _emit_promote(self) -> None:
         item = self.symbols_tree.currentItem()
@@ -183,6 +212,9 @@ class AIDockWidget(QWidget):
     def set_agent_busy(self, busy: bool) -> None:
         self.btn_agent_run.setEnabled(not busy)
         self.agent_input.setEnabled(not busy)
+        self.btn_agent_clear.setEnabled(not busy)
+        self.agent_read_only_chk.setEnabled(not busy)
+        self.agent_review_chk.setEnabled(not busy)
         self.btn_agent_stop.setEnabled(busy)
 
     def append_agent_log(self, text: str) -> None:
@@ -223,11 +255,14 @@ class AIDockWidget(QWidget):
         self.tabs.setTabText(0, tr("ai_tab_audit"))
         self.tabs.setTabText(1, tr("ai_tab_agent"))
         self.tabs.setTabText(2, tr("ai_tab_symbols"))
+        self.tabs.setTabText(3, tr("ai_tab_git"))
         self.v1_group.setTitle(tr("v1_title"))
         self.v2_group.setTitle(tr("v2_title"))
         self.bugs_group.setTitle(tr("bugs_title"))
         self.notes_group.setTitle(tr("notes_title"))
         self.agent_read_only_chk.setText(tr("agent_read_only"))
+        self.agent_review_chk.setText(tr("agent_review_chk"))
+        self.btn_agent_clear.setText(tr("agent_clear_chat"))
         self.agent_input.setPlaceholderText(tr("agent_placeholder"))
         self.btn_agent_run.setText(tr("agent_run"))
         self.btn_agent_stop.setText(tr("agent_stop"))

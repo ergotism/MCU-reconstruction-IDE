@@ -25,6 +25,7 @@ from core.ai.prompts import (
     SYSTEM_PROMPT_CPP_RECONSTRUCTOR,
     USER_PROMPT_ANNOTATE_TEMPLATE,
     USER_PROMPT_CPP_SYNTHESIS_TEMPLATE,
+    get_arch_cpp_guidelines,
 )
 from core.mcu_profiles import MCU_PROFILES
 
@@ -440,10 +441,80 @@ class AIOrchestrator:
 
         return validated.model_dump()
 
+    @staticmethod
+    def _compact_annotated_entry(entry: dict[str, Any], max_asm_chars: int = 8000) -> dict[str, Any]:
+        """Возвращает копию записи функции с безопасно усечённым `annotated_asm`."""
+        cloned = dict(entry)
+        analysis = entry.get("analysis")
+        if isinstance(analysis, dict):
+            ac = dict(analysis)
+            asm = ac.get("annotated_asm")
+            if isinstance(asm, str) and len(asm) > max_asm_chars:
+                ac["annotated_asm"] = asm[:max_asm_chars] + "\n; ... [truncated for context budget]"
+            cloned["analysis"] = ac
+        return cloned
+
+    @staticmethod
+    def _merge_cpp_chunks(chunk_results: list[dict[str, Any]]) -> dict[str, Any]:
+        """Склеивает результаты синтеза C/C++ из нескольких батчей с дедупликацией #include."""
+        includes: list[str] = []
+        seen_inc: set[str] = set()
+        body_parts: list[str] = []
+        globals_out: list[dict[str, Any]] = []
+        seen_globals: set[tuple[str, str]] = set()
+        periphs_out: list[str] = []
+        seen_periphs: set[str] = set()
+        notes_parts: list[str] = []
+
+        total = len(chunk_results)
+        for idx, res in enumerate(chunk_results, start=1):
+            code = str(res.get("c_code") or "")
+            non_inc_lines: list[str] = []
+            for line in code.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("#include"):
+                    if stripped not in seen_inc:
+                        seen_inc.add(stripped)
+                        includes.append(stripped)
+                else:
+                    non_inc_lines.append(line)
+            body = "\n".join(non_inc_lines).strip()
+            if body:
+                body_parts.append(f"// ===== Module chunk {idx}/{total} =====\n{body}")
+
+            for g in res.get("global_variables") or []:
+                if isinstance(g, dict):
+                    gkey = (str(g.get("name", "")), str(g.get("address_or_reg", "")))
+                    if gkey not in seen_globals:
+                        seen_globals.add(gkey)
+                        globals_out.append(g)
+
+            for p in res.get("hardware_peripherals_used") or []:
+                ps = str(p).strip()
+                if ps and ps not in seen_periphs:
+                    seen_periphs.add(ps)
+                    periphs_out.append(ps)
+
+            note = str(res.get("reconstruction_notes") or "").strip()
+            if note:
+                notes_parts.append(f"[Chunk {idx}/{total}] {note}")
+
+        header = "\n".join(includes)
+        merged_code = (header + "\n\n" if header else "") + "\n\n".join(body_parts)
+        return {
+            "c_code": merged_code.strip() + ("\n" if merged_code.strip() else ""),
+            "global_variables": globals_out,
+            "hardware_peripherals_used": periphs_out,
+            "reconstruction_notes": "\n".join(notes_parts),
+            "chunked": True,
+            "chunks_count": total,
+        }
+
     def reconstruct_cpp_project(
         self,
         annotated_functions: list[dict[str, Any]],
         mcu_type: str = "atmega328p",
+        max_prompt_chars: int = 24_000,
     ) -> dict[str, Any]:
         profile = MCU_PROFILES.get(mcu_type, {})
         summary_lines = []
@@ -455,31 +526,67 @@ class AIOrchestrator:
             desc = meta.get("summary") or "no summary"
             summary_lines.append(f"- {f.get('original_name')} -> `{name}`: {desc}")
 
-        arch_label = str(profile.get("avr_arch") or profile.get("architecture") or "unknown")
-        prompt = render_template(
-            USER_PROMPT_CPP_SYNTHESIS_TEMPLATE,
-            {
-                "__MCU_ARCH__": arch_label,
-                "__MCU_NAME__": str(profile.get("name", mcu_type)),
-                "__FUNCTIONS_SUMMARY__": "\n".join(summary_lines) or "(нет успешно аннотированных функций)",
-                "__ANALYZED_FUNCTIONS_JSON__": json.dumps(
-                    annotated_functions, indent=2, ensure_ascii=False
-                ),
-            },
+        architecture = str(profile.get("architecture") or "avr")
+        mcu_name = str(profile.get("name", mcu_type))
+        arch_label = str(profile.get("avr_arch") or profile.get("arch_variant") or architecture)
+        system_prompt = render_template(
+            SYSTEM_PROMPT_CPP_RECONSTRUCTOR,
+            {"__ARCH_GUIDELINES__": get_arch_cpp_guidelines(architecture, mcu_name)},
         )
+        full_summary = "\n".join(summary_lines) or "(нет успешно аннотированных функций)"
+        budget = max(2048, int(max_prompt_chars))
 
-        raw = self._call_llm_json(SYSTEM_PROMPT_CPP_RECONSTRUCTOR, prompt)
-        if not isinstance(raw, dict):
-            return {"error": "Ответ LLM имеет неожиданный тип (ожидался dict)."}
-        if "error" in raw:
-            return raw
+        # Разбиваем на батчи, если JSON функций превышает лимит контекста
+        batches: list[list[dict[str, Any]]] = []
+        cur_batch: list[dict[str, Any]] = []
+        cur_len = 2
+        for entry in annotated_functions:
+            compact = self._compact_annotated_entry(entry, max_asm_chars=max(1024, budget // 2))
+            entry_len = len(json.dumps(compact, ensure_ascii=False)) + 4
+            if cur_batch and cur_len + entry_len > budget:
+                batches.append(cur_batch)
+                cur_batch = []
+                cur_len = 2
+            cur_batch.append(compact)
+            cur_len += entry_len
+        if cur_batch or not batches:
+            batches.append(cur_batch)
 
-        try:
-            validated = CppReconstructionResult.model_validate(raw)
-        except ValidationError as exc:
-            return {"error": f"Ошибка валидации C++ ответа LLM: {exc}", "raw_response": raw}
+        chunk_results: list[dict[str, Any]] = []
+        total_batches = len(batches)
+        for idx, batch in enumerate(batches, start=1):
+            chunk_note = (
+                f"This is batch {idx} of {total_batches}. Reconstruct ONLY the functions in this batch; "
+                "declare external/other functions as forward declarations if called.\n"
+                if total_batches > 1
+                else ""
+            )
+            prompt = render_template(
+                USER_PROMPT_CPP_SYNTHESIS_TEMPLATE,
+                {
+                    "__MCU_ARCH__": arch_label,
+                    "__MCU_NAME__": mcu_name,
+                    "__CHUNK_NOTE__": chunk_note,
+                    "__FUNCTIONS_SUMMARY__": full_summary,
+                    "__ANALYZED_FUNCTIONS_JSON__": json.dumps(batch, indent=2, ensure_ascii=False),
+                },
+            )
 
-        return validated.model_dump()
+            raw = self._call_llm_json(system_prompt, prompt)
+            if not isinstance(raw, dict):
+                return {"error": "Ответ LLM имеет неожиданный тип (ожидался dict)."}
+            if "error" in raw:
+                return raw
+
+            try:
+                validated = CppReconstructionResult.model_validate(raw)
+            except ValidationError as exc:
+                return {"error": f"Ошибка валидации C++ ответа LLM: {exc}", "raw_response": raw}
+            chunk_results.append(validated.model_dump())
+
+        if len(chunk_results) == 1:
+            return chunk_results[0]
+        return self._merge_cpp_chunks(chunk_results)
 
     def full_ai_pipeline(
         self,

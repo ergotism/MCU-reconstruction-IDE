@@ -17,7 +17,9 @@
 - `core/config_manager.py` — `ConfigManager` (хранит `settings.json` в пользовательском каталоге ОС, атомарная запись, `0o600` на POSIX).
 - `core/project_manager.py` — создание/открытие проектов, валидация имени (без path traversal), read-only бэкап оригинала прошивки, сохранение C++ и AI-аннотаций.
 - `core/analysis/analysis_db.py` — постоянная база анализа `AnalysisDB` (`disasm/analysis_db.json`) со слоями `user > imported > ai`, транзакциями `undo()`/`redo()`, безопасным наложением аннотаций (`render_annotated_asm`) и экспортом переименований (`export_renamed_asm`).
+- `core/analysis/binary_inspector.py` — `BinaryInspector`: чтение байт и декодирование `u16/u32` (LE/BE), извлечение строк ASCII/UTF-16LE/UTF-16BE с адресами, расчёт энтропии Шеннона по блокам.
 - `core/analysis/chunker.py` — разбиение больших листингов и функций на чанки с перекрытием (`chunk_text`, `chunk_asm_by_functions`).
+- `core/git_tracker.py` — `ProjectGitTracker`: изолированный Git-репозиторий внутри папки проекта (исключает и блокирует `backup/`, коммиты, лог, diff, восстановление файлов).
 - `core/backends/base_backend.py` — абстрактный контракт `BaseBackend` (`check_tools`, `disassemble`, `assemble`, `round_trip_verify`, `verify_asm_file`, `capabilities`).
 - `core/backends/registry.py` — `BackendRegistry` для автовыбора доступного бэкенда под профиль МК/ЭБУ (`avr`, `objdump`, `capstone`, `rizin`, `ghidra`).
 - `core/backends/avr_backend.py` — реализация `BaseBackend` для AVR (полный round-trip бит-в-бит + legacy-алиасы).

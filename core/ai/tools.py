@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Type
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from core.ai.ai_orchestrator import AIOrchestrator
-from core.analysis.analysis_db import AnalysisDB
+from core.analysis.analysis_db import AnalysisDB, normalize_address
 from core.analysis.chunker import chunk_text
 from core.mcu_profiles import get_mcu_profile
 
@@ -35,6 +35,7 @@ class AgentContext:
     mcu_type: str = "atmega328p"
     read_only: bool = False
     author: str = "FirmwareAgent"
+    inspector: Any = None  # Optional[BinaryInspector]
 
 
 @dataclass
@@ -48,6 +49,10 @@ class ToolCallRecord:
     is_write: bool
     changed: bool = False
     shadowed_by: Optional[str] = None
+    before_value: str = ""
+    after_value: str = ""
+    target_address: str = ""
+    target_key: str = ""
     duration_ms: float = 0.0
     error: str = ""
     summary: str = ""
@@ -115,6 +120,25 @@ class GetAnnotationsArgs(BaseModel):
 class GetMcuInfoArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     include_vectors: bool = Field(default=False, description="Включить таблицу векторов прерываний профиля.")
+
+
+class ListStringsArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    query: str = Field(default="", max_length=200, description="Подстрока для фильтрации (без учёта регистра).")
+    encoding: Literal["all", "ascii", "utf-16le", "utf-16be"] = Field(default="all", description="Фильтр кодировки.")
+    min_len: int = Field(default=4, ge=2, le=64, description="Минимальная длина строки.")
+    offset: int = Field(default=0, ge=0, description="Смещение для пагинации.")
+    limit: int = Field(default=50, ge=1, le=200, description="Максимум строк в ответе.")
+
+
+class ReadBytesArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    address: str = Field(..., min_length=1, description="Начальный адрес (напр. 0x08000000 или 0x0100).")
+    length: int = Field(default=64, ge=1, le=1024, description="Количество байт (1..1024).")
+    encoding: Literal["hex", "u16le", "u16be", "u32le", "u32be"] = Field(
+        default="hex",
+        description="Формат: hex (+ ASCII) или массив целых чисел (для таблиц/векторов).",
+    )
 
 
 class RenameFunctionArgs(BaseModel):
@@ -363,6 +387,57 @@ def _tool_get_mcu_info(ctx: AgentContext, args: GetMcuInfoArgs) -> Dict[str, Any
     return info
 
 
+def _tool_list_strings(ctx: AgentContext, args: ListStringsArgs) -> Dict[str, Any]:
+    if ctx.inspector is None:
+        raise ValueError("Бинарный образ прошивки не загружен — извлечение строк недоступно.")
+    include_le = args.encoding in ("all", "utf-16le")
+    include_be = True if args.encoding == "utf-16be" else (None if args.encoding == "all" else False)
+    all_strings = ctx.inspector.extract_strings(
+        min_len=args.min_len,
+        include_utf16le=include_le,
+        include_utf16be=include_be,
+        max_strings=5000,
+    )
+    needle = args.query.strip().lower()
+    filtered = []
+    for s in all_strings:
+        if args.encoding != "all" and s.encoding != args.encoding:
+            continue
+        if needle and needle not in s.text.lower() and needle not in s.address_hex.lower():
+            continue
+        filtered.append({
+            "address": s.address_hex,
+            "encoding": s.encoding,
+            "length": s.length,
+            "section": s.section,
+            "text": s.text,
+        })
+    return {
+        "total": len(filtered),
+        "offset": args.offset,
+        "strings": filtered[args.offset : args.offset + args.limit],
+    }
+
+
+def _tool_read_bytes(ctx: AgentContext, args: ReadBytesArgs) -> Dict[str, Any]:
+    if ctx.inspector is None:
+        raise ValueError("Бинарный образ прошивки не загружен — чтение байт недоступно.")
+    addr_int, _ = normalize_address(args.address)
+    info = ctx.inspector.read_bytes(addr_int, length=args.length, max_length=1024)
+    out: Dict[str, Any] = {
+        "address": info["address_hex"],
+        "section": info["section"],
+        "length": info["length"],
+        "partial": info["partial"],
+        "hex": info["hex"],
+        "ascii": info["ascii"],
+    }
+    if args.encoding != "hex":
+        out["values_format"] = args.encoding
+        out["values"] = ctx.inspector.decode_integers(info["data"], args.encoding)
+    return out
+
+
 def _tool_rename_function(ctx: AgentContext, args: RenameFunctionArgs) -> Dict[str, Any]:
     addr = _resolve_fn_address(ctx.db, args.address)
     return ctx.db.set_function_name(
@@ -526,6 +601,7 @@ class AgentToolRegistry:
             )
             return rec, json.dumps({"ok": False, "error": err_msg}, ensure_ascii=False)
 
+        before_val, target_addr_pre, target_key_pre = _snapshot_before_write(ctx, name, validated) if tool.is_write else ("", "", "")
         try:
             data = tool.handler(ctx, validated)
         except Exception as exc:
@@ -538,6 +614,7 @@ class AgentToolRegistry:
 
         changed = bool(data.get("changed", False)) if isinstance(data, dict) else False
         shadowed_by = data.get("shadowed_by") if isinstance(data, dict) else None
+        after_val, target_addr_post, target_key_post = _snapshot_after_write(name, validated.model_dump(), data) if (tool.is_write and isinstance(data, dict)) else ("", "", "")
         rec = ToolCallRecord(
             step=step,
             name=name,
@@ -546,6 +623,10 @@ class AgentToolRegistry:
             is_write=tool.is_write,
             changed=changed,
             shadowed_by=shadowed_by,
+            before_value=before_val,
+            after_value=after_val,
+            target_address=target_addr_post or target_addr_pre,
+            target_key=target_key_post or target_key_pre,
             duration_ms=(time.monotonic() - t0) * 1000,
             summary=_summarize_tool_result(name, validated.model_dump(), data),
             data=data if isinstance(data, dict) else {},
@@ -561,6 +642,71 @@ class AgentToolRegistry:
                 ensure_ascii=False,
             )
         return rec, payload
+
+
+def _snapshot_before_write(ctx: AgentContext, name: str, args: BaseModel) -> tuple[str, str, str]:
+    """Снимает текущее активное значение до записи (для отображения Было -> Стало в ревью)."""
+    try:
+        if name == "rename_function":
+            addr = _resolve_fn_address(ctx.db, getattr(args, "address", ""))
+            rn = ctx.db.resolve_function_name(addr)
+            return str(rn["name"]), str(rn["address"]), f"func:{rn['address']}"
+        if name == "rename_variable":
+            raw = str(getattr(args, "address_or_reg", "")).strip()
+            scope = str(getattr(args, "scope", "")).strip()
+            kind = str(getattr(args, "kind", "variable"))
+            try:
+                _, norm = normalize_address(raw)
+            except ValueError:
+                norm = raw
+            key = f"{kind}:{scope}:{norm}" if scope else f"{kind}:{norm}"
+            sym = ctx.db.resolve_symbol(key)
+            return (str(sym["name"]) if sym else norm), norm, key
+        if name == "set_comment":
+            _, addr_hex = normalize_address(getattr(args, "address", ""))
+            kind = getattr(args, "kind", "eol")
+            cur = ctx.db.resolve_comment(addr_hex, kind)
+            return (str(cur["text"]) if cur else "(пусто)"), addr_hex, f"{addr_hex}:{kind}"
+        if name == "set_function_summary":
+            addr = _resolve_fn_address(ctx.db, getattr(args, "address", ""))
+            _, addr_hex = normalize_address(addr)
+            fn = ctx.db.functions.get(addr_hex)
+            if fn and fn.summary_layers:
+                for lyr in ("user", "imported", "ai"):
+                    if lyr in fn.summary_layers:
+                        return fn.summary_layers[lyr].value[:80], addr_hex, addr_hex
+            return "(пусто)", addr_hex, addr_hex
+        if name == "add_finding":
+            addr = str(getattr(args, "address", ""))
+            return "(новое)", addr, addr
+        if name == "define_type":
+            tname = str(getattr(args, "name", ""))
+            rec = ctx.db.data_types.get(tname)
+            if rec and rec.layers:
+                for lyr in ("user", "imported", "ai"):
+                    if lyr in rec.layers:
+                        return rec.layers[lyr].value[:80], tname, tname
+            return "(новый тип)", tname, tname
+    except Exception:
+        pass
+    return "", "", ""
+
+
+def _snapshot_after_write(name: str, args: Dict[str, Any], data: Dict[str, Any]) -> tuple[str, str, str]:
+    if name in ("rename_function", "rename_variable"):
+        return str(data.get("proposed_value") or args.get("new_name", "")), str(data.get("address") or args.get("address_or_reg", "")), str(data.get("key", ""))
+    if name == "set_comment":
+        return str(args.get("text", "")), str(data.get("address", "")), str(data.get("key", ""))
+    if name == "set_function_summary":
+        proto = str(args.get("prototype", "")).strip()
+        summ = str(args.get("summary", ""))
+        after = f"{proto} — {summ}" if proto else summ
+        return after, str(data.get("address", "")), str(data.get("address", ""))
+    if name == "add_finding":
+        return f"[{args.get('severity')}] {args.get('category')}: {args.get('description', '')}", str(args.get("address", "")), str((data.get("finding") or {}).get("id", ""))
+    if name == "define_type":
+        return str(args.get("definition", "")), str(args.get("name", "")), str(args.get("name", ""))
+    return "", "", ""
 
 
 def _summarize_tool_result(name: str, args: Dict[str, Any], data: Dict[str, Any]) -> str:
@@ -585,6 +731,10 @@ def _summarize_tool_result(name: str, args: Dict[str, Any], data: Dict[str, Any]
         return f"{data.get('identifier')} (chunk {data.get('chunk_index', 0) + 1}/{data.get('total_chunks', 1)})"
     if name == "search_asm":
         return f"'{args.get('query')}' -> {len(data.get('matches', []))} совпадений"
+    if name == "list_strings":
+        return f"{len(data.get('strings', []))} / {data.get('total', 0)} строк"
+    if name == "read_bytes":
+        return f"{data.get('address')} ({data.get('length', 0)} байт)"
     return "OK"
 
 
@@ -631,6 +781,20 @@ def build_default_registry() -> AgentToolRegistry:
         description="Информация о профиле МК/ЭБУ: архитектура, endianness, память, загруженные сегменты.",
         args_model=GetMcuInfoArgs,
         handler=_tool_get_mcu_info,
+        is_write=False,
+    ))
+    reg.register(AgentTool(
+        name="list_strings",
+        description="Возвращает извлечённые из прошивки ASCII и UTF-16 строки с адресами и поиском.",
+        args_model=ListStringsArgs,
+        handler=_tool_list_strings,
+        is_write=False,
+    ))
+    reg.register(AgentTool(
+        name="read_bytes",
+        description="Читает сырые байты (1..1024) по адресу; поддерживает hex и декодирование u16le/u16be/u32le/u32be для таблиц.",
+        args_model=ReadBytesArgs,
+        handler=_tool_read_bytes,
         is_write=False,
     ))
     reg.register(AgentTool(

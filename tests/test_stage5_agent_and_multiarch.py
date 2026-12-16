@@ -490,7 +490,7 @@ def test_gui_stage3_agent_undo_overlay_and_multi_mcu(tmp_path: Path):
         config.update({"language": "ru", "theme": "dark", "default_mcu": "atmega328p"})
 
         win = MainWindow(toolchain=ToolchainPaths(), workspace_dir=tmp_path / "ws")
-        assert win.ai_dock.tabs.count() == 3
+        assert win.ai_dock.tabs.count() == 4
         assert win.mcu_selector.count() == len(MCU_PROFILES)
 
         # Переключение MCU на STM32 обновляет backend и статусбар

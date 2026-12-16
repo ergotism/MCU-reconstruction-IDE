@@ -19,18 +19,20 @@ from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDockWidget, QFileDialog, QHBoxLayout,
     QInputDialog, QLabel, QMainWindow, QMessageBox, QPushButton,
-    QSplitter, QToolBar, QVBoxLayout, QWidget,
+    QSplitter, QTabWidget, QToolBar, QVBoxLayout, QWidget,
 )
 
 from core.ai.ai_orchestrator import AIOrchestrator
-from core.ai.firmware_agent import FirmwareAgent
+from core.ai.firmware_agent import FirmwareAgent, apply_proposed_changes
 from core.analysis.analysis_db import AnalysisDB
+from core.analysis.binary_inspector import BinaryInspector
 from core.backends.base_backend import BaseBackend
 from core.backends.registry import default_backend_registry
 from core.behavioral_verifier import BehavioralVerifier
 from core.config_manager import config
 from core.cpp_compiler import CppCompiler
 from core.emulator.emulator_engine import EmulatorEngine
+from core.git_tracker import ProjectGitTracker
 from core.hardware_manager import HardwareManager
 from core.i18n import tr
 from core.mcu_profiles import MCU_PROFILES, get_mcu_profile
@@ -40,12 +42,15 @@ from core.toolchain_finder import ToolchainFinder, ToolchainPaths
 from gui.highlighters import AsmHighlighter, CppHighlighter
 from gui.icons import create_app_icon
 from gui.theme_manager import get_theme_stylesheet, normalize_theme_name
+from gui.widgets.agent_review_dialog import AgentReviewDialog
 from gui.widgets.ai_dock import AIDockWidget
 from gui.widgets.code_editor import CodeEditor
 from gui.widgets.dump_mcu_dialog import DumpMcuDialog
 from gui.widgets.help_dialog import HelpDialog
+from gui.widgets.hex_entropy_widget import HexEntropyWidget
 from gui.widgets.serial_dock import SerialDockWidget
 from gui.widgets.settings_dialog import SettingsDialog
+from gui.widgets.strings_widget import StringsWidget
 
 
 class PipelineWorker(QThread):
@@ -112,6 +117,8 @@ class PipelineWorker(QThread):
                     cpp_code=self.kwargs.get("cpp_code", ""),
                     mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
                     read_only=bool(self.kwargs.get("read_only", False)),
+                    inspector=self.kwargs.get("inspector"),
+                    conversation_history=self.kwargs.get("conversation_history"),
                     cancel_check=lambda: self.cancel_event.is_set() or self.isInterruptionRequested(),
                     on_event=self.progress.emit,
                 )
@@ -121,6 +128,7 @@ class PipelineWorker(QThread):
                         "run": run_res,
                         "db_dict": working_db.to_dict(),
                         "goal": self.kwargs["goal"],
+                        "review": bool(self.kwargs.get("review", False)),
                     },
                 })
 
@@ -203,6 +211,9 @@ class MainWindow(QMainWindow):
         self._raw_asm_cache: str = ""
         self._overlay_enabled: bool = False
         self.disasm_meta: dict | None = None
+        self.binary_inspector: BinaryInspector | None = None
+        self.git_tracker: ProjectGitTracker | None = None
+        self.agent_history: list[dict[str, str]] = []
         self.worker: PipelineWorker | None = None
         self._pipeline_actions: list = []
 
@@ -337,23 +348,44 @@ class MainWindow(QMainWindow):
         asm_header = QHBoxLayout()
         asm_header.setContentsMargins(4, 2, 6, 2)
         self.lbl_tab_asm = QLabel(tr("tab_asm"))
+        self.btn_save_asm = QPushButton(tr("btn_save_asm"))
+        self.btn_save_asm.setStyleSheet("padding: 1px 8px; font-size: 11px;")
+        self.btn_save_asm.clicked.connect(self.action_save_asm)
         self.chk_overlay = QCheckBox(tr("btn_overlay_annotations"))
         self.chk_overlay.setToolTip("Показать комментарии и переименования из AnalysisDB (режим чтения)")
         self.chk_overlay.toggled.connect(self._on_overlay_toggled)
         asm_header.addWidget(self.lbl_tab_asm)
         asm_header.addStretch()
+        asm_header.addWidget(self.btn_save_asm)
         asm_header.addWidget(self.chk_overlay)
         asm_lay.addLayout(asm_header)
         self.asm_editor = CodeEditor(theme_name=theme_name)
         self.asm_highlighter = AsmHighlighter(self.asm_editor.document(), theme_name=theme_name)
         asm_lay.addWidget(self.asm_editor)
-        splitter.addWidget(asm_container)
+
+        self.strings_widget = StringsWidget(self)
+        self.strings_widget.string_selected.connect(self._jump_to_hex)
+        self.hex_entropy_widget = HexEntropyWidget(self)
+
+        self.left_tabs = QTabWidget(self)
+        self.left_tabs.addTab(asm_container, tr("tab_asm"))
+        self.left_tabs.addTab(self.strings_widget, tr("tab_strings"))
+        self.left_tabs.addTab(self.hex_entropy_widget, tr("tab_hex_entropy"))
+        splitter.addWidget(self.left_tabs)
 
         cpp_container = QWidget()
         cpp_lay = QVBoxLayout(cpp_container)
         cpp_lay.setContentsMargins(0, 0, 0, 0)
-        self.lbl_tab_cpp = QLabel(f"  {tr('tab_cpp')}")
-        cpp_lay.addWidget(self.lbl_tab_cpp)
+        cpp_header = QHBoxLayout()
+        cpp_header.setContentsMargins(4, 2, 6, 2)
+        self.lbl_tab_cpp = QLabel(tr("tab_cpp"))
+        self.btn_save_cpp = QPushButton(tr("btn_save_cpp"))
+        self.btn_save_cpp.setStyleSheet("padding: 1px 8px; font-size: 11px;")
+        self.btn_save_cpp.clicked.connect(self.action_save_cpp)
+        cpp_header.addWidget(self.lbl_tab_cpp)
+        cpp_header.addStretch()
+        cpp_header.addWidget(self.btn_save_cpp)
+        cpp_lay.addLayout(cpp_header)
         self.cpp_editor = CodeEditor(theme_name=theme_name)
         self.cpp_highlighter = CppHighlighter(self.cpp_editor.document(), theme_name=theme_name)
         cpp_lay.addWidget(self.cpp_editor)
@@ -369,11 +401,14 @@ class MainWindow(QMainWindow):
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.dock_terminal)
 
         self.ai_dock = AIDockWidget(self, theme_name=theme_name)
-        self.ai_dock.run_agent_requested.connect(self.action_run_agent)
+        self.ai_dock.run_agent_requested.connect(self._on_dock_run_agent)
         self.ai_dock.stop_agent_requested.connect(self.action_stop_agent)
+        self.ai_dock.clear_agent_requested.connect(self.action_clear_agent_chat)
         self.ai_dock.undo_requested.connect(self.action_undo_analysis)
         self.ai_dock.redo_requested.connect(self.action_redo_analysis)
         self.ai_dock.promote_symbol_requested.connect(self.action_promote_symbol)
+        self.ai_dock.git_widget.file_restored.connect(self._on_git_file_restored)
+        self.ai_dock.git_widget.request_save_before_commit.connect(self._save_all_editors_for_git)
 
         self.dock_ai = QDockWidget(tr("dock_ai"), self)
         self.dock_ai.setWidget(self.ai_dock)
@@ -467,6 +502,8 @@ class MainWindow(QMainWindow):
         self.analysis_db.architecture = str(prof.get("architecture", "unknown"))
         self._select_backend()
         self._update_backend_status_label()
+        if self.current_project_dir and self.pm.get_original_firmware_path() is not None:
+            self._reload_binary_inspector()
 
     def _set_mcu_selector(self, mcu_type: str) -> None:
         idx = self.mcu_selector.findData(mcu_type)
@@ -518,6 +555,110 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
+    def _reset_agent_session(self) -> None:
+        self.agent_history = []
+        self.ai_dock.clear_agent_chat()
+
+    def _reload_binary_inspector(self) -> None:
+        orig_fw = self.pm.get_original_firmware_path() if self.current_project_dir else None
+        if orig_fw is None or not orig_fw.is_file():
+            self.binary_inspector = None
+        else:
+            try:
+                self.binary_inspector = BinaryInspector.from_file(orig_fw, mcu_type=self.current_mcu)
+            except Exception:
+                self.binary_inspector = None
+        self.strings_widget.set_inspector(self.binary_inspector)
+        self.hex_entropy_widget.set_inspector(self.binary_inspector)
+
+    def _bind_git_tracker(self) -> None:
+        if self.current_project_dir and self.current_project_dir.is_dir():
+            self.git_tracker = ProjectGitTracker(self.current_project_dir)
+        else:
+            self.git_tracker = None
+        self.ai_dock.git_widget.set_tracker(self.git_tracker)
+
+    def _auto_commit(self, message: str) -> None:
+        if not config.get("git_auto_commit", True):
+            return
+        if self.git_tracker is None or not self.git_tracker.is_initialized():
+            return
+        try:
+            self.git_tracker.commit(message)
+            self.ai_dock.git_widget.refresh()
+        except Exception:
+            pass
+
+    def _jump_to_hex(self, address: int) -> None:
+        if self.hex_entropy_widget.goto_address(address):
+            self.left_tabs.setCurrentIndex(2)
+
+    def _on_dock_run_agent(self, goal: str, read_only: bool) -> None:
+        self.action_run_agent(goal, read_only=read_only, review=self.ai_dock.review_before_apply())
+
+    def action_clear_agent_chat(self) -> None:
+        self.agent_history = []
+        self.statusBar().showMessage("История диалога AI-агента очищена.")
+
+    def action_save_asm(self) -> None:
+        if not self.current_project_dir:
+            QMessageBox.warning(self, "Внимание", "Сначала создайте или откройте проект.")
+            return
+        try:
+            self.pm.save_disasm(self._get_raw_asm())
+        except Exception as exc:
+            QMessageBox.critical(self, "Ошибка сохранения ASM", str(exc))
+            return
+        self._auto_commit("Save ASM edits")
+        self.statusBar().showMessage("ASM сохранён в проект.")
+
+    def action_save_cpp(self) -> None:
+        if not self.current_project_dir:
+            QMessageBox.warning(self, "Внимание", "Сначала создайте или откройте проект.")
+            return
+        try:
+            self.pm.save_reconstructed_cpp(self.cpp_editor.toPlainText())
+        except Exception as exc:
+            QMessageBox.critical(self, "Ошибка сохранения C++", str(exc))
+            return
+        self._auto_commit("Save C++ edits")
+        self.statusBar().showMessage("C++ сохранён в проект.")
+
+    def _save_all_editors_for_git(self) -> None:
+        if not self.current_project_dir:
+            return
+        try:
+            raw_asm = self._get_raw_asm()
+            if raw_asm.strip():
+                self.pm.save_disasm(raw_asm)
+            cpp_code = self.cpp_editor.toPlainText()
+            if cpp_code.strip():
+                self.pm.save_reconstructed_cpp(cpp_code)
+            self.pm.save_analysis_db(self.analysis_db)
+        except Exception:
+            pass
+
+    def _on_git_file_restored(self, rel_path: str) -> None:
+        if not self.current_project_dir:
+            return
+        norm = rel_path.replace("\\", "/")
+        if norm.endswith("firmware.asm") and self.pm.asm_dir:
+            p = self.pm.asm_dir / "firmware.asm"
+            if p.is_file():
+                self._set_raw_asm(p.read_text(encoding="utf-8", errors="replace"))
+        elif norm.endswith("reconstructed.cpp") and self.pm.src_dir:
+            p = self.pm.src_dir / "reconstructed.cpp"
+            if p.is_file():
+                self.cpp_editor.setPlainText(p.read_text(encoding="utf-8", errors="replace"))
+        elif norm.endswith("analysis_db.json"):
+            prof = get_mcu_profile(self.current_mcu) or {}
+            self.analysis_db = self.pm.load_analysis_db(
+                default_mcu=self.current_mcu,
+                default_arch=str(prof.get("architecture", "unknown")),
+            )
+            self._refresh_analysis_views()
+        self.statusBar().showMessage(f"Файл восстановлен из Git: {rel_path}")
+
     def retranslate_ui(self) -> None:
         """Обновляет все видимые тексты главного окна и доков без перезапуска."""
         self.setWindowTitle(tr("app_title"))
@@ -555,8 +696,13 @@ class MainWindow(QMainWindow):
         self.act_t_settings.setText(tr("btn_settings"))
 
         self.lbl_tab_asm.setText(tr("tab_asm"))
+        self.btn_save_asm.setText(tr("btn_save_asm"))
         self.chk_overlay.setText(tr("btn_overlay_annotations"))
-        self.lbl_tab_cpp.setText(f"  {tr('tab_cpp')}")
+        self.lbl_tab_cpp.setText(tr("tab_cpp"))
+        self.btn_save_cpp.setText(tr("btn_save_cpp"))
+        self.left_tabs.setTabText(0, tr("tab_asm"))
+        self.left_tabs.setTabText(1, tr("tab_strings"))
+        self.left_tabs.setTabText(2, tr("tab_hex_entropy"))
         self.dock_ai.setWindowTitle(tr("dock_ai"))
         self.btn_toggle_terminal.setToolTip(tr("dock_terminal"))
         self.btn_toggle_ai.setToolTip(tr("dock_ai"))
@@ -644,6 +790,7 @@ class MainWindow(QMainWindow):
                     self._select_backend()
 
             self._update_backend_status_label()
+            self.ai_dock.agent_review_chk.setChecked(bool(config.get("agent_review_before_apply", True)))
             self.dock_terminal.set_default_baudrate(int(config.get("default_baudrate", 115200)))
 
             if config.get("language") != prev_lang:
@@ -677,6 +824,9 @@ class MainWindow(QMainWindow):
         self.cpp_editor.clear()
         self.ai_dock.set_bugs([])
         self.ai_dock.set_notes("")
+        self._reset_agent_session()
+        self._reload_binary_inspector()
+        self._bind_git_tracker()
         self._refresh_analysis_views()
         self._select_backend()
         self._update_backend_status_label()
@@ -722,6 +872,9 @@ class MainWindow(QMainWindow):
             if cpp_file.is_file():
                 self.cpp_editor.setPlainText(cpp_file.read_text(encoding="utf-8", errors="replace"))
 
+        self._reset_agent_session()
+        self._reload_binary_inspector()
+        self._bind_git_tracker()
         self._refresh_analysis_views()
         self.statusBar().showMessage(f"Открыт проект '{meta.get('project_name', Path(selected).name)}'.")
 
@@ -748,6 +901,7 @@ class MainWindow(QMainWindow):
         self.analysis_db.firmware_sha256 = sha256
         self._persist_analysis_db()
         self.disasm_meta = None
+        self._reload_binary_inspector()
         self.statusBar().showMessage(f"Файл заблокирован: {saved_path.name}")
         QMessageBox.information(self, "Backup OK", f"{tr('msg_backup_ok')}\n{sha256}")
 
@@ -906,16 +1060,16 @@ class MainWindow(QMainWindow):
             mcu_type=self.current_mcu,
         )
 
-    def action_run_agent(self, goal: str, read_only: bool = False):
+    def action_run_agent(self, goal: str, read_only: bool = False, review: bool = False):
         raw_asm = self._get_raw_asm()
-        if not raw_asm.strip() and not self.analysis_db.functions:
+        if not raw_asm.strip() and not self.analysis_db.functions and self.binary_inspector is None:
             QMessageBox.warning(self, "Внимание", "Сначала дизассемблируйте прошивку или откройте проект с ASM.")
             return
 
         # Передаём в фоновый поток изолированную копию AnalysisDB (исключаем гонки данных)
         working_db = AnalysisDB.from_dict(self.analysis_db.to_dict())
         agent = self._build_firmware_agent()
-        mode_tag = "RO" if read_only else "RW[ai]"
+        mode_tag = "RO" if read_only else ("RW+review" if review else "RW[ai]")
         self.ai_dock.append_agent_log(f"\n>>> [{mode_tag}] {goal}")
 
         started = self._start_worker(
@@ -928,6 +1082,9 @@ class MainWindow(QMainWindow):
             cpp_code=self.cpp_editor.toPlainText(),
             mcu_type=self.current_mcu,
             read_only=read_only,
+            inspector=self.binary_inspector,
+            conversation_history=list(self.agent_history),
+            review=bool(review),
         )
         if started:
             self.ai_dock.agent_input.clear()
@@ -1046,6 +1203,7 @@ class MainWindow(QMainWindow):
                 bname = str(data.get("backend_name") or self.backend.backend_id)
                 note = str(res.get("note", ""))
                 self.ai_dock.set_v1_read_only(bname, note)
+                self._auto_commit(f"Disassemble firmware ({bname})")
                 self.statusBar().showMessage(note or f"Дизассемблирование завершено ({bname}, read-only).")
             elif res.get("success") and res.get("verification"):
                 v = res["verification"]
@@ -1057,6 +1215,8 @@ class MainWindow(QMainWindow):
                     self.pm.update_verification_status(asm_bit_exact=is_exact)
                 except Exception:
                     pass
+                commit_label = "Disassemble & verify ASM" if w_type == "disasm_verify" else "Reassemble & verify ASM"
+                self._auto_commit(f"{commit_label} ({v['match_percent_bits']:.2f}%)")
                 if is_exact:
                     self.statusBar().showMessage(tr("msg_v1_ok"))
                 else:
@@ -1072,14 +1232,46 @@ class MainWindow(QMainWindow):
             if run_res is None:
                 return
             self.ai_dock.append_agent_log(run_res.format_trace())
+            review_mode = bool(res.get("review", False))
+            if run_res.success:
+                self.agent_history = list(run_res.updated_history or [])
+
             if run_res.success and not run_res.read_only and res.get("db_dict"):
-                self.analysis_db = AnalysisDB.from_dict(res["db_dict"])
-                self._persist_analysis_db()
-                self._refresh_analysis_views()
-                self.statusBar().showMessage(
-                    f"Агент завершил работу: шагов {run_res.steps_used}, "
-                    f"изменений {run_res.changes_count} (перекрыто: {run_res.shadowed_count})."
-                )
+                proposed = list(run_res.proposed_changes or [])
+                if review_mode and proposed:
+                    dlg = AgentReviewDialog(proposed, self)
+                    if dlg.exec():
+                        selected = dlg.selected_changes()
+                        target_layer = "user" if dlg.promote_to_user() else "ai"
+                        goal_short = str(res.get("goal") or "")[:50]
+                        applied_info = apply_proposed_changes(
+                            self.analysis_db,
+                            selected,
+                            target_layer=target_layer,
+                            label=f"AI Agent (reviewed): {goal_short}",
+                        )
+                        self._persist_analysis_db()
+                        self._refresh_analysis_views()
+                        self._auto_commit(f"AI Agent: {applied_info['applied']} changes ({target_layer})")
+                        self.ai_dock.append_agent_log(
+                            f"[Ревью] Применено {applied_info['applied']} из {len(proposed)} правок (слой {target_layer})."
+                        )
+                        self.statusBar().showMessage(
+                            f"Применено {applied_info['applied']} правок агента после ревью."
+                        )
+                    else:
+                        self.ai_dock.append_agent_log("[Ревью] Все предложенные правки отклонены.")
+                        self.statusBar().showMessage("Правки AI-агента отклонены пользователем.")
+                else:
+                    self.analysis_db = AnalysisDB.from_dict(res["db_dict"])
+                    self._persist_analysis_db()
+                    self._refresh_analysis_views()
+                    if run_res.changes_count > 0:
+                        self._auto_commit(f"AI Agent: {run_res.changes_count} changes")
+                    self.statusBar().showMessage(
+                        f"Агент завершил работу: шагов {run_res.steps_used}, "
+                        f"изменений {run_res.changes_count} (перекрыто: {run_res.shadowed_count})."
+                    )
             elif run_res.success:
                 self.statusBar().showMessage(f"Агент завершил анализ (шагов: {run_res.steps_used}).")
             elif run_res.cancelled:
@@ -1090,6 +1282,7 @@ class MainWindow(QMainWindow):
 
         elif w_type == "compile_cpp":
             if res.get("success"):
+                self._auto_commit("Compile reconstructed C++ OK")
                 self.statusBar().showMessage("C++ успешно скомпилирован!")
                 QMessageBox.information(self, "Build OK", "Реконструированный C++ успешно собран в .HEX!")
             else:
@@ -1108,6 +1301,7 @@ class MainWindow(QMainWindow):
                     self.analysis_db.firmware_sha256 = sha256
                     self._persist_analysis_db()
                     self.disasm_meta = None
+                    self._reload_binary_inspector()
                     lines = [f"{tr('msg_backup_ok')}\n{sha256}", f"Файл: {saved_path.name}"]
                     if isinstance(sec_res, dict) and sec_res.get("success"):
                         sinfo = sec_res.get("security_info") or {}
@@ -1182,6 +1376,7 @@ class MainWindow(QMainWindow):
                             self.pm.save_reconstructed_cpp(c_code)
                         except Exception:
                             pass
+                self._auto_commit("AI C++ reconstruction")
                 self.statusBar().showMessage("AI Реконструкция завершена!")
             else:
                 err = str(res.get("error", "Ошибка AI-реконструкции."))

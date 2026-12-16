@@ -85,6 +85,13 @@ TRANSLATIONS = {
         "menu_edit": "Правка",
         "btn_undo_analysis": "Отменить правку анализа",
         "btn_redo_analysis": "Повторить правку анализа",
+        "agent_clear_chat": "Очистить чат",
+        "agent_review_chk": "Ревью перед применением",
+        "tab_strings": "Строки (Strings)",
+        "tab_hex_entropy": "Hex & Энтропия",
+        "ai_tab_git": "Git",
+        "btn_save_asm": "Сохранить ASM",
+        "btn_save_cpp": "Сохранить C++",
     },
     "en": {
         "app_title": "MCU Reverse & Verification IDE — Firmware Reconstruction & Audit",
@@ -158,6 +165,13 @@ TRANSLATIONS = {
         "menu_edit": "Edit",
         "btn_undo_analysis": "Undo analysis change",
         "btn_redo_analysis": "Redo analysis change",
+        "agent_clear_chat": "Clear chat",
+        "agent_review_chk": "Review before apply",
+        "tab_strings": "Strings",
+        "tab_hex_entropy": "Hex & Entropy",
+        "ai_tab_git": "Git",
+        "btn_save_asm": "Save ASM",
+        "btn_save_cpp": "Save C++",
     },
 }
 

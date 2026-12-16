@@ -36,6 +36,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "preferred_backend": "auto",  # "auto", "avr", "objdump", "capstone", "rizin", "ghidra"
     "agent_max_steps": 12,
     "agent_mode": "auto",         # "auto", "native_tools", "json_loop"
+    "agent_review_before_apply": True,
+    "git_auto_commit": True,      # авто-коммиты, только если Git включён в проекте
     "default_mcu": "atmega328p",
     "default_baudrate": 115200,
 }

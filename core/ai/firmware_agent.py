@@ -26,9 +26,152 @@ from core.ai import ai_orchestrator as _orch_mod
 from core.ai.ai_orchestrator import AIOrchestrator, _REASONING_MODEL_RE, _extract_json_payload, resolve_litellm_model
 from core.ai.prompts import SYSTEM_PROMPT_FIRMWARE_AGENT
 from core.ai.tools import AgentContext, AgentToolRegistry, ToolCallRecord, build_default_registry
-from core.analysis.analysis_db import AnalysisDB
+from core.analysis.analysis_db import AnalysisDB, AnnotationLayer
 
 AgentMode = Literal["auto", "native_tools", "json_loop"]
+_MAX_HISTORY_TURNS = 10
+_MAX_HISTORY_CHARS = 16_000
+
+
+@dataclass
+class ProposedChange:
+    """Одно предложенное агентом изменение (для окна Review & Diff)."""
+
+    index: int
+    tool_name: str
+    address: str
+    target_key: str
+    before: str
+    after: str
+    rationale: str = ""
+    confidence: Optional[float] = None
+    shadowed_by: Optional[str] = None
+    arguments: Dict[str, Any] = field(default_factory=dict)
+
+
+def _extract_proposed_changes(records: List[ToolCallRecord]) -> List[ProposedChange]:
+    out: List[ProposedChange] = []
+    idx = 0
+    for rec in records:
+        if not (rec.is_write and rec.ok and rec.changed):
+            continue
+        out.append(ProposedChange(
+            index=idx,
+            tool_name=rec.name,
+            address=rec.target_address or str(rec.arguments.get("address") or rec.arguments.get("address_or_reg") or rec.arguments.get("name") or ""),
+            target_key=rec.target_key,
+            before=rec.before_value,
+            after=rec.after_value,
+            rationale=str(rec.arguments.get("rationale") or ""),
+            confidence=rec.arguments.get("confidence"),
+            shadowed_by=rec.shadowed_by,
+            arguments=dict(rec.arguments),
+        ))
+        idx += 1
+    return out
+
+
+def apply_proposed_changes(
+    db: AnalysisDB,
+    changes: List[ProposedChange],
+    *,
+    target_layer: AnnotationLayer = "ai",
+    label: str = "AI Agent (reviewed)",
+    author: str = "FirmwareAgent",
+    registry: Optional[AgentToolRegistry] = None,
+) -> Dict[str, Any]:
+    """
+    Применяет только выбранные пользователем `ProposedChange` в одной транзакции `AnalysisDB`.
+    Если `target_layer == "user"`, подтверждённые символы дополнительно повышаются в слой `user`.
+    """
+    if not changes:
+        return {"applied": 0, "shadowed": 0, "errors": [], "transaction_id": None}
+
+    reg = registry or build_default_registry()
+    ctx = AgentContext(db=db, read_only=False, author=author)
+    applied = 0
+    shadowed = 0
+    errors: List[str] = []
+
+    with db.transaction(label, layer=target_layer):
+        for ch in changes:
+            rec, _ = reg.execute(ctx, ch.tool_name, ch.arguments, step=0)
+            if not rec.ok:
+                errors.append(f"{ch.tool_name}({ch.address}): {rec.error}")
+                continue
+            if target_layer == "user" and rec.name in ("rename_function", "rename_variable") and rec.target_key:
+                try:
+                    db.promote_symbol(rec.target_key, from_layer="ai", to_layer="user")
+                    applied += 1
+                    continue
+                except KeyError:
+                    pass
+            elif target_layer == "user" and rec.name == "set_comment":
+                try:
+                    db.set_comment(
+                        ch.arguments["address"],
+                        ch.arguments["text"],
+                        kind=ch.arguments.get("kind", "eol"),
+                        layer="user",
+                        author="promoted",
+                        rationale=ch.rationale,
+                    )
+                    applied += 1
+                    continue
+                except Exception as exc:
+                    errors.append(str(exc))
+                    continue
+            elif target_layer == "user" and rec.name == "set_function_summary":
+                try:
+                    db.set_function_summary(
+                        ch.arguments["address"],
+                        ch.arguments["summary"],
+                        prototype=ch.arguments.get("prototype", ""),
+                        tags=ch.arguments.get("tags"),
+                        layer="user",
+                        author="promoted",
+                    )
+                    applied += 1
+                    continue
+                except Exception as exc:
+                    errors.append(str(exc))
+                    continue
+
+            if rec.changed:
+                applied += 1
+            if rec.shadowed_by:
+                shadowed += 1
+
+    hist = db.history_summary(limit=1)
+    tx_id = hist[0]["id"] if (hist and applied > 0) else None
+    return {"applied": applied, "shadowed": shadowed, "errors": errors, "transaction_id": tx_id}
+
+
+def _trim_history(
+    history: Optional[List[Dict[str, str]]],
+    max_turns: int = _MAX_HISTORY_TURNS,
+    max_chars: int = _MAX_HISTORY_CHARS,
+) -> List[Dict[str, str]]:
+    """Оставляет только валидные user/assistant сообщения в пределах лимита turns и символов."""
+    if not history:
+        return []
+    cleaned: List[Dict[str, str]] = []
+    for item in history:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        content = str(item.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            cleaned.append({"role": role, "content": content[:4000]})
+    cleaned = cleaned[-(max_turns * 2) :]
+    total = 0
+    kept_rev: List[Dict[str, str]] = []
+    for item in reversed(cleaned):
+        if kept_rev and total + len(item["content"]) > max_chars:
+            break
+        kept_rev.append(item)
+        total += len(item["content"])
+    return list(reversed(kept_rev))
 
 
 @dataclass
@@ -41,6 +184,8 @@ class AgentRunResult:
     mode_used: str = ""
     read_only: bool = False
     tool_calls: List[ToolCallRecord] = field(default_factory=list)
+    proposed_changes: List[ProposedChange] = field(default_factory=list)
+    updated_history: List[Dict[str, str]] = field(default_factory=list)
     changes_count: int = 0
     shadowed_count: int = 0
     transaction_id: Optional[str] = None
@@ -117,19 +262,32 @@ class FirmwareAgent:
         cpp_code: str = "",
         mcu_type: Optional[str] = None,
         read_only: bool = False,
+        inspector: Any = None,
+        conversation_history: Optional[List[Dict[str, str]]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
         on_event: Optional[Callable[[str], None]] = None,
     ) -> AgentRunResult:
         """Выполняет пользовательский запрос внутри одной транзакции AnalysisDB."""
         clean_goal = str(goal or "").strip()
+        prior_history = _trim_history(conversation_history)
         if not clean_goal:
-            return AgentRunResult(success=False, error="Задача для агента не может быть пустой.", read_only=read_only)
+            return AgentRunResult(
+                success=False,
+                error="Задача для агента не может быть пустой.",
+                read_only=read_only,
+                updated_history=prior_history,
+            )
 
         # Проверяем политику local_only / HTTPS до начала транзакции
         try:
             self.orchestrator._validate_endpoint_policy()
         except Exception as exc:
-            return AgentRunResult(success=False, error=str(exc), read_only=read_only)
+            return AgentRunResult(
+                success=False,
+                error=str(exc),
+                read_only=read_only,
+                updated_history=prior_history,
+            )
 
         target_mcu = mcu_type or db.mcu_type or "atmega328p"
         ctx = AgentContext(
@@ -139,6 +297,7 @@ class FirmwareAgent:
             mcu_type=target_mcu,
             read_only=bool(read_only),
             author=f"FirmwareAgent({self.orchestrator.model_name})",
+            inspector=inspector,
         )
 
         selected_mode = self._select_mode()
@@ -152,9 +311,9 @@ class FirmwareAgent:
         records: List[ToolCallRecord] = []
         try:
             if selected_mode == "native_tools":
-                res = self._run_native_loop(ctx, clean_goal, records, cancel_check, on_event)
+                res = self._run_native_loop(ctx, clean_goal, prior_history, records, cancel_check, on_event)
             else:
-                res = self._run_json_loop(ctx, clean_goal, records, cancel_check, on_event)
+                res = self._run_json_loop(ctx, clean_goal, prior_history, records, cancel_check, on_event)
         except Exception as exc:
             if tx_started:
                 db.rollback_transaction()
@@ -165,15 +324,18 @@ class FirmwareAgent:
                 mode_used=selected_mode,
                 read_only=read_only,
                 tool_calls=records,
+                updated_history=prior_history,
             )
 
-        changes_count = sum(1 for r in records if r.is_write and r.ok and r.changed)
-        shadowed_count = sum(1 for r in records if r.is_write and r.ok and r.shadowed_by)
+        proposed = _extract_proposed_changes(records)
+        changes_count = len(proposed)
+        shadowed_count = sum(1 for p in proposed if p.shadowed_by)
 
         if tx_started:
             if res.cancelled or not res.success:
                 db.rollback_transaction()
                 tx_id = None
+                proposed = []
                 changes_count = 0
                 shadowed_count = 0
             else:
@@ -181,10 +343,24 @@ class FirmwareAgent:
                 tx_id = committed.id if committed is not None else None
 
         res.tool_calls = records
+        res.proposed_changes = proposed
         res.changes_count = changes_count
         res.shadowed_count = shadowed_count
         res.transaction_id = tx_id
         res.read_only = read_only
+
+        if res.success:
+            edits_note = ""
+            if proposed:
+                brief = "; ".join(f"{p.tool_name}({p.address}: {p.after[:40]})" for p in proposed[:10])
+                edits_note = f"\n[Applied/proposed: {brief}]"
+            res.updated_history = _trim_history([
+                *prior_history,
+                {"role": "user", "content": clean_goal},
+                {"role": "assistant", "content": (res.final_answer or "OK") + edits_note},
+            ])
+        else:
+            res.updated_history = prior_history
         return res
 
     def _select_mode(self) -> str:
@@ -196,6 +372,7 @@ class FirmwareAgent:
         self,
         ctx: AgentContext,
         goal: str,
+        prior_history: List[Dict[str, str]],
         records: List[ToolCallRecord],
         cancel_check: Optional[Callable[[], bool]],
         on_event: Optional[Callable[[str], None]],
@@ -205,6 +382,7 @@ class FirmwareAgent:
         mode_note = "MODE: READ-ONLY (do not attempt edits)." if ctx.read_only else "MODE: READ/WRITE (layer 'ai')."
         messages: List[Dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT_FIRMWARE_AGENT + "\n" + mode_note},
+            *prior_history,
             {"role": "user", "content": goal},
         ]
 
@@ -226,7 +404,7 @@ class FirmwareAgent:
                 if self.mode == "auto" and step == 1 and _looks_like_unsupported_tools_error(exc):
                     if on_event:
                         on_event("Модель не поддерживает native tool calling — переключение в JSON-режим...")
-                    return self._run_json_loop(ctx, goal, records, cancel_check, on_event)
+                    return self._run_json_loop(ctx, goal, prior_history, records, cancel_check, on_event)
                 raise
 
             choices = getattr(response, "choices", None) or []
@@ -297,6 +475,7 @@ class FirmwareAgent:
         self,
         ctx: AgentContext,
         goal: str,
+        prior_history: List[Dict[str, str]],
         records: List[ToolCallRecord],
         cancel_check: Optional[Callable[[], bool]],
         on_event: Optional[Callable[[str], None]],
@@ -313,6 +492,7 @@ class FirmwareAgent:
         )
         messages: List[Dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT_FIRMWARE_AGENT + "\n" + mode_note + protocol},
+            *prior_history,
             {"role": "user", "content": goal},
         ]
 

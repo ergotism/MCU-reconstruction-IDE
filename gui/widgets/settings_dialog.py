@@ -79,6 +79,14 @@ class SettingsDialog(QDialog):
         self.agent_steps_spin.setRange(1, 50)
         self.agent_steps_spin.setValue(int(config.get("agent_max_steps", 12)))
         ai_lay.addRow("Макс. шагов агента:", self.agent_steps_spin)
+
+        self.agent_review_chk = QCheckBox("Открывать ревью (Было → Стало) перед применением правок")
+        self.agent_review_chk.setChecked(bool(config.get("agent_review_before_apply", True)))
+        ai_lay.addRow("Ревью агента:", self.agent_review_chk)
+
+        self.git_auto_commit_chk = QCheckBox("Авто-коммит в Git проекта (если Git включён в проекте)")
+        self.git_auto_commit_chk.setChecked(bool(config.get("git_auto_commit", True)))
+        ai_lay.addRow("Git проекта:", self.git_auto_commit_chk)
         tabs.addTab(ai_tab, "AI & LLM")
 
         # Вкладка 2: Тулчейн и пути
@@ -227,6 +235,8 @@ class SettingsDialog(QDialog):
             "custom_api_base": self.api_base_input.text().strip(),
             "agent_mode": self.agent_mode_combo.currentData(),
             "agent_max_steps": int(self.agent_steps_spin.value()),
+            "agent_review_before_apply": self.agent_review_chk.isChecked(),
+            "git_auto_commit": self.git_auto_commit_chk.isChecked(),
             "custom_toolchain_dir": self.toolchain_dir.text().strip(),
             "custom_avrdude_path": self.avrdude_path.text().strip(),
             "custom_simavr_path": self.simavr_path.text().strip(),
