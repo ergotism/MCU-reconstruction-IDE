@@ -143,6 +143,10 @@ def test_parse_tagged_rz_output():
     _parse_tagged_rz_output(raw, "__V__", "__P__", all_vars, decompiled)
     assert all_vars == {16: [{"name": "x", "type": "uint8_t"}]}
     assert "return 1;" in decompiled[40]
+    # Ошибка Ghidra Decompiler Error не должна попадать в decompiled
+    err_dec: dict = {}
+    _parse_tagged_rz_output("__P__8\nGhidra Decompiler Error: No sleigh specification\n", "__V__", "__P__", {}, err_dec)
+    assert err_dec == {}
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable stub")
@@ -150,6 +154,10 @@ def test_rizin_backend_analyze_decompile_cfg(tmp_path: Path):
     stub = _make_fake_rizin(tmp_path, with_ghidra=True)
     fw = tmp_path / "fw.bin"
     fw.write_bytes(b"\x00\x00" * 64)
+
+    # Создаём рядом lib/rizin/plugins/rz_ghidra_sleigh — проверяем автопроброс ghidra.sleighhome
+    sleigh = tmp_path / "lib" / "rizin" / "plugins" / "rz_ghidra_sleigh"
+    sleigh.mkdir(parents=True)
 
     rz = RizinBackend(custom_rizin_path=str(stub))
     assert rz.supports_decompile is False  # на классе остаётся False
@@ -174,6 +182,10 @@ def test_rizin_backend_analyze_decompile_cfg(tmp_path: Path):
 
     log_txt = (tmp_path / "rizin_args.log").read_text(encoding="utf-8")
     assert "cfg.sandbox=true" in log_txt
+    assert "cfg.bigendian" not in log_txt
+    assert f"ghidra.sleighhome={sleigh.resolve().as_posix()}" in log_txt
+    assert "-c Lc --" in log_txt
+    assert "scr.interactive=false" in log_txt
     assert "-N" in log_txt
     assert "-q" in log_txt
 

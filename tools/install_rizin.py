@@ -163,6 +163,7 @@ def _check_installed_exe(exe: Path) -> dict[str, Any]:
     try:
         r = subprocess.run(
             [str(exe), "-v"],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -176,7 +177,8 @@ def _check_installed_exe(exe: Path) -> dict[str, Any]:
         pass
     try:
         r2 = subprocess.run(
-            [str(exe), "-N", "-q", "-e", "scr.color=0", "-c", "Lc", "-"],
+            [str(exe), "-N", "-q", "-e", "scr.interactive=false", "-e", "scr.color=0", "-c", "Lc", "--"],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

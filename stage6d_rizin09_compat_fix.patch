@@ -1,0 +1,215 @@
+From d615615eb8d3e89fc178c81eed8fb0ebef3330b4 Mon Sep 17 00:00:00 2001
+From: MCU IDE Dev <dev@local>
+Date: Wed, 16 Dec 2026 23:31:27 +0000
+Subject: [PATCH] Fix: Rizin 0.9.1 / Windows compatibility (-- instead of -,
+ DEVNULL, -E, ghidra.sleighhome)
+
+---
+ core/backends/rizin_backend.py                | 48 ++++++++++++++++---
+ .../test_stage11_stage6d_rizin_and_graphs.py  | 12 +++++
+ tests/test_stage5_agent_and_multiarch.py      |  3 +-
+ tools/install_rizin.py                        |  4 +-
+ 4 files changed, 59 insertions(+), 8 deletions(-)
+
+diff --git a/core/backends/rizin_backend.py b/core/backends/rizin_backend.py
+index 930ef72..6c37833 100644
+--- a/core/backends/rizin_backend.py
++++ b/core/backends/rizin_backend.py
+@@ -70,7 +70,7 @@ def _parse_tagged_rz_output(
+             parsed = _safe_json_loads(payload)
+             if parsed is not None:
+                 all_vars[cur_addr] = parsed
+-        elif cur_kind == "pdg" and payload:
++        elif cur_kind == "pdg" and payload and "Ghidra Decompiler Error:" not in payload:
+             decompiled[cur_addr] = payload
+ 
+     for line in (text or "").splitlines():
+@@ -168,6 +168,7 @@ class RizinBackend(BaseBackend):
+         try:
+             pv = subprocess.run(
+                 [str(exe), "-v"],
++                stdin=subprocess.DEVNULL,
+                 stdout=subprocess.PIPE,
+                 stderr=subprocess.PIPE,
+                 text=True,
+@@ -180,9 +181,11 @@ class RizinBackend(BaseBackend):
+         except Exception:
+             pass
+         try:
+-            # Проверяем список core-плагинов (Lc)
++            # Проверяем список core-плагинов (Lc).
++            # Важно: используем '--' (не открывать файл), а НЕ '-' (slurp stdin, на Windows зависает на 10 с).
+             pl = subprocess.run(
+-                [str(exe), "-N", "-q", "-e", "scr.color=0", "-c", "Lc", "-"],
++                [str(exe), "-N", "-q", "-e", "scr.interactive=false", "-e", "scr.color=0", "-c", "Lc", "--"],
++                stdin=subprocess.DEVNULL,
+                 stdout=subprocess.PIPE,
+                 stderr=subprocess.PIPE,
+                 text=True,
+@@ -252,6 +255,7 @@ class RizinBackend(BaseBackend):
+                     big_endian=big_endian,
+                     cpu=rz_cpu,
+                     commands=f"aa; s 0x{target_addr:x}; af; pdg",
++                    with_sleigh=True,
+                 )
+             except Exception as exc:
+                 return {"success": False, "error": str(exc)}
+@@ -259,6 +263,9 @@ class RizinBackend(BaseBackend):
+         code = (out or "").strip()
+         if not code:
+             return {"success": False, "error": f"rz-ghidra не вернул псевдо-C для адреса 0x{target_addr:04X}."}
++        if "Ghidra Decompiler Error:" in code:
++            err_line = next((ln.strip() for ln in code.splitlines() if "Ghidra Decompiler Error:" in ln), code[:200])
++            return {"success": False, "error": err_line}
+         return {
+             "success": True,
+             "address": target_addr,
+@@ -384,6 +391,7 @@ class RizinBackend(BaseBackend):
+                             big_endian=big_endian,
+                             cpu=str(rz_cpu) if rz_cpu else None,
+                             commands="; ".join(sub_cmds),
++                            with_sleigh=bool(want_pdg_addrs),
+                         )
+                         _parse_tagged_rz_output(out2, m_var, m_pdg, all_vars, decompiled)
+                     except Exception as exc:
+@@ -443,6 +451,23 @@ class RizinBackend(BaseBackend):
+             return {"success": False, "error": f"Rizin не вернул CFG для 0x{target_addr:04X}."}
+         return {"success": True, "address": target_addr, "cfg": parsed[0]}
+ 
++    @staticmethod
++    def _find_sleigh_home(exe: Path) -> Optional[Path]:
++        """Ищет каталог `rz_ghidra_sleigh` рядом с `rizin.exe` (в т.ч. в портативной сборке Cutter)."""
++        root_dir = exe.parent.parent if exe.parent.name.lower() == "bin" else exe.parent
++        direct = root_dir / "lib" / "rizin" / "plugins" / "rz_ghidra_sleigh"
++        if direct.is_dir():
++            return direct.resolve()
++        for pat in (
++            "lib/**/plugins/rz_ghidra_sleigh",
++            "plugins/**/rz_ghidra_sleigh",
++            "share/**/rz_ghidra_sleigh",
++        ):
++            for cand in sorted(root_dir.glob(pat)):
++                if cand.is_dir():
++                    return cand.resolve()
++        return None
++
+     def _run_rizin_cmd(
+         self,
+         exe: Path,
+@@ -454,6 +479,7 @@ class RizinBackend(BaseBackend):
+         big_endian: bool,
+         cpu: Optional[str],
+         commands: str,
++        with_sleigh: bool = False,
+     ) -> str:
+         cmd = [
+             str(exe),
+@@ -461,12 +487,21 @@ class RizinBackend(BaseBackend):
+             "-q",
+             "-e", "scr.interactive=false",
+             "-e", "scr.color=0",
+-            "-e", "cfg.sandbox=true",
+-            "-e", f"cfg.bigendian={'true' if big_endian else 'false'}",
++        ]
++        # Передаём ghidra.sleighhome ДО включения cfg.sandbox=true (в портативном Cutter он по умолчанию пуст)
++        if with_sleigh:
++            sleigh_dir = self._find_sleigh_home(exe)
++            if sleigh_dir is not None:
++                cmd.extend(["-e", f"ghidra.sleighhome={sleigh_dir.as_posix()}"])
++        cmd.extend(["-e", "cfg.sandbox=true"])
++        # В Rizin 0.9+ `-e cfg.bigendian=...` запрещён; endianness задаётся флагом `-E` (big-endian)
++        if big_endian:
++            cmd.append("-E")
++        cmd.extend([
+             "-a", arch,
+             "-b", str(bits),
+             "-m", f"0x{base_addr:x}",
+-        ]
++        ])
+         if cpu:
+             cmd.extend(["-e", f"asm.cpu={cpu}"])
+         cmd.extend(["-c", commands, str(bin_file)])
+@@ -474,6 +509,7 @@ class RizinBackend(BaseBackend):
+         try:
+             proc = subprocess.run(
+                 cmd,
++                stdin=subprocess.DEVNULL,
+                 stdout=subprocess.PIPE,
+                 stderr=subprocess.PIPE,
+                 text=True,
+diff --git a/tests/test_stage11_stage6d_rizin_and_graphs.py b/tests/test_stage11_stage6d_rizin_and_graphs.py
+index c06ea03..4cef5f0 100644
+--- a/tests/test_stage11_stage6d_rizin_and_graphs.py
++++ b/tests/test_stage11_stage6d_rizin_and_graphs.py
+@@ -143,6 +143,10 @@ def test_parse_tagged_rz_output():
+     _parse_tagged_rz_output(raw, "__V__", "__P__", all_vars, decompiled)
+     assert all_vars == {16: [{"name": "x", "type": "uint8_t"}]}
+     assert "return 1;" in decompiled[40]
++    # Ошибка Ghidra Decompiler Error не должна попадать в decompiled
++    err_dec: dict = {}
++    _parse_tagged_rz_output("__P__8\nGhidra Decompiler Error: No sleigh specification\n", "__V__", "__P__", {}, err_dec)
++    assert err_dec == {}
+ 
+ 
+ @pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable stub")
+@@ -151,6 +155,10 @@ def test_rizin_backend_analyze_decompile_cfg(tmp_path: Path):
+     fw = tmp_path / "fw.bin"
+     fw.write_bytes(b"\x00\x00" * 64)
+ 
++    # Создаём рядом lib/rizin/plugins/rz_ghidra_sleigh — проверяем автопроброс ghidra.sleighhome
++    sleigh = tmp_path / "lib" / "rizin" / "plugins" / "rz_ghidra_sleigh"
++    sleigh.mkdir(parents=True)
++
+     rz = RizinBackend(custom_rizin_path=str(stub))
+     assert rz.supports_decompile is False  # на классе остаётся False
+ 
+@@ -174,6 +182,10 @@ def test_rizin_backend_analyze_decompile_cfg(tmp_path: Path):
+ 
+     log_txt = (tmp_path / "rizin_args.log").read_text(encoding="utf-8")
+     assert "cfg.sandbox=true" in log_txt
++    assert "cfg.bigendian" not in log_txt
++    assert f"ghidra.sleighhome={sleigh.resolve().as_posix()}" in log_txt
++    assert "-c Lc --" in log_txt
++    assert "scr.interactive=false" in log_txt
+     assert "-N" in log_txt
+     assert "-q" in log_txt
+ 
+diff --git a/tests/test_stage5_agent_and_multiarch.py b/tests/test_stage5_agent_and_multiarch.py
+index 4993149..311c86e 100644
+--- a/tests/test_stage5_agent_and_multiarch.py
++++ b/tests/test_stage5_agent_and_multiarch.py
+@@ -428,7 +428,8 @@ def test_rizin_and_ghidra_and_capstone_backends(tmp_path: Path):
+         return subprocess.CompletedProcess(cmd, 0, stdout=rz_out, stderr="")
+     with patch("core.backends.rizin_backend.subprocess.run", side_effect=fake_rz_run):
+         res = rz.disassemble(fw, mcu_type="mpc5554_ecu")
+-    assert "-N" in captured[0] and "cfg.sandbox=true" in captured[0] and "cfg.bigendian=true" in captured[0]
++    assert "-N" in captured[0] and "cfg.sandbox=true" in captured[0] and "-E" in captured[0]
++    assert not any("cfg.bigendian" in tok for tok in captured[0])
+     assert res["architecture"] == "ppc"
+     assert res["stats"]["instructions"] == 1
+ 
+diff --git a/tools/install_rizin.py b/tools/install_rizin.py
+index db56aa5..10890c3 100644
+--- a/tools/install_rizin.py
++++ b/tools/install_rizin.py
+@@ -163,6 +163,7 @@ def _check_installed_exe(exe: Path) -> dict[str, Any]:
+     try:
+         r = subprocess.run(
+             [str(exe), "-v"],
++            stdin=subprocess.DEVNULL,
+             stdout=subprocess.PIPE,
+             stderr=subprocess.PIPE,
+             text=True,
+@@ -176,7 +177,8 @@ def _check_installed_exe(exe: Path) -> dict[str, Any]:
+         pass
+     try:
+         r2 = subprocess.run(
+-            [str(exe), "-N", "-q", "-e", "scr.color=0", "-c", "Lc", "-"],
++            [str(exe), "-N", "-q", "-e", "scr.interactive=false", "-e", "scr.color=0", "-c", "Lc", "--"],
++            stdin=subprocess.DEVNULL,
+             stdout=subprocess.PIPE,
+             stderr=subprocess.PIPE,
+             text=True,
+-- 
+2.47.3
+

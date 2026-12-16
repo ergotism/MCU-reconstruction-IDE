@@ -428,7 +428,8 @@ def test_rizin_and_ghidra_and_capstone_backends(tmp_path: Path):
         return subprocess.CompletedProcess(cmd, 0, stdout=rz_out, stderr="")
     with patch("core.backends.rizin_backend.subprocess.run", side_effect=fake_rz_run):
         res = rz.disassemble(fw, mcu_type="mpc5554_ecu")
-    assert "-N" in captured[0] and "cfg.sandbox=true" in captured[0] and "cfg.bigendian=true" in captured[0]
+    assert "-N" in captured[0] and "cfg.sandbox=true" in captured[0] and "-E" in captured[0]
+    assert not any("cfg.bigendian" in tok for tok in captured[0])
     assert res["architecture"] == "ppc"
     assert res["stats"]["instructions"] == 1
 
