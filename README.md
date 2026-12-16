@@ -42,6 +42,10 @@
   - внутрипроцедурный **Data-Flow** анализ (распространение констант с учётом CFG, 16-битных пар, переноса `subi`/`sbci` и вызовов, backward liveness) и вывод прототипов **AVR-GCC ABI** (аргументы/возврат в `r25:r16`, стековые фреймы `Y`, аннотация константных аргументов на вызовах);
   - распознавание идиом (критические секции `in SREG / cli / out SREG`, `wdr`, `sleep`, `reti`, CRT-пролог, расчёт baudrate `UBRRn` по `F_CPU`, короткие задержки `sbiw + brne` и вложенные `_delay_ms`, циклы ожидания polling/halt), привязка строк, детектор `switch/case` (`ijmp`/таблица переходов и каскады `cpi+breq`), структур (`ldd`/`std`) и таблиц во Flash (`PROGMEM` через `lpm`/`elpm`);
   - автоименование `sub_XXXX` по используемой периферии, сводки функций с Xrefs и находки `isr_nesting` (`sei` внутри ISR), `isr_race` (неатомарный доступ к 16-битной переменной без `cli`) и `wdt_busy_wait` (циклы ожидания и `rjmp .` без `wdr` при активном Watchdog);
+  - распознавание стандартных функций **`avr-libc` / `libgcc` / Arduino Core** по маскированным байтовым и мнемоническим сигнатурам (плюс загрузка пользовательских `.json`-сигнатур);
+  - импорт символов из **`.elf`** (ELF32/ELF64, LE/BE, чистый Python, с маппингом AVR Flash/SRAM/EEPROM), **`.map`** (GNU `ld`) и **`.sym`** (`nm`) в слой `imported` (ниже `user`, выше `ai`/`auto`);
+  - безопасная загрузка официальных описаний периферии **ATDF** (AVR) и **CMSIS-SVD** (ARM Cortex-M / RISC-V, с блокировкой `DOCTYPE`/`ENTITY`) для расшифровки дополнительных SFR и 32-битных MMIO-регистров;
+  - бинарный diff двух прошивок (`.hex`/`.bin`) и **«вычитание пустого скетча»** Arduino (позиционно-независимые отпечатки функций ASM, выделение уникального пользовательского кода и пометка тегами в `AnalysisDB`);
   - переключение детализации (**«Компактный» / «Подробный»**), визуальной подмены операндов (**«Подменять имена»**) и скрытия слоя **`[AUTO]`**.
 - **Декомпилировать и восстанавливать C/C++:**
   - генерировать оффлайн компилируемый **C-скелет** из `AnalysisDB`;
@@ -292,9 +296,13 @@ MCU-reconstruction-IDE/
 │   ├── analysis/
 │   │   ├── analysis_db.py              # AnalysisDB (слои, xrefs, bookmarks, Undo/Redo, overlay)
 │   │   ├── avr_hardware_defs.py        # Карты SFR, битов, пинов, AVR_SRAM_BOUNDS, парсер io*.h
-│   │   ├── static_analyzer.py          # StaticAnalysisPipeline и 4 базовых прохода (6 в default_passes)
+│   │   ├── static_analyzer.py          # StaticAnalysisPipeline (7 проходов в default_passes)
 │   │   ├── dataflow.py                 # Внутрипроцедурный Data-Flow (константы, liveness) и AVR-GCC ABI
 │   │   ├── deep_passes.py              # Проходы Stage 6B (DataFlowAndAbiPass, StructuresAndTablesPass)
+│   │   ├── signatures.py               # Сигнатуры avr-libc / libgcc / Arduino Core + JSON
+│   │   ├── symbol_importer.py          # Импорт .elf (ELF32/64) / .map / .sym в слой imported
+│   │   ├── device_desc.py              # Безопасные парсеры ATDF (AVR) и CMSIS-SVD (ARM/RISC-V)
+│   │   ├── firmware_diff.py            # Бинарный diff и «вычитание пустого скетча» Arduino
 │   │   ├── c_skeleton.py               # Генератор оффлайн C/C++ скелета (типы, PROGMEM, прототипы)
 │   │   ├── code_tools.py               # Qt-free навигация и оглавление ASM/C++
 │   │   ├── binary_inspector.py         # Строки, чтение байт, энтропия Шеннона
@@ -316,7 +324,7 @@ MCU-reconstruction-IDE/
 │   ├── highlighters.py                 # AsmHighlighter, CppHighlighter
 │   ├── theme_manager.py                # Темы и палитры редактора
 │   └── widgets/                        # code_editor, ai_dock, git_window, git_widget,
-│                                       # xrefs_dialog, settings_dialog, serial_dock, ...
+│                                       # xrefs_dialog, firmware_diff_dialog, settings_dialog, ...
 └── tests/                              # pytest-наборы (test_stage1..8, p0, p1) и test_full_audit.py
 ```
 
@@ -546,10 +554,10 @@ class MyBackend(BaseBackend):
 
 ## 7. Чего ещё нет и что нужно доработать
 
-### Известные ограничения текущей версии (Stage 6B)
-- **Не-AVR архитектуры работают только в режиме Read-Only:** обратная сборка, побитовый round-trip, дамп/прошивка и встроенные карты SFR реализованы только для AVR.
+### Известные ограничения текущей версии (Stage 6C)
+- **Не-AVR архитектуры работают только в режиме Read-Only:** обратная сборка, побитовый round-trip, дамп/прошивка и встроенные карты SFR реализованы только для AVR. При этом для ARM Cortex-M и RISC-V теперь можно загружать официальные **CMSIS-SVD** файлы для расшифровки 32-битных MMIO-регистров (через `Инструменты → Загрузить описание МК (ATDF/SVD)...`).
 - **Нет автоматического скачивания Rizin / `rz-ghidra`:** на Windows (~134 МБ) и Linux утилита ставится отдельной командой `python tools/install_rizin.py` или кнопкой в Настройках.
-- **Нет встроенного анализатора для не-AVR:** `StaticAnalysisPipeline` на ARM/RISC-V/TriCore/PowerPC не падает, но выполняет только базовый fallback без расшифровки периферии.
+- **Data-Flow анализ и сигнатуры по умолчанию ориентированы на AVR:** для не-AVR пользователь может подключить свои сигнатуры (`.json`) и SVD-описания.
 - **Поведенческая верификация (V2)** зависит от внешнего `simavr` (под Windows часто требует сборки из исходников или WSL).
 - **Data-Flow анализ работает внутрипроцедурно:** сложные межпроцедурные преобразования указателей, неконстантные вызовы `icall` и функции длиной более 4000 инструкций (где включается быстрый линейный режим) анализируются консервативно.
 - **Окно Xrefs открывается по запросу (`X` / ПКМ):** постоянной вкладки Xrefs или визуального графа вызовов (Call Graph) пока нет.
@@ -561,11 +569,7 @@ class MyBackend(BaseBackend):
 - **Stage 5B — Интеграция `arduino-cli`:** сборка полноценных `.ino`-скетчей, установка ядер и библиотек Arduino прямо из IDE.
 - **Stage 5C — Железо ARM и ESP32:** дамп/прошивка и отладка через `openocd` / `st-flash` / `pyocd` и `esptool`.
 - ~~**Stage 6B — Глубокий статический анализ**~~ *(выполнено)*: Data-Flow / константы и маски SFR, AVR-GCC ABI и стековые фреймы, `switch/case`, структуры `ldd`/`std`, `PROGMEM`-таблицы и `wdt_busy_wait`.
-- **Stage 6C — Сигнатуры, импорт символов и сравнение прошивок:**
-  - распознавание стандартных функций `avr-libc` / Arduino Core по сигнатурам;
-  - импорт `.elf`, `.map`, `.sym` в слой `imported`;
-  - загрузка описаний регистров из официальных **ATDF** (AVR) и **SVD** (ARM Cortex-M / RISC-V);
-  - бинарный diff двух прошивок и «вычитание пустого скетча» Arduino (чтобы сразу отделить пользовательский код от ядра).
+- ~~**Stage 6C — Сигнатуры, импорт символов и сравнение прошивок**~~ *(выполнено)*: сигнатуры `avr-libc`/`libgcc`/Arduino Core (+ JSON), импорт `.elf`/`.map`/`.sym` в слой `imported`, парсеры ATDF/SVD, бинарный diff и «вычитание пустого скетча» Arduino.
 - **Stage 6D — Полная интеграция Rizin / `rz-ghidra` и визуализация:**
   - импорт `aflj` / `afvj` / `axj` / `pdg` в `AnalysisDB`;
   - постоянная вкладка Xrefs и интерактивный граф вызовов (Call Graph) / CFG.

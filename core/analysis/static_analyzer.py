@@ -127,6 +127,7 @@ class StaticAnalysisReport:
     sfr_masks_decoded: int = 0
     functions_total: int = 0
     functions_renamed: int = 0
+    signatures_matched: int = 0
     prototypes_inferred: int = 0
     symbols_added: int = 0
     comments_added: int = 0
@@ -149,7 +150,7 @@ class StaticAnalysisReport:
             f"Проходы: {', '.join(self.passes_run) or 'нет'} | время: {self.elapsed_s:.2f} с",
             f"Инструкций разобрано: {self.instructions_parsed} (пропущено 0xFF-пустот: {self.skipped_ff_insns})",
             f"SFR/регистров расшифровано: {self.sfr_hits} (масок: {self.sfr_masks_decoded}) | строк привязано: {self.strings_linked}",
-            f"Функций переименовано: {self.functions_renamed} / {self.functions_total} | прототипов ABI: {self.prototypes_inferred}",
+            f"Функций переименовано: {self.functions_renamed} / {self.functions_total} | сигнатур: {self.signatures_matched} | прототипов ABI: {self.prototypes_inferred}",
             f"Переменных (SRAM): {self.symbols_added} | структур: {self.structs_found} | PROGMEM-таблиц: {self.progmem_tables_found}",
             f"Конструкций switch: {self.switches_found} | циклов ожидания (polling/halt): {self.busy_waits_found}",
             f"Комментариев: {self.comments_added} (компактных: {self.comments_compact}, подробных: {self.comments_verbose})",
@@ -171,6 +172,7 @@ class StaticAnalysisReport:
             "sfr_masks_decoded": self.sfr_masks_decoded,
             "functions_total": self.functions_total,
             "functions_renamed": self.functions_renamed,
+            "signatures_matched": self.signatures_matched,
             "prototypes_inferred": self.prototypes_inferred,
             "symbols_added": self.symbols_added,
             "comments_added": self.comments_added,
@@ -208,6 +210,8 @@ class AnalysisContext:
         f_cpu: int,
         hw_defs: HardwareDefs,
         inspector: Optional[BinaryInspector] = None,
+        device_desc: Optional[Any] = None,
+        signature_db: Optional[Any] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
         progress_cb: Optional[Callable[[str], None]] = None,
     ):
@@ -218,6 +222,8 @@ class AnalysisContext:
         self.f_cpu = f_cpu
         self.hw_defs = hw_defs
         self.inspector = inspector
+        self.device_desc = device_desc
+        self.signature_db = signature_db
         self.cancel_check = cancel_check
         self.progress_cb = progress_cb
 
@@ -246,9 +252,10 @@ class AnalysisContext:
         self.strings_linked: int = 0
         self.string_by_addr: Dict[int, str] = {}
 
-        # Структуры Stage 6B (Data-Flow, ABI, switch, struct, PROGMEM)
+        # Структуры Stage 6B/6C (Data-Flow, ABI, switch, struct, PROGMEM, сигнатуры)
         self.func_df: Dict[str, Any] = {}
         self.func_signatures: Dict[str, Any] = {}
+        self.func_sig_matches: Dict[str, Any] = {}
         self.func_df_baud: Dict[str, Tuple[int, int]] = {}
         self.func_df_delay_ms: Dict[str, float] = {}
         self.func_extra_tags: Dict[str, List[str]] = defaultdict(list)
@@ -257,6 +264,7 @@ class AnalysisContext:
         self.structs_found: int = 0
         self.progmem_tables_found: int = 0
         self.busy_waits_found: int = 0
+        self.signatures_matched: int = 0
 
         # Отложенные записи в AnalysisDB (слой "auto")
         self.pending_func_names: Dict[str, Tuple[str, str]] = {}     # addr_hex -> (name, rationale)
@@ -421,6 +429,8 @@ class HardwareSfrPass(AnalysisPass):
 
     def run(self, ctx: AnalysisContext) -> None:
         if ctx.architecture != "avr":
+            if ctx.device_desc is not None:
+                _annotate_svd_mmio(ctx)
             return
         hw = ctx.hw_defs
         for idx, ins in enumerate(ctx.instructions):
@@ -1010,6 +1020,50 @@ class FunctionsAndFindingsPass(AnalysisPass):
         return None
 
 
+class SignatureMatchPass(AnalysisPass):
+    """Проход 6: сопоставление функций со встроенными и пользовательскими сигнатурами."""
+
+    name = "signatures"
+
+    def run(self, ctx: AnalysisContext) -> None:
+        from core.analysis.signatures import run_signature_pass
+
+        run_signature_pass(ctx)
+
+
+_MMIO_HEX_RE = re.compile(r"\b(?:0x([0-9a-fA-F]{6,8})|([0-9a-fA-F]{8}))\b")
+
+
+def _annotate_svd_mmio(ctx: AnalysisContext) -> None:
+    """Аннотирует обращения к 32-битным MMIO-регистрам по загруженному SVD (ARM/RISC-V)."""
+    desc = ctx.device_desc
+    if desc is None or not getattr(desc, "registers", None):
+        return
+    for idx, ins in enumerate(ctx.instructions):
+        if idx % 4096 == 0:
+            ctx.check_cancelled()
+        if ins.is_raw:
+            continue
+        blob = f"{ins.ops_raw} {ins.comment}"
+        seen_here: Set[int] = set()
+        for m in _MMIO_HEX_RE.finditer(blob):
+            hex_s = m.group(1) or m.group(2)
+            addr = int(hex_s, 16)
+            if addr == ins.addr or addr in seen_here:
+                continue
+            rdesc = desc.lookup_address(addr)
+            if rdesc is None:
+                continue
+            seen_here.add(addr)
+            note = f"MMIO: {rdesc.full_name} (0x{addr:08X})"
+            if rdesc.description:
+                note += f" — {rdesc.description[:80]}"
+            ctx.add_comment(ins.addr_hex, note, kind="eol", verbosity="compact")
+            ctx.sfr_hits += 1
+            if ins.func_addr_hex and rdesc.peripheral:
+                ctx.func_peripherals[ins.func_addr_hex][rdesc.peripheral.lower()] += 1
+
+
 def default_passes() -> List[AnalysisPass]:
     from core.analysis.deep_passes import DataFlowAndAbiPass, StructuresAndTablesPass
 
@@ -1019,6 +1073,7 @@ def default_passes() -> List[AnalysisPass]:
         IdiomsAndStringsPass(),
         DataFlowAndAbiPass(),
         FunctionsAndFindingsPass(),
+        SignatureMatchPass(),
         StructuresAndTablesPass(),
     ]
 
@@ -1039,6 +1094,8 @@ class StaticAnalysisPipeline:
         f_cpu: Optional[int] = None,
         toolchain_bin_dir: Optional[str] = None,
         inspector: Optional[BinaryInspector] = None,
+        device_desc: Optional[Any] = None,
+        signature_db: Optional[Any] = None,
         clear_previous_auto: bool = True,
         cancel_check: Optional[Callable[[], bool]] = None,
         progress_cb: Optional[Callable[[str], None]] = None,
@@ -1050,6 +1107,8 @@ class StaticAnalysisPipeline:
         freq = int(f_cpu or prof.get("f_cpu") or 16_000_000)
 
         hw_defs = get_hardware_defs(mcu, board_id=board_id, toolchain_bin_dir=toolchain_bin_dir) if arch == "avr" else HardwareDefs(mcu_type=mcu, sram_start=0, sram_end=0, io_mem_offset=0)
+        if device_desc is not None and arch == "avr" and hasattr(device_desc, "merge_into_hardware_defs"):
+            hw_defs = device_desc.merge_into_hardware_defs(hw_defs)
         ctx = AnalysisContext(
             raw_asm=raw_asm or "",
             db=db,
@@ -1058,6 +1117,8 @@ class StaticAnalysisPipeline:
             f_cpu=freq,
             hw_defs=hw_defs,
             inspector=inspector,
+            device_desc=device_desc,
+            signature_db=signature_db,
             cancel_check=cancel_check,
             progress_cb=progress_cb,
         )
@@ -1130,7 +1191,7 @@ class StaticAnalysisPipeline:
                 except ValueError:
                     pass
 
-            for faddr in sorted(ctx.func_signatures.keys()):
+            for faddr in sorted(set(ctx.func_signatures.keys()) | set(ctx.func_sig_matches.keys())):
                 if faddr in ctx.pending_func_summaries:
                     continue
                 proto = _format_func_prototype(ctx, db, faddr)
@@ -1195,10 +1256,14 @@ class StaticAnalysisPipeline:
         report.structs_found = ctx.structs_found
         report.progmem_tables_found = ctx.progmem_tables_found
         report.busy_waits_found = ctx.busy_waits_found
+        report.signatures_matched = ctx.signatures_matched
 
 
 def _format_func_prototype(ctx: AnalysisContext, db: AnalysisDB, faddr: str) -> str:
     """Форматирует C-прототип функции с её финальным именем после переименования."""
+    hit = ctx.func_sig_matches.get(faddr)
+    if hit is not None and getattr(hit.rule, "prototype", ""):
+        return str(hit.rule.prototype).strip()
     sig = ctx.func_signatures.get(faddr)
     if sig is None:
         return ""

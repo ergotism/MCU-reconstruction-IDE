@@ -35,7 +35,11 @@ from core.analysis.code_tools import (
     find_asm_symbol_line,
     find_cpp_definition,
 )
+from core.analysis.device_desc import DeviceDescription, load_device_description
+from core.analysis.firmware_diff import FunctionDiffReport, apply_subtraction_to_db
+from core.analysis.signatures import SignatureDatabase
 from core.analysis.static_analyzer import StaticAnalysisPipeline
+from core.analysis.symbol_importer import apply_imported_symbols, import_symbols_file
 from core.backends.base_backend import BaseBackend
 from core.backends.registry import default_backend_registry
 from core.backends.rizin_backend import RizinBackend
@@ -57,6 +61,7 @@ from gui.widgets.agent_review_dialog import AgentReviewDialog
 from gui.widgets.ai_dock import AIDockWidget
 from gui.widgets.code_editor import CodeEditor, FindReplaceBar
 from gui.widgets.dump_mcu_dialog import DumpMcuDialog
+from gui.widgets.firmware_diff_dialog import FirmwareDiffDialog
 from gui.widgets.flash_mcu_dialog import FlashMcuDialog
 from gui.widgets.git_window import GitWindow
 from gui.widgets.help_dialog import HelpDialog
@@ -157,6 +162,8 @@ class PipelineWorker(QThread):
                     f_cpu=self.kwargs.get("f_cpu"),
                     toolchain_bin_dir=self.kwargs.get("toolchain_bin_dir"),
                     inspector=self.kwargs.get("inspector"),
+                    device_desc=self.kwargs.get("device_desc"),
+                    signature_db=self.kwargs.get("signature_db"),
                     clear_previous_auto=True,
                     cancel_check=lambda: self.cancel_event.is_set() or self.isInterruptionRequested(),
                     progress_cb=self.progress.emit,
@@ -345,6 +352,8 @@ class MainWindow(QMainWindow):
         self._nav_forward: list[int] = []
         self.disasm_meta: dict | None = None
         self.binary_inspector: BinaryInspector | None = None
+        self._device_desc: DeviceDescription | None = None
+        self._signature_db: SignatureDatabase | None = None
         self.git_tracker: ProjectGitTracker | None = None
         self.agent_history: list[dict[str, str]] = []
         self.worker: PipelineWorker | None = None
@@ -467,6 +476,11 @@ class MainWindow(QMainWindow):
         self.act_m_compile = self.tools_menu.addAction(tr("btn_compile_cpp"), self.action_compile_cpp)
         self.act_m_syntax = self.tools_menu.addAction(tr("btn_check_syntax"), self.action_check_cpp_syntax)
         self.act_m_verify_io = self.tools_menu.addAction(tr("btn_verify_io"), self.action_verify_io)
+        self.tools_menu.addSeparator()
+        self.act_m_import_sym = self.tools_menu.addAction(tr("btn_import_symbols"), self.action_import_symbols)
+        self.act_m_load_desc = self.tools_menu.addAction(tr("btn_load_device_desc"), self.action_load_device_desc)
+        self.act_m_load_sigs = self.tools_menu.addAction(tr("btn_load_signatures"), self.action_load_signatures)
+        self.act_m_fw_diff = self.tools_menu.addAction(tr("btn_firmware_diff"), self.action_firmware_diff)
         self.tools_menu.addSeparator()
         self.act_m_git = self.tools_menu.addAction(tr("btn_open_git"), self.action_open_git_window)
         self.act_m_git.setShortcut(QKeySequence("Ctrl+Shift+G"))
@@ -1035,6 +1049,10 @@ class MainWindow(QMainWindow):
         self.act_m_compile.setText(tr("btn_compile_cpp"))
         self.act_m_syntax.setText(tr("btn_check_syntax"))
         self.act_m_verify_io.setText(tr("btn_verify_io"))
+        self.act_m_import_sym.setText(tr("btn_import_symbols"))
+        self.act_m_load_desc.setText(tr("btn_load_device_desc"))
+        self.act_m_load_sigs.setText(tr("btn_load_signatures"))
+        self.act_m_fw_diff.setText(tr("btn_firmware_diff"))
         self.act_m_git.setText(tr("btn_open_git"))
         self.act_m_git_term.setText(tr("btn_git_terminal"))
 
@@ -1599,6 +1617,8 @@ class MainWindow(QMainWindow):
             f_cpu=self.current_f_cpu,
             toolchain_bin_dir=tc_bin,
             inspector=self.binary_inspector,
+            device_desc=self._device_desc,
+            signature_db=self._signature_db,
         )
 
     def action_clear_auto_layer(self) -> None:
@@ -1611,6 +1631,109 @@ class MainWindow(QMainWindow):
         self._persist_analysis_db()
         self._refresh_analysis_views()
         self.statusBar().showMessage(f"Слой [AUTO] очищен (удалено записей: {removed}). Можно отменить через Undo.")
+
+    def action_import_symbols(self) -> None:
+        if self.worker is not None and self.worker.isRunning():
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Импорт символов (.elf / .map / .sym)",
+            "",
+            "Symbols (*.elf *.axf *.out *.map *.sym *.syms *.nm);;All (*.*)",
+        )
+        if not path:
+            return
+        try:
+            fmt, syms = import_symbols_file(path, mcu_type=self.current_mcu)
+            rep = apply_imported_symbols(self.analysis_db, syms, source_name=Path(path).name, fmt=fmt)
+        except Exception as exc:
+            QMessageBox.critical(self, "Ошибка импорта символов", str(exc))
+            return
+        self._persist_analysis_db()
+        self._refresh_analysis_views()
+        self._auto_commit(f"Import symbols ({fmt}) [imported]")
+        self.statusBar().showMessage(
+            f"Импортировано ({fmt.upper()}): ф-ций={rep.functions_applied}, "
+            f"переменных={rep.variables_applied}, меток={rep.labels_applied}."
+        )
+        QMessageBox.information(self, "Импорт символов", rep.format_summary())
+
+    def action_load_device_desc(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Загрузить описание МК (ATDF / SVD)",
+            "",
+            "Device Descriptions (*.atdf *.svd *.xml);;All (*.*)",
+        )
+        if not path:
+            return
+        try:
+            desc = load_device_description(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Ошибка загрузки ATDF/SVD", str(exc))
+            return
+        self._device_desc = desc
+        summary = desc.format_summary()
+        self.statusBar().showMessage(f"{summary} (будет использовано при Автоанализе)")
+        QMessageBox.information(
+            self,
+            "Описание МК загружено",
+            f"{summary}\n\nЗапустите «Автоанализ (без AI)», чтобы применить регистры к листингу.",
+        )
+
+    def action_load_signatures(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Загрузить пользовательские сигнатуры (.json)",
+            "",
+            "JSON Signatures (*.json);;All (*.*)",
+        )
+        if not path:
+            return
+        try:
+            sdb = SignatureDatabase.from_json_file(path, include_builtin=True)
+        except Exception as exc:
+            QMessageBox.critical(self, "Ошибка загрузки сигнатур", str(exc))
+            return
+        self._signature_db = sdb
+        msg = f"Загружено сигнатур (включая встроенные): {len(sdb.rules)} ({Path(path).name})."
+        self.statusBar().showMessage(msg)
+        QMessageBox.information(self, "Сигнатуры загружены", msg)
+
+    def action_firmware_diff(self) -> None:
+        from core.analysis.avr_hardware_defs import AVR_SRAM_BOUNDS
+
+        orig_fw = self.pm.get_original_firmware_path() if self.current_project_dir else None
+        raw_asm = self._get_raw_asm()
+        sram_start = AVR_SRAM_BOUNDS.get((self.current_mcu or "").lower(), (0x0100, 0))[0]
+        dlg = FirmwareDiffDialog(
+            target_bin_path=orig_fw,
+            target_asm=raw_asm,
+            target_db=self.analysis_db,
+            sram_start=sram_start,
+            parent=self,
+        )
+        dlg.address_selected.connect(self._jump_to_asm_target)
+
+        def _on_apply(fn_report: FunctionDiffReport) -> None:
+            counts = apply_subtraction_to_db(self.analysis_db, fn_report, propagate_names=True)
+            self._persist_analysis_db()
+            self._refresh_analysis_views()
+            self._auto_commit(f"Firmware diff subtraction ({fn_report.base_label}) [auto]")
+            QMessageBox.information(
+                dlg,
+                "Теги применены [auto]",
+                f"Совпало с базой: {counts['base_exact']} (переименовано: {counts['renamed']})\n"
+                f"Изменено: {counts['modified']}\n"
+                f"Уникальный пользовательский код: {counts['user_code']}\n\n"
+                "Изменения записаны в слой [auto] и отменяются через Undo.",
+            )
+
+        dlg.apply_requested.connect(_on_apply)
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     # --- Интерактивные инструменты ASM и C++ ---
 
@@ -2367,6 +2490,8 @@ class MainWindow(QMainWindow):
                     self.statusBar().showMessage("Статический автоанализ отменён пользователем.")
                 else:
                     extras = []
+                    if report.signatures_matched:
+                        extras.append(f"сиг={report.signatures_matched}")
                     if report.prototypes_inferred:
                         extras.append(f"прото={report.prototypes_inferred}")
                     if report.switches_found:

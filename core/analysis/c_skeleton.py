@@ -16,7 +16,7 @@ from core.mcu_profiles import get_mcu_profile
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PROTO_RE = re.compile(
-    r"^(?:static\s+)?(?P<ret>[A-Za-z_][A-Za-z0-9_\s\*]*?)\s+"
+    r"^(?:static\s+)?(?P<ret>[A-Za-z_][A-Za-z0-9_\s\*]*?[\s\*])"
     r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\((?P<params>[^;{}]*)\)\s*;?$"
 )
 
@@ -127,7 +127,9 @@ def generate_c_skeleton(
             layer = str(g.get("layer") or "original")
             xrefs = db.get_xrefs(str(g["address"]))
             xr_note = f" | xrefs: {len(xrefs)}" if xrefs else ""
-            lines.append(f"{vtype} {gname};  // {g['address']} [{layer}]{xr_note}")
+            m_arr = re.fullmatch(r"(.+?)\s*(\[\d+\])", vtype)
+            decl = f"{m_arr.group(1)} {gname}{m_arr.group(2)}" if m_arr else f"{vtype} {gname}"
+            lines.append(f"{decl};  // {g['address']} [{layer}]{xr_note}")
         lines.append("")
 
     # Функции и прерывания

@@ -498,6 +498,7 @@ class HardwareDefs:
     io_regs: Dict[int, RegisterInfo] = field(default_factory=dict)
     mem_regs: Dict[int, RegisterInfo] = field(default_factory=dict)
     pin_map: Dict[Tuple[str, int], str] = field(default_factory=dict)
+    extra_bit_names: Dict[str, Dict[int, str]] = field(default_factory=dict)
     sram_start: int = 0x0100
     sram_end: int = 0x0900
     io_mem_offset: int = 0x20  # 0x00 для AVRxt (ATmega4809)
@@ -526,7 +527,7 @@ class HardwareDefs:
             bname = f"{prefix}{reg_info.port_letter}{b}"
             pin = self.pin_label(reg_info.port_letter, b)
             return f"{bname} ({pin})" if pin else bname
-        bmap = COMMON_BIT_NAMES.get(reg_info.name)
+        bmap = self.extra_bit_names.get(reg_info.name) or COMMON_BIT_NAMES.get(reg_info.name)
         if bmap and b in bmap:
             return bmap[b]
         return f"bit{b}"
@@ -575,7 +576,7 @@ class HardwareDefs:
                     short_pin = pin.split(" / ")[0] if pin else ""
                     bits_txt.append(f"{prefix}{reg_info.port_letter}{b} [{short_pin}]" if short_pin else f"{prefix}{reg_info.port_letter}{b}")
         else:
-            bmap = COMMON_BIT_NAMES.get(name)
+            bmap = self.extra_bit_names.get(name) or COMMON_BIT_NAMES.get(name)
             if bmap:
                 for b in range(7, -1, -1):
                     if val & (1 << b):
