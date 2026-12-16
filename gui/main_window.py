@@ -2366,10 +2366,20 @@ class MainWindow(QMainWindow):
                 if report.cancelled:
                     self.statusBar().showMessage("Статический автоанализ отменён пользователем.")
                 else:
+                    extras = []
+                    if report.prototypes_inferred:
+                        extras.append(f"прото={report.prototypes_inferred}")
+                    if report.switches_found:
+                        extras.append(f"switch={report.switches_found}")
+                    if report.structs_found:
+                        extras.append(f"struct={report.structs_found}")
+                    if report.progmem_tables_found:
+                        extras.append(f"PROGMEM={report.progmem_tables_found}")
+                    extra_s = f", {', '.join(extras)}" if extras else ""
                     self.statusBar().showMessage(
                         f"Автоанализ завершён за {report.elapsed_s:.2f} с: "
-                        f"SFR={report.sfr_hits}, ф-ций={report.functions_renamed}, "
-                        f"Xrefs={report.xrefs_total}, находок={report.findings_added}."
+                        f"SFR={report.sfr_hits}, ф-ций={report.functions_renamed}"
+                        f"{extra_s}, Xrefs={report.xrefs_total}, находок={report.findings_added}."
                     )
                     self._auto_commit("Static auto-analysis [auto]")
 

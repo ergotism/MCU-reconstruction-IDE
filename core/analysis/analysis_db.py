@@ -716,6 +716,42 @@ class AnalysisDB:
                 out.append(r)
         return out
 
+    def resolve_function_prototype(
+        self,
+        address: int | str,
+        *,
+        hidden_layers: Iterable[str] = (),
+    ) -> Optional[Dict[str, Any]]:
+        """Возвращает эффективный прототип функции и его слой (или None)."""
+        _, addr_hex = normalize_address(address)
+        fn = self.functions.get(addr_hex)
+        if fn is None:
+            return None
+        winner, w_layer = _resolve_layers(fn.prototype_layers, hidden_layers=hidden_layers)
+        if winner is None:
+            return None
+        return {
+            "address": addr_hex,
+            "prototype": winner.value,
+            "layer": w_layer,
+        }
+
+    def list_resolved_types(self, *, hidden_layers: Iterable[str] = ()) -> List[Dict[str, Any]]:
+        """Возвращает список эффективных определений типов/структур с учётом приоритета слоёв."""
+        out: List[Dict[str, Any]] = []
+        for name in sorted(self.data_types.keys()):
+            rec = self.data_types[name]
+            winner, w_layer = _resolve_layers(rec.layers, hidden_layers=hidden_layers)
+            if winner is None:
+                continue
+            out.append({
+                "name": rec.name,
+                "definition": winner.value,
+                "layer": w_layer,
+                "rationale": winner.rationale,
+            })
+        return out
+
     def list_findings(self, status: Optional[FindingStatus] = None) -> List[Dict[str, Any]]:
         items = list(self.findings.values())
         if status is not None:
@@ -1064,6 +1100,13 @@ class AnalysisDB:
                 fnd = self.findings[key]
                 if fnd.layer == layer:
                     self._mutate("findings", key, None, f"Clear finding {key}", layer)
+                    removed += 1
+            for key in list(self.data_types.keys()):
+                dt = self.data_types[key]
+                if layer in dt.layers:
+                    updated = dt.model_copy(deep=True)
+                    updated.layers.pop(layer, None)
+                    self._mutate("data_types", key, updated if updated.layers else None, f"Clear type {key}", layer)
                     removed += 1
         return removed
 

@@ -12,7 +12,7 @@ import functools
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -350,11 +350,38 @@ COMMON_BIT_NAMES: Dict[str, Dict[int, str]] = {
     "ADCSRA": {0: "ADPS0", 1: "ADPS1", 2: "ADPS2", 3: "ADIE", 4: "ADIF", 5: "ADATE", 6: "ADSC (start)", 7: "ADEN (enable)"},
     "ADMUX": {5: "ADLAR", 6: "REFS0", 7: "REFS1"},
     "TWCR": {0: "TWIE", 2: "TWEN", 4: "TWSTO", 5: "TWSTA", 6: "TWEA", 7: "TWINT"},
-    "WDTCSR": {3: "WDE", 4: "WDCE", 6: "WDIE", 7: "WDIF"},
+    "WDTCSR": {0: "WDP0", 1: "WDP1", 2: "WDP2", 3: "WDE", 4: "WDCE", 5: "WDP3", 6: "WDIE", 7: "WDIF"},
+    "WDTCR": {0: "WDP0", 1: "WDP1", 2: "WDP2", 3: "WDE", 4: "WDCE", 5: "WDP3", 6: "WDIE", 7: "WDIF"},
+    "TCCR0A": {0: "WGM00", 1: "WGM01", 4: "COM0B0", 5: "COM0B1", 6: "COM0A0", 7: "COM0A1"},
+    "TCCR0B": {0: "CS00", 1: "CS01", 2: "CS02", 3: "WGM02"},
+    "TCCR1A": {0: "WGM10", 1: "WGM11", 4: "COM1B0", 5: "COM1B1", 6: "COM1A0", 7: "COM1A1"},
+    "TCCR1B": {0: "CS10", 1: "CS11", 2: "CS12", 3: "WGM12", 4: "WGM13", 6: "ICES1", 7: "ICNC1"},
+    "TCCR2A": {0: "WGM20", 1: "WGM21", 4: "COM2B0", 5: "COM2B1", 6: "COM2A0", 7: "COM2A1"},
+    "TCCR2B": {0: "CS20", 1: "CS21", 2: "CS22", 3: "WGM22"},
+    "TIMSK0": {0: "TOIE0", 1: "OCIE0A", 2: "OCIE0B"},
+    "TIMSK1": {0: "TOIE1", 1: "OCIE1A", 2: "OCIE1B", 5: "ICIE1"},
+    "TIMSK2": {0: "TOIE2", 1: "OCIE2A", 2: "OCIE2B"},
+    "TIFR0": {0: "TOV0", 1: "OCF0A", 2: "OCF0B"},
+    "TIFR1": {0: "TOV1", 1: "OCF1A", 2: "OCF1B", 5: "ICF1"},
+    "TIFR2": {0: "TOV2", 1: "OCF2A", 2: "OCF2B"},
+    "PCICR": {0: "PCIE0", 1: "PCIE1", 2: "PCIE2"},
+    "EICRA": {0: "ISC00", 1: "ISC01", 2: "ISC10", 3: "ISC11"},
+    "EIMSK": {0: "INT0", 1: "INT1", 2: "INT2", 3: "INT3"},
+    "MCUCR": {0: "IVCE", 1: "IVSEL", 4: "PUD", 5: "BODSE", 6: "BODS"},
 }
+for _ti in (3, 4, 5):
+    COMMON_BIT_NAMES[f"TCCR{_ti}A"] = {0: f"WGM{_ti}0", 1: f"WGM{_ti}1", 4: f"COM{_ti}B0", 5: f"COM{_ti}B1", 6: f"COM{_ti}A0", 7: f"COM{_ti}A1"}
+    COMMON_BIT_NAMES[f"TCCR{_ti}B"] = {0: f"CS{_ti}0", 1: f"CS{_ti}1", 2: f"CS{_ti}2", 3: f"WGM{_ti}2", 4: f"WGM{_ti}3"}
+    COMMON_BIT_NAMES[f"TIMSK{_ti}"] = {0: f"TOIE{_ti}", 1: f"OCIE{_ti}A", 2: f"OCIE{_ti}B", 3: f"OCIE{_ti}C", 5: f"ICIE{_ti}"}
 for _ui in range(4):
     COMMON_BIT_NAMES[f"UCSR{_ui}A"] = {1: f"U2X{_ui}", 5: f"UDRE{_ui} (tx empty)", 6: f"TXC{_ui}", 7: f"RXC{_ui} (rx ready)"}
     COMMON_BIT_NAMES[f"UCSR{_ui}B"] = {3: f"TXEN{_ui}", 4: f"RXEN{_ui}", 5: f"UDRIE{_ui}", 6: f"TXCIE{_ui}", 7: f"RXCIE{_ui}"}
+    COMMON_BIT_NAMES[f"UCSR{_ui}C"] = {1: f"UCSZ{_ui}0", 2: f"UCSZ{_ui}1", 3: f"USBS{_ui}", 4: f"UPM{_ui}0", 5: f"UPM{_ui}1", 6: f"UMSEL{_ui}0", 7: f"UMSEL{_ui}1"}
+
+_TMR_PRESCALE_STD = {0: "stopped", 1: "/1", 2: "/8", 3: "/64", 4: "/256", 5: "/1024", 6: "ext↓", 7: "ext↑"}
+_TMR_PRESCALE_T2 = {0: "stopped", 1: "/1", 2: "/8", 3: "/32", 4: "/64", 5: "/128", 6: "/256", 7: "/1024"}
+_ADC_PRESCALE = {0: 2, 1: 2, 2: 4, 3: 8, 4: 16, 5: 32, 6: 64, 7: 128}
+_WDT_PERIOD_MS = {0: 16, 1: 32, 2: 64, 3: 125, 4: 250, 5: 500, 6: 1000, 7: 2000, 8: 4000, 9: 8000}
 
 
 # Распиновка Arduino: (port_letter, bit) -> читаемое имя пина
@@ -503,6 +530,67 @@ class HardwareDefs:
         if bmap and b in bmap:
             return bmap[b]
         return f"bit{b}"
+
+    def format_bitmask(self, reg_info: RegisterInfo, value: int, *, f_cpu: int = 0) -> str:
+        """Расшифровывает 8-битную константу, записываемую в SFR (биты, предделитель, UART-кадр)."""
+        val = int(value) & 0xFF
+        name = reg_info.name
+        extras: List[str] = []
+
+        if name in ("TCCR0B", "TCCR1B", "TCCR3B", "TCCR4B", "TCCR5B"):
+            ps = _TMR_PRESCALE_STD.get(val & 0x07, "")
+            if ps:
+                extras.append(f"prescaler {ps}")
+        elif name == "TCCR2B":
+            ps = _TMR_PRESCALE_T2.get(val & 0x07, "")
+            if ps:
+                extras.append(f"prescaler {ps}")
+        elif name == "ADCSRA":
+            div = _ADC_PRESCALE[val & 0x07]
+            if f_cpu > 0:
+                extras.append(f"ADC /{div} ({f_cpu / (div * 1000.0):.0f} kHz)")
+            else:
+                extras.append(f"ADC /{div}")
+        elif len(name) == 6 and name.startswith("UCSR") and name.endswith("C") and (val & 0xC0) == 0:
+            dbits = 5 + ((val >> 1) & 0x03)
+            par_code = (val >> 4) & 0x03
+            par = {0: "N", 2: "E", 3: "O"}.get(par_code, "?")
+            sbits = 2 if (val & 0x08) else 1
+            extras.append(f"{dbits}{par}{sbits}")
+        elif name in ("WDTCSR", "WDTCR") and (val & 0x48):
+            wdp = (val & 0x07) | ((val >> 2) & 0x08)
+            ms = _WDT_PERIOD_MS.get(wdp)
+            if ms is not None:
+                extras.append(f"~{ms // 1000} s" if ms >= 1000 else f"~{ms} ms")
+
+        if val == 0:
+            return f"0x00 ({', '.join(extras)})" if extras else "0x00"
+
+        bits_txt: List[str] = []
+        if reg_info.port_letter:
+            prefix = "DD" if reg_info.port_kind == "DDR" else reg_info.port_kind
+            for b in range(7, -1, -1):
+                if val & (1 << b):
+                    pin = self.pin_label(reg_info.port_letter, b)
+                    short_pin = pin.split(" / ")[0] if pin else ""
+                    bits_txt.append(f"{prefix}{reg_info.port_letter}{b} [{short_pin}]" if short_pin else f"{prefix}{reg_info.port_letter}{b}")
+        else:
+            bmap = COMMON_BIT_NAMES.get(name)
+            if bmap:
+                for b in range(7, -1, -1):
+                    if val & (1 << b):
+                        raw_lbl = bmap.get(b)
+                        if raw_lbl:
+                            bits_txt.append(raw_lbl.split(" (", 1)[0])
+                        else:
+                            bits_txt.append(f"bit{b}")
+
+        parts: List[str] = []
+        if bits_txt:
+            parts.append("|".join(bits_txt))
+        if extras:
+            parts.append(", ".join(extras))
+        return f"0x{val:02X} ({'; '.join(parts)})" if parts else f"0x{val:02X}"
 
     def to_register_maps(self) -> Tuple[Dict[int, str], Dict[int, str]]:
         """Возвращает (io_addr -> name, mem_addr -> name) для визуальной подмены в overlay."""

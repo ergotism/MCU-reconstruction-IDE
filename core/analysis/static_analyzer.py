@@ -124,8 +124,10 @@ class StaticAnalysisReport:
     instructions_parsed: int = 0
     skipped_ff_insns: int = 0
     sfr_hits: int = 0
+    sfr_masks_decoded: int = 0
     functions_total: int = 0
     functions_renamed: int = 0
+    prototypes_inferred: int = 0
     symbols_added: int = 0
     comments_added: int = 0
     comments_compact: int = 0
@@ -134,6 +136,10 @@ class StaticAnalysisReport:
     xrefs_targets: int = 0
     xrefs_total: int = 0
     strings_linked: int = 0
+    switches_found: int = 0
+    structs_found: int = 0
+    progmem_tables_found: int = 0
+    busy_waits_found: int = 0
     elapsed_s: float = 0.0
     cancelled: bool = False
 
@@ -142,9 +148,10 @@ class StaticAnalysisReport:
             f"Статический автоанализ (без AI) — {self.mcu_type} ({self.architecture}, {self.f_cpu} Гц)",
             f"Проходы: {', '.join(self.passes_run) or 'нет'} | время: {self.elapsed_s:.2f} с",
             f"Инструкций разобрано: {self.instructions_parsed} (пропущено 0xFF-пустот: {self.skipped_ff_insns})",
-            f"SFR/регистров расшифровано: {self.sfr_hits} | строк привязано: {self.strings_linked}",
-            f"Функций переименовано: {self.functions_renamed} / {self.functions_total}",
-            f"Переменных (SRAM) добавлено: {self.symbols_added}",
+            f"SFR/регистров расшифровано: {self.sfr_hits} (масок: {self.sfr_masks_decoded}) | строк привязано: {self.strings_linked}",
+            f"Функций переименовано: {self.functions_renamed} / {self.functions_total} | прототипов ABI: {self.prototypes_inferred}",
+            f"Переменных (SRAM): {self.symbols_added} | структур: {self.structs_found} | PROGMEM-таблиц: {self.progmem_tables_found}",
+            f"Конструкций switch: {self.switches_found} | циклов ожидания (polling/halt): {self.busy_waits_found}",
             f"Комментариев: {self.comments_added} (компактных: {self.comments_compact}, подробных: {self.comments_verbose})",
             f"Xrefs: {self.xrefs_total} ссылок на {self.xrefs_targets} целей | находок: {self.findings_added}",
         ]
@@ -161,8 +168,10 @@ class StaticAnalysisReport:
             "instructions_parsed": self.instructions_parsed,
             "skipped_ff_insns": self.skipped_ff_insns,
             "sfr_hits": self.sfr_hits,
+            "sfr_masks_decoded": self.sfr_masks_decoded,
             "functions_total": self.functions_total,
             "functions_renamed": self.functions_renamed,
+            "prototypes_inferred": self.prototypes_inferred,
             "symbols_added": self.symbols_added,
             "comments_added": self.comments_added,
             "comments_compact": self.comments_compact,
@@ -171,6 +180,10 @@ class StaticAnalysisReport:
             "xrefs_targets": self.xrefs_targets,
             "xrefs_total": self.xrefs_total,
             "strings_linked": self.strings_linked,
+            "switches_found": self.switches_found,
+            "structs_found": self.structs_found,
+            "progmem_tables_found": self.progmem_tables_found,
+            "busy_waits_found": self.busy_waits_found,
             "elapsed_s": round(self.elapsed_s, 3),
             "cancelled": self.cancelled,
         }
@@ -209,6 +222,8 @@ class AnalysisContext:
         self.progress_cb = progress_cb
 
         self.instructions: List[ParsedInsn] = []
+        self.addr_to_insn: Dict[int, ParsedInsn] = {}
+        self.code_addrs: Set[int] = set()
         self.label_to_addr: Dict[str, str] = {}
         self.func_insns: Dict[str, List[ParsedInsn]] = defaultdict(list)
         self.func_name_by_addr: Dict[str, str] = {}
@@ -227,13 +242,27 @@ class AnalysisContext:
         self.wdt_used_anywhere: bool = False
         self.crit_section_addrs: Set[str] = set()
         self.sfr_hits: int = 0
+        self.sfr_masks_decoded: int = 0
         self.strings_linked: int = 0
         self.string_by_addr: Dict[int, str] = {}
+
+        # Структуры Stage 6B (Data-Flow, ABI, switch, struct, PROGMEM)
+        self.func_df: Dict[str, Any] = {}
+        self.func_signatures: Dict[str, Any] = {}
+        self.func_df_baud: Dict[str, Tuple[int, int]] = {}
+        self.func_df_delay_ms: Dict[str, float] = {}
+        self.func_extra_tags: Dict[str, List[str]] = defaultdict(list)
+        self.switch_table_addrs: Set[int] = set()
+        self.switches_found: int = 0
+        self.structs_found: int = 0
+        self.progmem_tables_found: int = 0
+        self.busy_waits_found: int = 0
 
         # Отложенные записи в AnalysisDB (слой "auto")
         self.pending_func_names: Dict[str, Tuple[str, str]] = {}     # addr_hex -> (name, rationale)
         self.pending_func_summaries: Dict[str, Tuple[str, List[str]]] = {}  # addr_hex -> (summary, tags)
         self.pending_symbols: Dict[int, Tuple[str, str, str]] = {}   # addr -> (name, var_type, rationale)
+        self.pending_types: Dict[str, Tuple[str, str]] = {}          # name -> (definition, rationale)
         self.pending_findings: List[Tuple[str, str, str, str]] = []  # (addr_hex, sev, category, desc)
 
     def check_cancelled(self) -> None:
@@ -355,6 +384,7 @@ def _parse_asm_into_context(ctx: AnalysisContext) -> None:
                 func_addr_hex=cur_fn_addr, section=cur_section, is_raw=True,
             )
             ctx.instructions.append(ins)
+            ctx.addr_to_insn.setdefault(addr_int, ins)
             continue
 
         m_ins = _INSN_RE.match(code_part)
@@ -371,6 +401,8 @@ def _parse_asm_into_context(ctx: AnalysisContext) -> None:
             func_addr_hex=cur_fn_addr, section=cur_section, is_raw=False,
         )
         ctx.instructions.append(ins)
+        ctx.addr_to_insn[addr_int] = ins
+        ctx.code_addrs.add(addr_int)
         if cur_fn_addr:
             ctx.func_insns[cur_fn_addr].append(ins)
 
@@ -764,12 +796,14 @@ class FunctionsAndFindingsPass(AnalysisPass):
             if push_cnt >= 2:
                 ctx.add_comment(insns[0].addr_hex, f"пролог: сохранено {push_cnt} рег. в стеке", kind="pre", verbosity="verbose")
 
-            # 1) Проверка скорости UART (UBRR0L/UBRR0H)
+            # 1) Проверка скорости UART (UBRR0L/UBRR0H) — приоритет у Data-Flow
             detected_baud: Optional[Tuple[int, int]] = None  # (uart_idx, baud)
             detected_delay_ms: Optional[float] = None
             if ctx.architecture == "avr":
-                detected_baud = self._detect_uart_baud(ctx, insns)
-                detected_delay_ms = self._detect_sbiw_delay(ctx, insns)
+                detected_baud = ctx.func_df_baud.get(fn_addr) or self._detect_uart_baud(ctx, insns)
+                detected_delay_ms = ctx.func_df_delay_ms.get(fn_addr)
+                if detected_delay_ms is None:
+                    detected_delay_ms = self._detect_sbiw_delay(ctx, insns)
 
             # 2) Автоименование `sub_*`
             suggested: Optional[Tuple[str, str]] = None
@@ -977,11 +1011,15 @@ class FunctionsAndFindingsPass(AnalysisPass):
 
 
 def default_passes() -> List[AnalysisPass]:
+    from core.analysis.deep_passes import DataFlowAndAbiPass, StructuresAndTablesPass
+
     return [
         HardwareSfrPass(),
         XrefsAndSymbolsPass(),
         IdiomsAndStringsPass(),
+        DataFlowAndAbiPass(),
         FunctionsAndFindingsPass(),
+        StructuresAndTablesPass(),
     ]
 
 
@@ -1078,9 +1116,42 @@ class StaticAnalysisPipeline:
                 except ValueError:
                     pass
 
-            for faddr, (summary, tags) in ctx.pending_func_summaries.items():
+            for faddr, (summary, tags) in sorted(ctx.pending_func_summaries.items()):
+                extra = ctx.func_extra_tags.get(faddr)
+                merged_tags = list(dict.fromkeys([*tags, *(extra or [])]))
+                proto = _format_func_prototype(ctx, db, faddr)
                 try:
-                    db.set_function_summary(faddr, summary, tags=tags, layer="auto", author="static_analyzer")
+                    db.set_function_summary(
+                        faddr, summary, prototype=proto, tags=merged_tags,
+                        layer="auto", author="static_analyzer",
+                    )
+                    if proto:
+                        report.prototypes_inferred += 1
+                except ValueError:
+                    pass
+
+            for faddr in sorted(ctx.func_signatures.keys()):
+                if faddr in ctx.pending_func_summaries:
+                    continue
+                proto = _format_func_prototype(ctx, db, faddr)
+                if not proto:
+                    continue
+                extra = list(dict.fromkeys(ctx.func_extra_tags.get(faddr, [])))
+                try:
+                    db.set_function_summary(
+                        faddr, "", prototype=proto, tags=extra or None,
+                        layer="auto", author="static_analyzer",
+                    )
+                    report.prototypes_inferred += 1
+                except ValueError:
+                    pass
+
+            for tname, (tdef, trat) in sorted(ctx.pending_types.items()):
+                try:
+                    db.define_type(
+                        tname, tdef, layer="auto",
+                        author="static_analyzer", rationale=trat,
+                    )
                 except ValueError:
                     pass
 
@@ -1115,7 +1186,42 @@ class StaticAnalysisPipeline:
 
         db.set_xrefs(dict(ctx.xrefs))
         report.sfr_hits = ctx.sfr_hits
+        report.sfr_masks_decoded = ctx.sfr_masks_decoded
         report.strings_linked = ctx.strings_linked
         report.functions_total = len(ctx.func_insns)
         report.xrefs_targets = len(ctx.xrefs)
         report.xrefs_total = sum(len(v) for v in ctx.xrefs.values())
+        report.switches_found = ctx.switches_found
+        report.structs_found = ctx.structs_found
+        report.progmem_tables_found = ctx.progmem_tables_found
+        report.busy_waits_found = ctx.busy_waits_found
+
+
+def _format_func_prototype(ctx: AnalysisContext, db: AnalysisDB, faddr: str) -> str:
+    """Форматирует C-прототип функции с её финальным именем после переименования."""
+    sig = ctx.func_signatures.get(faddr)
+    if sig is None:
+        return ""
+    orig = ctx.func_name_by_addr.get(faddr, "")
+    pend = ctx.pending_func_names.get(faddr)
+    if pend:
+        eff = pend[0]
+    else:
+        rn = db.resolve_function_name(faddr)
+        eff = str(rn.get("name") or orig) if isinstance(rn, dict) else (str(rn) if rn else orig)
+    if not eff or eff == "reset_handler" or eff.startswith(
+        ("ISR_", "__vector_", "__do_", "__ctors", "__dtors", "__bad_interrupt", "__tablejump")
+    ):
+        return ""
+    if eff == "main":
+        return "int main(void)"
+    if len(sig.params) == 1:
+        t0, n0, r0 = sig.params[0]
+        el = eff.lower()
+        if t0 == "uint8_t" and el.startswith("uart") and "putc" in el and n0 != "ch":
+            sig.params[0] = (t0, "ch", r0)
+        elif t0 == "uint8_t" and "spi_transfer" in el and n0 != "byte":
+            sig.params[0] = (t0, "byte", r0)
+        elif t0 == "uint16_t" and "delay" in el and n0 != "count":
+            sig.params[0] = (t0, "count", r0)
+    return sig.format_c(eff, static=False)

@@ -871,8 +871,11 @@ def run_board_suite(
         sa_skel = generate_c_skeleton(sa_db, mcu_type=mcu, f_cpu=f_cpu, board_id=resolved_bid)
         sa_ok = (not sa_rep.cancelled) and isinstance(sa_compact, str) and isinstance(sa_verbose, str) and "avr/io.h" in sa_skel
         sa_detail = (
-            f"SFR={sa_rep.sfr_hits}, ф-ций={sa_rep.functions_renamed}, "
-            f"Xrefs={sa_rep.xrefs_total}, находок={sa_rep.findings_added}, скелет={len(sa_skel)} Б"
+            f"SFR={sa_rep.sfr_hits} (масок={sa_rep.sfr_masks_decoded}), "
+            f"ф-ций={sa_rep.functions_renamed}, прото={sa_rep.prototypes_inferred}, "
+            f"switch={sa_rep.switches_found}, struct={sa_rep.structs_found}, "
+            f"PROGMEM={sa_rep.progmem_tables_found}, Xrefs={sa_rep.xrefs_total}, "
+            f"находок={sa_rep.findings_added}, скелет={len(sa_skel)} Б"
         )
     except Exception as exc:
         sa_ok = False

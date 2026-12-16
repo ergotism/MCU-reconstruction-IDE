@@ -1,0 +1,3291 @@
+From 17754f0425bc497275285ed7d2b88dcc7cc9bb5f Mon Sep 17 00:00:00 2001
+From: MCU IDE Dev <dev@local>
+Date: Wed, 16 Dec 2026 22:07:45 +0000
+Subject: [PATCH] Stage 6B: deep offline static analysis (Data-Flow, ABI,
+ switch, struct, PROGMEM, WDT)
+
+---
+ AGENTS.md                                 |    6 +-
+ README.md                                 |   27 +-
+ core/analysis/__init__.py                 |   13 +
+ core/analysis/analysis_db.py              |   43 +
+ core/analysis/avr_hardware_defs.py        |   92 +-
+ core/analysis/c_skeleton.py               |   69 +-
+ core/analysis/dataflow.py                 | 1118 +++++++++++++++++++++
+ core/analysis/deep_passes.py              |  887 ++++++++++++++++
+ core/analysis/static_analyzer.py          |  122 ++-
+ gui/main_window.py                        |   14 +-
+ tests/test_stage9_deep_static_analysis.py |  496 +++++++++
+ verify_real_boards.py                     |    7 +-
+ 12 files changed, 2854 insertions(+), 40 deletions(-)
+ create mode 100644 core/analysis/dataflow.py
+ create mode 100644 core/analysis/deep_passes.py
+ create mode 100644 tests/test_stage9_deep_static_analysis.py
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 5c57c25..ebbc1d1 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -18,8 +18,10 @@
+ - `core/project_manager.py` — создание/открытие проектов, валидация имени (без path traversal), read-only бэкап оригинала прошивки, сохранение C++ и AI-аннотаций.
+ - `core/analysis/analysis_db.py` — постоянная база анализа `AnalysisDB` (`disasm/analysis_db.json`) со слоями `user > imported > ai > auto`, `verbosity` (`compact`/`verbose`), `xrefs` и `bookmarks`, транзакциями `undo()`/`redo()`, `clear_layer()`, `delete_comment()`, безопасным наложением аннотаций (`render_annotated_asm` с визуальной подменой операндов и `hidden_layers`) и экспортом переименований (`export_renamed_asm`).
+ - `core/analysis/avr_hardware_defs.py` — встроенные карты SFR (I/O, ext I/O, AVRxt `atmega4809`), битов, границ SRAM (`AVR_SRAM_BOUNDS`) и распиновки Arduino для всех 9 профилей AVR, плюс опциональный парсер `avr/io*.h`.
+-- `core/analysis/static_analyzer.py` — детерминированный оффлайн-анализатор `StaticAnalysisPipeline` (4 прохода: SFR, Xrefs/SRAM-переменные, идиомы/строки, функции/CRT/UART baudrate/задержки/находки `isr_nesting` и `isr_race`). Пишет строго в слой `"auto"`, всегда запускается пользователем вручную по кнопке.
+-- `core/analysis/c_skeleton.py` — оффлайн-генерация компилируемого C/C++ скелета (`generate_c_skeleton`) по данным `AnalysisDB`.
++- `core/analysis/static_analyzer.py` — детерминированный оффлайн-анализатор `StaticAnalysisPipeline` (6 проходов: SFR, Xrefs/SRAM-переменные, идиомы/строки, `DataFlowAndAbiPass`, функции/CRT/UART baudrate/задержки/находки `isr_nesting` и `isr_race`, `StructuresAndTablesPass`). Пишет строго в слой `"auto"`, всегда запускается пользователем вручную по кнопке.
++- `core/analysis/dataflow.py` — внутрипроцедурный Data-Flow анализ AVR (CFG, forward constant propagation с решёткой `UNDEF`/`0..255`/`TOP`, 16-битными парами, переносом `subi`/`sbci` и символьной базой `base+idx`, backward liveness, детектор стекового фрейма `Y` и вывод сигнатур AVR-GCC ABI `FunctionSignature`).
++- `core/analysis/deep_passes.py` — проходы Stage 6B (`DataFlowAndAbiPass` и `StructuresAndTablesPass`): расшифровка битовых масок SFR (`format_bitmask`), уточнение `UBRR` и вложенных `_delay_ms`, polling-циклы и находки `wdt_busy_wait`, прототипы ABI и константные аргументы на вызовах, `switch/case` (`ijmp` и каскады `cpi+breq`), структуры (`ldd`/`std`) и `PROGMEM`-таблицы (`lpm`/`elpm`).
++- `core/analysis/c_skeleton.py` — оффлайн-генерация компилируемого C/C++ скелета (`generate_c_skeleton`) по данным `AnalysisDB` (включая обнаруженные `struct`, `PROGMEM`-таблицы с `#include <avr/pgmspace.h>` и выведенные/ручные прототипы функций).
+ - `core/analysis/code_tools.py` — Qt-независимые хелперы навигации и оглавления для ASM и C/C++.
+ - `core/analysis/binary_inspector.py` — `BinaryInspector`: чтение байт и декодирование `u16/u32` (LE/BE), извлечение строк ASCII/UTF-16LE/UTF-16BE с адресами, расчёт энтропии Шеннона по блокам.
+ - `core/analysis/chunker.py` — разбиение больших листингов и функций на чанки с перекрытием (`chunk_text`, `chunk_asm_by_functions`).
+diff --git a/README.md b/README.md
+index 5312e86..2c7df8b 100644
+--- a/README.md
++++ b/README.md
+@@ -37,10 +37,11 @@
+   - **AVR (`avr`):** полный цикл *round-trip* (`disassemble → avr-as → avr-ld → verify_bit_exact`), сохраняющий 100% совпадение байт при правке комментариев и сборке обратно;
+   - **Мультиархитектурный режим (Read-Only):** `objdump`, `capstone`, `rizin`, `ghidra` (автовыбор доступного бэкенда для выбранного профиля МК).
+ - **Выполнять детерминированный статический автоанализ без AI:**
+-  - расшифровка SFR (I/O, ext I/O, AVRxt), битов и пинов Arduino (например, `PORTB.5 → D13`);
+-  - сбор перекрёстных ссылок (**Xrefs**), поиск SRAM-переменных и 16-битных пар (прямой и обратный порядок байт), пометка переменных, разделяемых с ISR;
+-  - распознавание идиом (критические секции `in SREG / cli / out SREG`, `wdr`, `sleep`, `reti`, CRT-пролог, расчёт baudrate `UBRRn` по `F_CPU`, короткие задержки `sbiw + brne`) и привязка строк;
+-  - автоименование `sub_XXXX` по используемой периферии, сводки функций с Xrefs и находки `isr_nesting` (`sei` внутри ISR) и `isr_race` (неатомарный доступ к 16-битной переменной без `cli`);
++  - расшифровка SFR (I/O, ext I/O, AVRxt), битов, битовых масок (предделители таймеров и АЦП, формат кадра UART, таймаут WDT) и пинов Arduino (например, `PORTB.5 → D13`);
++  - сбор перекрёстных ссылок (**Xrefs**, включая ветки `switch` и `data`), поиск SRAM-переменных и 16-битных пар (прямой и обратный порядок байт), пометка переменных, разделяемых с ISR;
++  - внутрипроцедурный **Data-Flow** анализ (распространение констант с учётом CFG, 16-битных пар, переноса `subi`/`sbci` и вызовов, backward liveness) и вывод прототипов **AVR-GCC ABI** (аргументы/возврат в `r25:r16`, стековые фреймы `Y`, аннотация константных аргументов на вызовах);
++  - распознавание идиом (критические секции `in SREG / cli / out SREG`, `wdr`, `sleep`, `reti`, CRT-пролог, расчёт baudrate `UBRRn` по `F_CPU`, короткие задержки `sbiw + brne` и вложенные `_delay_ms`, циклы ожидания polling/halt), привязка строк, детектор `switch/case` (`ijmp`/таблица переходов и каскады `cpi+breq`), структур (`ldd`/`std`) и таблиц во Flash (`PROGMEM` через `lpm`/`elpm`);
++  - автоименование `sub_XXXX` по используемой периферии, сводки функций с Xrefs и находки `isr_nesting` (`sei` внутри ISR), `isr_race` (неатомарный доступ к 16-битной переменной без `cli`) и `wdt_busy_wait` (циклы ожидания и `rjmp .` без `wdr` при активном Watchdog);
+   - переключение детализации (**«Компактный» / «Подробный»**), визуальной подмены операндов (**«Подменять имена»**) и скрытия слоя **`[AUTO]`**.
+ - **Декомпилировать и восстанавливать C/C++:**
+   - генерировать оффлайн компилируемый **C-скелет** из `AnalysisDB`;
+@@ -201,7 +202,7 @@ workspace/<project_name>/
+ 
+ 4. **Декомпиляция, C-скелет и компиляция C++**
+    - В редакторе ASM откройте ПКМ на функции → **«Декомпилировать в C (Rizin / rz-ghidra)»** — псевдо-C добавится в правый редактор.
+-   - Над редактором C++ нажмите **«C-скелет»**, чтобы сгенерировать компилируемую заготовку на основе `AnalysisDB` (функции, `ISR(...)`, глобальные переменные, `#include <avr/io.h>`).
++   - Над редактором C++ нажмите **«C-скелет»**, чтобы сгенерировать компилируемую заготовку на основе `AnalysisDB` (обнаруженные `struct`, `PROGMEM`-таблицы с `#include <avr/pgmspace.h>`, прототипы функций, `ISR(...)`, глобальные переменные, `#include <avr/io.h>`).
+    - Нажмите **«Проверить синтаксис»** для быстрой проверки через `avr-g++ -fsyntax-only` (при ошибке курсор перейдёт на первую проблемную строку) и **«Собрать C++»** для получения `.hex`.
+ 
+ 5. **Запись прошивки в МК**
+@@ -291,8 +292,10 @@ MCU-reconstruction-IDE/
+ │   ├── analysis/
+ │   │   ├── analysis_db.py              # AnalysisDB (слои, xrefs, bookmarks, Undo/Redo, overlay)
+ │   │   ├── avr_hardware_defs.py        # Карты SFR, битов, пинов, AVR_SRAM_BOUNDS, парсер io*.h
+-│   │   ├── static_analyzer.py          # StaticAnalysisPipeline и 4 прохода анализа
+-│   │   ├── c_skeleton.py               # Генератор оффлайн C/C++ скелета
++│   │   ├── static_analyzer.py          # StaticAnalysisPipeline и 4 базовых прохода (6 в default_passes)
++│   │   ├── dataflow.py                 # Внутрипроцедурный Data-Flow (константы, liveness) и AVR-GCC ABI
++│   │   ├── deep_passes.py              # Проходы Stage 6B (DataFlowAndAbiPass, StructuresAndTablesPass)
++│   │   ├── c_skeleton.py               # Генератор оффлайн C/C++ скелета (типы, PROGMEM, прототипы)
+ │   │   ├── code_tools.py               # Qt-free навигация и оглавление ASM/C++
+ │   │   ├── binary_inspector.py         # Строки, чтение байт, энтропия Шеннона
+ │   │   └── chunker.py                  # Разбиение листингов на чанки
+@@ -543,12 +546,12 @@ class MyBackend(BaseBackend):
+ 
+ ## 7. Чего ещё нет и что нужно доработать
+ 
+-### Известные ограничения текущей версии (Stage 6A)
++### Известные ограничения текущей версии (Stage 6B)
+ - **Не-AVR архитектуры работают только в режиме Read-Only:** обратная сборка, побитовый round-trip, дамп/прошивка и встроенные карты SFR реализованы только для AVR.
+ - **Нет автоматического скачивания Rizin / `rz-ghidra`:** на Windows (~134 МБ) и Linux утилита ставится отдельной командой `python tools/install_rizin.py` или кнопкой в Настройках.
+ - **Нет встроенного анализатора для не-AVR:** `StaticAnalysisPipeline` на ARM/RISC-V/TriCore/PowerPC не падает, но выполняет только базовый fallback без расшифровки периферии.
+ - **Поведенческая верификация (V2)** зависит от внешнего `simavr` (под Windows часто требует сборки из исходников или WSL).
+-- **Нет диагностики бесконечных busy-wait при включённом WDT:** флаг `wdt_used_anywhere` отслеживается, но отдельная находка ещё не формируется.
++- **Data-Flow анализ работает внутрипроцедурно:** сложные межпроцедурные преобразования указателей, неконстантные вызовы `icall` и функции длиной более 4000 инструкций (где включается быстрый линейный режим) анализируются консервативно.
+ - **Окно Xrefs открывается по запросу (`X` / ПКМ):** постоянной вкладки Xrefs или визуального графа вызовов (Call Graph) пока нет.
+ - **Нет `LICENSE` файла** в корне репозитория (следует выбрать и добавить лицензию; учитывайте, что опционально скачиваемый `rz-ghidra` распространяется под LGPLv3).
+ - **Интеграция с `RizinBackend` пока частичная:** реализован поиск, проверка версии/плагина и декомпиляция `pdg`; полный импорт функций/переменных/ссылок (`aflj`/`afvj`/`axj`) ещё впереди.
+@@ -557,11 +560,7 @@ class MyBackend(BaseBackend):
+ 
+ - **Stage 5B — Интеграция `arduino-cli`:** сборка полноценных `.ino`-скетчей, установка ядер и библиотек Arduino прямо из IDE.
+ - **Stage 5C — Железо ARM и ESP32:** дамп/прошивка и отладка через `openocd` / `st-flash` / `pyocd` и `esptool`.
+-- **Stage 6B — Глубокий статический анализ:**
+-  - Data-Flow анализ и распространение констант (в т.ч. через ветвления и вызовы);
+-  - распознавание соглашения о вызовах AVR-GCC ABI (аргументы/возврат в `r25:r8`);
+-  - детектор `switch/case` (таблицы переходов `ijmp`), структур и константных таблиц во Flash (`PROGMEM`);
+-  - проверка busy-wait циклов без `wdr` при активном сторожевом таймере.
++- ~~**Stage 6B — Глубокий статический анализ**~~ *(выполнено)*: Data-Flow / константы и маски SFR, AVR-GCC ABI и стековые фреймы, `switch/case`, структуры `ldd`/`std`, `PROGMEM`-таблицы и `wdt_busy_wait`.
+ - **Stage 6C — Сигнатуры, импорт символов и сравнение прошивок:**
+   - распознавание стандартных функций `avr-libc` / Arduino Core по сигнатурам;
+   - импорт `.elf`, `.map`, `.sym` в слой `imported`;
+diff --git a/core/analysis/__init__.py b/core/analysis/__init__.py
+index ad02bbc..66aa334 100644
+--- a/core/analysis/__init__.py
++++ b/core/analysis/__init__.py
+@@ -31,6 +31,13 @@ from core.analysis.code_tools import (
+     find_asm_symbol_line,
+     find_cpp_definition,
+ )
++from core.analysis.dataflow import (
++    FunctionDataFlow,
++    FunctionSignature,
++    analyze_function_dataflow,
++    infer_function_signature,
++)
++from core.analysis.deep_passes import DataFlowAndAbiPass, StructuresAndTablesPass
+ from core.analysis.static_analyzer import (
+     AnalysisCancelled,
+     AnalysisContext,
+@@ -50,18 +57,23 @@ __all__ = [
+     "CodeChunk",
+     "CommentEntry",
+     "CommentVerbosity",
++    "DataFlowAndAbiPass",
+     "DataTypeRecord",
+     "EntropyBlock",
+     "ExtractedString",
+     "FindingRecord",
++    "FunctionDataFlow",
+     "FunctionRecord",
++    "FunctionSignature",
+     "HardwareDefs",
+     "LayeredValue",
+     "MemoryRegion",
+     "RegisterInfo",
+     "StaticAnalysisPipeline",
+     "StaticAnalysisReport",
++    "StructuresAndTablesPass",
+     "SymbolAnnotation",
++    "analyze_function_dataflow",
+     "chunk_asm_by_functions",
+     "chunk_text",
+     "extract_asm_label",
+@@ -71,6 +83,7 @@ __all__ = [
+     "find_cpp_definition",
+     "generate_c_skeleton",
+     "get_hardware_defs",
++    "infer_function_signature",
+     "is_valid_identifier",
+     "normalize_address",
+     "shannon_entropy",
+diff --git a/core/analysis/analysis_db.py b/core/analysis/analysis_db.py
+index 3caa317..f883b98 100644
+--- a/core/analysis/analysis_db.py
++++ b/core/analysis/analysis_db.py
+@@ -716,6 +716,42 @@ class AnalysisDB:
+                 out.append(r)
+         return out
+ 
++    def resolve_function_prototype(
++        self,
++        address: int | str,
++        *,
++        hidden_layers: Iterable[str] = (),
++    ) -> Optional[Dict[str, Any]]:
++        """Возвращает эффективный прототип функции и его слой (или None)."""
++        _, addr_hex = normalize_address(address)
++        fn = self.functions.get(addr_hex)
++        if fn is None:
++            return None
++        winner, w_layer = _resolve_layers(fn.prototype_layers, hidden_layers=hidden_layers)
++        if winner is None:
++            return None
++        return {
++            "address": addr_hex,
++            "prototype": winner.value,
++            "layer": w_layer,
++        }
++
++    def list_resolved_types(self, *, hidden_layers: Iterable[str] = ()) -> List[Dict[str, Any]]:
++        """Возвращает список эффективных определений типов/структур с учётом приоритета слоёв."""
++        out: List[Dict[str, Any]] = []
++        for name in sorted(self.data_types.keys()):
++            rec = self.data_types[name]
++            winner, w_layer = _resolve_layers(rec.layers, hidden_layers=hidden_layers)
++            if winner is None:
++                continue
++            out.append({
++                "name": rec.name,
++                "definition": winner.value,
++                "layer": w_layer,
++                "rationale": winner.rationale,
++            })
++        return out
++
+     def list_findings(self, status: Optional[FindingStatus] = None) -> List[Dict[str, Any]]:
+         items = list(self.findings.values())
+         if status is not None:
+@@ -1065,6 +1101,13 @@ class AnalysisDB:
+                 if fnd.layer == layer:
+                     self._mutate("findings", key, None, f"Clear finding {key}", layer)
+                     removed += 1
++            for key in list(self.data_types.keys()):
++                dt = self.data_types[key]
++                if layer in dt.layers:
++                    updated = dt.model_copy(deep=True)
++                    updated.layers.pop(layer, None)
++                    self._mutate("data_types", key, updated if updated.layers else None, f"Clear type {key}", layer)
++                    removed += 1
+         return removed
+ 
+     def set_xrefs(self, xrefs_map: Dict[str, List[Dict[str, Any]]]) -> None:
+diff --git a/core/analysis/avr_hardware_defs.py b/core/analysis/avr_hardware_defs.py
+index 0cdb940..abd20e1 100644
+--- a/core/analysis/avr_hardware_defs.py
++++ b/core/analysis/avr_hardware_defs.py
+@@ -12,7 +12,7 @@ import functools
+ import re
+ from dataclasses import dataclass, field
+ from pathlib import Path
+-from typing import Dict, Optional, Tuple
++from typing import Dict, List, Optional, Tuple
+ 
+ 
+ @dataclass(frozen=True)
+@@ -350,11 +350,38 @@ COMMON_BIT_NAMES: Dict[str, Dict[int, str]] = {
+     "ADCSRA": {0: "ADPS0", 1: "ADPS1", 2: "ADPS2", 3: "ADIE", 4: "ADIF", 5: "ADATE", 6: "ADSC (start)", 7: "ADEN (enable)"},
+     "ADMUX": {5: "ADLAR", 6: "REFS0", 7: "REFS1"},
+     "TWCR": {0: "TWIE", 2: "TWEN", 4: "TWSTO", 5: "TWSTA", 6: "TWEA", 7: "TWINT"},
+-    "WDTCSR": {3: "WDE", 4: "WDCE", 6: "WDIE", 7: "WDIF"},
++    "WDTCSR": {0: "WDP0", 1: "WDP1", 2: "WDP2", 3: "WDE", 4: "WDCE", 5: "WDP3", 6: "WDIE", 7: "WDIF"},
++    "WDTCR": {0: "WDP0", 1: "WDP1", 2: "WDP2", 3: "WDE", 4: "WDCE", 5: "WDP3", 6: "WDIE", 7: "WDIF"},
++    "TCCR0A": {0: "WGM00", 1: "WGM01", 4: "COM0B0", 5: "COM0B1", 6: "COM0A0", 7: "COM0A1"},
++    "TCCR0B": {0: "CS00", 1: "CS01", 2: "CS02", 3: "WGM02"},
++    "TCCR1A": {0: "WGM10", 1: "WGM11", 4: "COM1B0", 5: "COM1B1", 6: "COM1A0", 7: "COM1A1"},
++    "TCCR1B": {0: "CS10", 1: "CS11", 2: "CS12", 3: "WGM12", 4: "WGM13", 6: "ICES1", 7: "ICNC1"},
++    "TCCR2A": {0: "WGM20", 1: "WGM21", 4: "COM2B0", 5: "COM2B1", 6: "COM2A0", 7: "COM2A1"},
++    "TCCR2B": {0: "CS20", 1: "CS21", 2: "CS22", 3: "WGM22"},
++    "TIMSK0": {0: "TOIE0", 1: "OCIE0A", 2: "OCIE0B"},
++    "TIMSK1": {0: "TOIE1", 1: "OCIE1A", 2: "OCIE1B", 5: "ICIE1"},
++    "TIMSK2": {0: "TOIE2", 1: "OCIE2A", 2: "OCIE2B"},
++    "TIFR0": {0: "TOV0", 1: "OCF0A", 2: "OCF0B"},
++    "TIFR1": {0: "TOV1", 1: "OCF1A", 2: "OCF1B", 5: "ICF1"},
++    "TIFR2": {0: "TOV2", 1: "OCF2A", 2: "OCF2B"},
++    "PCICR": {0: "PCIE0", 1: "PCIE1", 2: "PCIE2"},
++    "EICRA": {0: "ISC00", 1: "ISC01", 2: "ISC10", 3: "ISC11"},
++    "EIMSK": {0: "INT0", 1: "INT1", 2: "INT2", 3: "INT3"},
++    "MCUCR": {0: "IVCE", 1: "IVSEL", 4: "PUD", 5: "BODSE", 6: "BODS"},
+ }
++for _ti in (3, 4, 5):
++    COMMON_BIT_NAMES[f"TCCR{_ti}A"] = {0: f"WGM{_ti}0", 1: f"WGM{_ti}1", 4: f"COM{_ti}B0", 5: f"COM{_ti}B1", 6: f"COM{_ti}A0", 7: f"COM{_ti}A1"}
++    COMMON_BIT_NAMES[f"TCCR{_ti}B"] = {0: f"CS{_ti}0", 1: f"CS{_ti}1", 2: f"CS{_ti}2", 3: f"WGM{_ti}2", 4: f"WGM{_ti}3"}
++    COMMON_BIT_NAMES[f"TIMSK{_ti}"] = {0: f"TOIE{_ti}", 1: f"OCIE{_ti}A", 2: f"OCIE{_ti}B", 3: f"OCIE{_ti}C", 5: f"ICIE{_ti}"}
+ for _ui in range(4):
+     COMMON_BIT_NAMES[f"UCSR{_ui}A"] = {1: f"U2X{_ui}", 5: f"UDRE{_ui} (tx empty)", 6: f"TXC{_ui}", 7: f"RXC{_ui} (rx ready)"}
+     COMMON_BIT_NAMES[f"UCSR{_ui}B"] = {3: f"TXEN{_ui}", 4: f"RXEN{_ui}", 5: f"UDRIE{_ui}", 6: f"TXCIE{_ui}", 7: f"RXCIE{_ui}"}
++    COMMON_BIT_NAMES[f"UCSR{_ui}C"] = {1: f"UCSZ{_ui}0", 2: f"UCSZ{_ui}1", 3: f"USBS{_ui}", 4: f"UPM{_ui}0", 5: f"UPM{_ui}1", 6: f"UMSEL{_ui}0", 7: f"UMSEL{_ui}1"}
++
++_TMR_PRESCALE_STD = {0: "stopped", 1: "/1", 2: "/8", 3: "/64", 4: "/256", 5: "/1024", 6: "ext↓", 7: "ext↑"}
++_TMR_PRESCALE_T2 = {0: "stopped", 1: "/1", 2: "/8", 3: "/32", 4: "/64", 5: "/128", 6: "/256", 7: "/1024"}
++_ADC_PRESCALE = {0: 2, 1: 2, 2: 4, 3: 8, 4: 16, 5: 32, 6: 64, 7: 128}
++_WDT_PERIOD_MS = {0: 16, 1: 32, 2: 64, 3: 125, 4: 250, 5: 500, 6: 1000, 7: 2000, 8: 4000, 9: 8000}
+ 
+ 
+ # Распиновка Arduino: (port_letter, bit) -> читаемое имя пина
+@@ -504,6 +531,67 @@ class HardwareDefs:
+             return bmap[b]
+         return f"bit{b}"
+ 
++    def format_bitmask(self, reg_info: RegisterInfo, value: int, *, f_cpu: int = 0) -> str:
++        """Расшифровывает 8-битную константу, записываемую в SFR (биты, предделитель, UART-кадр)."""
++        val = int(value) & 0xFF
++        name = reg_info.name
++        extras: List[str] = []
++
++        if name in ("TCCR0B", "TCCR1B", "TCCR3B", "TCCR4B", "TCCR5B"):
++            ps = _TMR_PRESCALE_STD.get(val & 0x07, "")
++            if ps:
++                extras.append(f"prescaler {ps}")
++        elif name == "TCCR2B":
++            ps = _TMR_PRESCALE_T2.get(val & 0x07, "")
++            if ps:
++                extras.append(f"prescaler {ps}")
++        elif name == "ADCSRA":
++            div = _ADC_PRESCALE[val & 0x07]
++            if f_cpu > 0:
++                extras.append(f"ADC /{div} ({f_cpu / (div * 1000.0):.0f} kHz)")
++            else:
++                extras.append(f"ADC /{div}")
++        elif len(name) == 6 and name.startswith("UCSR") and name.endswith("C") and (val & 0xC0) == 0:
++            dbits = 5 + ((val >> 1) & 0x03)
++            par_code = (val >> 4) & 0x03
++            par = {0: "N", 2: "E", 3: "O"}.get(par_code, "?")
++            sbits = 2 if (val & 0x08) else 1
++            extras.append(f"{dbits}{par}{sbits}")
++        elif name in ("WDTCSR", "WDTCR") and (val & 0x48):
++            wdp = (val & 0x07) | ((val >> 2) & 0x08)
++            ms = _WDT_PERIOD_MS.get(wdp)
++            if ms is not None:
++                extras.append(f"~{ms // 1000} s" if ms >= 1000 else f"~{ms} ms")
++
++        if val == 0:
++            return f"0x00 ({', '.join(extras)})" if extras else "0x00"
++
++        bits_txt: List[str] = []
++        if reg_info.port_letter:
++            prefix = "DD" if reg_info.port_kind == "DDR" else reg_info.port_kind
++            for b in range(7, -1, -1):
++                if val & (1 << b):
++                    pin = self.pin_label(reg_info.port_letter, b)
++                    short_pin = pin.split(" / ")[0] if pin else ""
++                    bits_txt.append(f"{prefix}{reg_info.port_letter}{b} [{short_pin}]" if short_pin else f"{prefix}{reg_info.port_letter}{b}")
++        else:
++            bmap = COMMON_BIT_NAMES.get(name)
++            if bmap:
++                for b in range(7, -1, -1):
++                    if val & (1 << b):
++                        raw_lbl = bmap.get(b)
++                        if raw_lbl:
++                            bits_txt.append(raw_lbl.split(" (", 1)[0])
++                        else:
++                            bits_txt.append(f"bit{b}")
++
++        parts: List[str] = []
++        if bits_txt:
++            parts.append("|".join(bits_txt))
++        if extras:
++            parts.append(", ".join(extras))
++        return f"0x{val:02X} ({'; '.join(parts)})" if parts else f"0x{val:02X}"
++
+     def to_register_maps(self) -> Tuple[Dict[int, str], Dict[int, str]]:
+         """Возвращает (io_addr -> name, mem_addr -> name) для визуальной подмены в overlay."""
+         io_m = {a: info.name for a, info in self.io_regs.items()}
+diff --git a/core/analysis/c_skeleton.py b/core/analysis/c_skeleton.py
+index 8a35c15..4826165 100644
+--- a/core/analysis/c_skeleton.py
++++ b/core/analysis/c_skeleton.py
+@@ -15,6 +15,10 @@ from core.analysis.analysis_db import AnalysisDB
+ from core.mcu_profiles import get_mcu_profile
+ 
+ _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
++_PROTO_RE = re.compile(
++    r"^(?:static\s+)?(?P<ret>[A-Za-z_][A-Za-z0-9_\s\*]*?)\s+"
++    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\((?P<params>[^;{}]*)\)\s*;?$"
++)
+ 
+ 
+ def _safe_c_ident(name: str, fallback: str) -> str:
+@@ -24,6 +28,22 @@ def _safe_c_ident(name: str, fallback: str) -> str:
+     return cleaned if _SAFE_IDENT_RE.match(cleaned) else fallback
+ 
+ 
++def _resolve_signature_parts(db: AnalysisDB, addr_hex: str, cname: str) -> tuple[str, str, bool]:
++    """Возвращает `(ret_type, params_str, is_auto_or_custom)` для генерации объявления."""
++    if cname == "main":
++        return "int", "void", True
++    pr = db.resolve_function_prototype(addr_hex)
++    if pr:
++        raw_p = str(pr.get("prototype") or "").strip()
++        m = _PROTO_RE.match(raw_p)
++        if m:
++            ret = " ".join(m.group("ret").split())
++            params = " ".join(m.group("params").split()) or "void"
++            if ret and "\n" not in raw_p:
++                return ret, params, True
++    return "void", "void", False
++
++
+ def generate_c_skeleton(
+     db: AnalysisDB,
+     *,
+@@ -50,14 +70,21 @@ def generate_c_skeleton(
+         "",
+     ])
+ 
++    resolved_types = db.list_resolved_types()
++    struct_types = [t for t in resolved_types if "PROGMEM" not in str(t.get("definition") or "")]
++    progmem_types = [t for t in resolved_types if "PROGMEM" in str(t.get("definition") or "")]
++    uses_progmem = bool(progmem_types)
++
+     if arch == "avr":
+         lines.extend([
+             "#include <stdint.h>",
+             "#include <stdbool.h>",
+             "#include <avr/io.h>",
+             "#include <avr/interrupt.h>",
+-            "",
+         ])
++        if uses_progmem:
++            lines.append("#include <avr/pgmspace.h>")
++        lines.append("")
+     else:
+         lines.extend([
+             "#include <stdint.h>",
+@@ -65,6 +92,24 @@ def generate_c_skeleton(
+             "",
+         ])
+ 
++    if struct_types:
++        lines.append("// --- Пользовательские и обнаруженные типы/структуры ---")
++        for dt in struct_types:
++            rat = str(dt.get("rationale") or "").strip()
++            note = f" — {rat}" if rat else ""
++            lines.append(f"// {dt['name']} [{dt['layer']}]{note}")
++            lines.append(str(dt["definition"]).strip())
++            lines.append("")
++
++    if progmem_types:
++        lines.append("// --- Константные таблицы во Flash (PROGMEM) ---")
++        for dt in progmem_types:
++            rat = str(dt.get("rationale") or "").strip()
++            note = f" — {rat}" if rat else ""
++            lines.append(f"// {dt['name']} [{dt['layer']}]{note}")
++            lines.append(str(dt["definition"]).strip())
++        lines.append("")
++
+     # Глобальные переменные
+     globals_list = []
+     for sym in db.list_resolved_symbols():
+@@ -92,7 +137,7 @@ def generate_c_skeleton(
+     for fn in funcs:
+         rn = db.resolve_function_name(fn.address_hex)
+         eff = str(rn["name"] or fn.original_name)
+-        if fn.original_name.startswith("ISR_") and arch == "avr":
++        if fn.original_name.startswith(("ISR_", "__vector_")) and arch == "avr":
+             isr_funcs.append((fn, eff, rn["layer"]))
+         else:
+             regular_funcs.append((fn, eff, rn["layer"]))
+@@ -101,15 +146,16 @@ def generate_c_skeleton(
+         lines.append("// --- Прототипы функций ---")
+         for fn, eff, _layer in regular_funcs:
+             cname = _safe_c_ident(eff, f"sub_{fn.address:04x}")
++            ret, params, _custom = _resolve_signature_parts(db, fn.address_hex, cname)
+             if cname == "main":
+                 lines.append("int main(void);")
+             else:
+-                lines.append(f"static void {cname}(void);  // {fn.address_hex} (orig: {fn.original_name})")
++                lines.append(f"static {ret} {cname}({params});  // {fn.address_hex} (orig: {fn.original_name})")
+         lines.append("")
+ 
+     for fn, eff, layer in isr_funcs:
+-        vec_raw = fn.original_name[4:]
+-        vec_macro = vec_raw if vec_raw.endswith("_vect") else f"{vec_raw}_vect"
++        vec_raw = fn.original_name[4:] if fn.original_name.startswith("ISR_") else fn.original_name
++        vec_macro = vec_raw if (vec_raw.endswith("_vect") or vec_raw.startswith("__vector_")) else f"{vec_raw}_vect"
+         lines.append(f"// {fn.address_hex} ({fn.original_name}) [{layer}]")
+         lines.extend([
+             f"ISR({vec_macro}) {{",
+@@ -120,6 +166,7 @@ def generate_c_skeleton(
+ 
+     for fn, eff, layer in regular_funcs:
+         cname = _safe_c_ident(eff, f"sub_{fn.address:04x}")
++        ret, params, _custom = _resolve_signature_parts(db, fn.address_hex, cname)
+         xrefs = db.get_xrefs(fn.address_hex)
+         lines.append(f"// {fn.address_hex} (orig: {fn.original_name}) [{layer}] | xrefs: {len(xrefs)}")
+         summary_txt = ""
+@@ -140,12 +187,14 @@ def generate_c_skeleton(
+                 "",
+             ])
+         else:
+-            lines.extend([
+-                f"static void {cname}(void) {{",
++            body_lines = [
++                f"static {ret} {cname}({params}) {{",
+                 "    // TODO: перенести логику из ASM",
+-                "}",
+-                "",
+-            ])
++            ]
++            if ret != "void":
++                body_lines.append("    return 0;")
++            body_lines.extend(["}", ""])
++            lines.extend(body_lines)
+ 
+     if not regular_funcs and not isr_funcs:
+         lines.extend([
+diff --git a/core/analysis/dataflow.py b/core/analysis/dataflow.py
+new file mode 100644
+index 0000000..8b83144
+--- /dev/null
++++ b/core/analysis/dataflow.py
+@@ -0,0 +1,1118 @@
++"""
++Внутрипроцедурный Data-Flow анализ (распространение констант и liveness)
++и вывод сигнатур AVR-GCC ABI (Stage 6B, без Qt).
++
++Используется проходами `DataFlowAndAbiPass` и `StructuresAndTablesPass`
++для точного декодирования битовых масок SFR, вычисления `UBRR`/задержек,
++определения прототипов `FunctionSignature`, таблиц `switch/case`, структур
++и `PROGMEM`-массивов.
++"""
++
++from __future__ import annotations
++
++import re
++from collections import deque
++from dataclasses import dataclass, field
++from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
++
++# Элементы решётки (lattice) для 8-битного регистра AVR:
++#   UNDEF < 0..255 < TOP
++UNDEF = -1
++TOP = -2
++
++_REG_RE = re.compile(r"^r([0-9]|[12][0-9]|3[01])$", re.IGNORECASE)
++_NUM_RE = re.compile(r"^(?:0x([0-9a-fA-F]+)|0b([01]+)|([0-9]+))$")
++_REL_RE = re.compile(r"^\.([+-])(?:0x([0-9a-fA-F]+)|([0-9]+))$")
++_DISP_RE = re.compile(r"^([YZyz])\s*\+\s*(?:0x([0-9a-fA-F]+)|([0-9]+))$")
++_PTR_RE = re.compile(r"^(-?)([XYZxyz])(\+?)$")
++
++_CALL_MNEMS = frozenset({"call", "rcall", "icall", "eicall"})
++_UNCOND_JUMP_MNEMS = frozenset({"jmp", "rjmp", "ijmp", "eijmp"})
++_RET_MNEMS = frozenset({"ret", "reti"})
++_SKIP_MNEMS = frozenset({"sbic", "sbis", "sbrc", "sbrs", "cpse"})
++_COND_BRANCH_PREFIX = "br"
++
++_PTR_TO_LO = {"x": 26, "y": 28, "z": 30}
++_CALLER_SAVED = frozenset({0, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 30, 31})
++_CALLEE_SAVED = frozenset({2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 28, 29})
++
++# ABI-слоты аргументов AVR-GCC: от старшей пары к младшей
++_ABI_SLOTS: Tuple[Tuple[int, int], ...] = ((24, 25), (22, 23), (20, 21), (18, 19), (16, 17))
++_MAX_WORKLIST_INSNS = 4000
++
++
++def parse_reg(token: str) -> Optional[int]:
++    m = _REG_RE.match((token or "").strip())
++    return int(m.group(1)) if m else None
++
++
++def parse_imm(token: str) -> Optional[int]:
++    t = (token or "").strip()
++    m = _NUM_RE.match(t)
++    if not m:
++        return None
++    if m.group(1) is not None:
++        return int(m.group(1), 16)
++    if m.group(2) is not None:
++        return int(m.group(2), 2)
++    return int(m.group(3), 10)
++
++
++def parse_disp_operand(token: str) -> Optional[Tuple[int, int]]:
++    """Разбирает `Y+k` / `Z+k` -> `(lo_reg, offset)`."""
++    m = _DISP_RE.match((token or "").strip())
++    if not m:
++        return None
++    lo = _PTR_TO_LO[m.group(1).lower()]
++    off = int(m.group(2), 16) if m.group(2) is not None else int(m.group(3), 10)
++    return lo, off
++
++
++def parse_ptr_operand(token: str) -> Optional[Tuple[int, str]]:
++    """Разбирает `X`, `Y+`, `-Z` -> `(lo_reg, mode)` где mode in ('', '+', '-')."""
++    m = _PTR_RE.match((token or "").strip())
++    if not m:
++        return None
++    if m.group(1) and m.group(3):
++        return None
++    lo = _PTR_TO_LO[m.group(2).lower()]
++    mode = "-" if m.group(1) else ("+" if m.group(3) else "")
++    return lo, mode
++
++
++def is_cond_branch(mnem: str) -> bool:
++    return mnem.startswith(_COND_BRANCH_PREFIX) and mnem != "break"
++
++
++def resolve_branch_target(ins: Any, label_to_addr: Dict[str, int]) -> Optional[int]:
++    """Возвращает байтовый адрес цели перехода/вызова или None."""
++    if not ins.operands:
++        return None
++    op = ins.operands[0].strip()
++    m_rel = _REL_RE.match(op)
++    if m_rel:
++        delta = int(m_rel.group(2), 16) if m_rel.group(2) is not None else int(m_rel.group(3), 10)
++        if m_rel.group(1) == "-":
++            delta = -delta
++        return max(0, int(ins.addr) + 2 + delta)
++    if op == ".":
++        return int(ins.addr)
++    iv = parse_imm(op)
++    if iv is not None:
++        return iv
++    return label_to_addr.get(op)
++
++
++def meet_val(a: int, b: int) -> int:
++    if a == UNDEF:
++        return b
++    if b == UNDEF:
++        return a
++    if a == b:
++        return a
++    return TOP
++
++
++def get_pair_const(regs: Sequence[int], lo: int) -> Optional[int]:
++    if lo < 0 or lo + 1 >= len(regs):
++        return None
++    vl, vh = regs[lo], regs[lo + 1]
++    if vl >= 0 and vh >= 0:
++        return ((vh & 0xFF) << 8) | (vl & 0xFF)
++    return None
++
++
++@dataclass
++class BasicBlock:
++    block_id: int
++    start: int  # включительно, индекс в insns
++    end: int    # исключительно, индекс в insns
++    succs: List[int] = field(default_factory=list)
++    preds: List[int] = field(default_factory=list)
++
++
++@dataclass
++class FunctionSignature:
++    return_type: str = "void"
++    params: List[Tuple[str, str, Tuple[int, ...]]] = field(default_factory=list)  # (c_type, name, regs)
++    confidence: str = "low"  # low | medium | high
++
++    def format_c(self, func_name: str, *, static: bool = False) -> str:
++        prefix = "static " if static and func_name != "main" else ""
++        if func_name == "main":
++            return "int main(void)"
++        if not self.params:
++            return f"{prefix}{self.return_type} {func_name}(void)"
++        p_str = ", ".join(f"{t} {n}" for t, n, _ in self.params)
++        return f"{prefix}{self.return_type} {func_name}({p_str})"
++
++
++@dataclass
++class FunctionDataFlow:
++    func_addr: str
++    blocks: List[BasicBlock]
++    # Состояние 32 регистров ПЕРЕД каждой инструкцией (по индексу в insns)
++    regs_before: List[Tuple[int, ...]]
++    # Символьная база для указательной пары (lo_reg -> base_addr) при `base + idx`
++    pair_base_before: List[Dict[int, int]]
++    # Живые регистры ПОСЛЕ каждой инструкции (битовая маска 32 бит)
++    live_after: List[int]
++    # Живые регистры на входе в функцию (исключая пары push/pop callee-saved)
++    live_in_entry: Set[int]
++    # Регистры, сохранённые/восстановленные в прологе/эпилоге
++    saved_regs: Set[int]
++    # Выделенный стековый фрейм через Y (in r28, SPL; in r29, SPH; sbiw r28, K)
++    has_frame_pointer: bool = False
++    stack_frame_size: int = 0
++    # Внутренняя эвристика: r24..r22 вычислены и не сброшены в I/O/память перед ret
++    ret_candidate_regs: Set[int] = field(default_factory=set)
++    # Использовался ли 4-байтный паттерн для r25:r22
++    has_32bit_arg0: bool = False
++    # Был ли применён упрощённый линейный режим
++    simplified: bool = False
++
++
++def avr_insn_rw(ins: Any) -> Tuple[Set[int], Set[int], Set[int]]:
++    """
++    Возвращает `(reads, writes, consumed_as_sink)` для AVR-инструкции.
++    `consumed_as_sink` — регистры, переданные во внешний сток (`out`/`sts`/`st`/`std`),
++    чтобы отличать scratch-регистры перед записью в SFR от возвращаемого значения.
++    """
++    m = ins.mnemonic
++    ops = ins.operands
++    reads: Set[int] = set()
++    writes: Set[int] = set()
++    sinks: Set[int] = set()
++
++    if ins.is_raw:
++        return reads, writes, sinks
++
++    def _add_r(tok: str) -> Optional[int]:
++        r = parse_reg(tok)
++        if r is not None:
++            reads.add(r)
++        return r
++
++    def _add_w(tok: str) -> Optional[int]:
++        r = parse_reg(tok)
++        if r is not None:
++            writes.add(r)
++        return r
++
++    if m == "ldi" and len(ops) == 2:
++        _add_w(ops[0])
++    elif m == "mov" and len(ops) == 2:
++        _add_r(ops[1])
++        _add_w(ops[0])
++    elif m == "movw" and len(ops) == 2:
++        rd, rs = parse_reg(ops[0]), parse_reg(ops[1])
++        if rs is not None and rs % 2 == 0:
++            reads.update((rs, rs + 1))
++        if rd is not None and rd % 2 == 0:
++            writes.update((rd, rd + 1))
++    elif m == "clr" and len(ops) == 1:
++        _add_w(ops[0])
++    elif m == "eor" and len(ops) == 2:
++        rd, rr = parse_reg(ops[0]), parse_reg(ops[1])
++        if rd is not None and rd == rr:
++            writes.add(rd)  # eor r, r == clr r (не читает старое значение!)
++        else:
++            if rd is not None:
++                reads.add(rd)
++                writes.add(rd)
++            if rr is not None:
++                reads.add(rr)
++    elif m == "ser" and len(ops) == 1:
++        _add_w(ops[0])
++    elif m in ("add", "adc", "sub", "sbc", "and", "or") and len(ops) == 2:
++        rd, rr = parse_reg(ops[0]), parse_reg(ops[1])
++        if rd is not None:
++            reads.add(rd)
++            writes.add(rd)
++        if rr is not None:
++            reads.add(rr)
++    elif m in ("subi", "sbci", "andi", "ori", "sbr", "cbr") and len(ops) == 2:
++        rd = parse_reg(ops[0])
++        if rd is not None:
++            reads.add(rd)
++            writes.add(rd)
++    elif m in ("inc", "dec", "com", "neg", "lsl", "lsr", "rol", "ror", "asr", "swap", "bld") and ops:
++        rd = parse_reg(ops[0])
++        if rd is not None:
++            reads.add(rd)
++            writes.add(rd)
++    elif m in ("cp", "cpc", "cpse") and len(ops) == 2:
++        _add_r(ops[0])
++        _add_r(ops[1])
++    elif m in ("cpi", "tst", "bst", "sbrc", "sbrs") and ops:
++        _add_r(ops[0])
++    elif m in ("mul", "muls", "mulsu", "fmul", "fmuls", "fmulsu") and len(ops) == 2:
++        _add_r(ops[0])
++        _add_r(ops[1])
++        writes.update((0, 1))
++    elif m in ("adiw", "sbiw") and len(ops) == 2:
++        rd = parse_reg(ops[0])
++        if rd is not None and rd % 2 == 0:
++            reads.update((rd, rd + 1))
++            writes.update((rd, rd + 1))
++    elif m == "in" and len(ops) == 2:
++        _add_w(ops[0])
++    elif m == "out" and len(ops) == 2:
++        r = _add_r(ops[1])
++        if r is not None:
++            sinks.add(r)
++    elif m == "lds" and len(ops) == 2:
++        _add_w(ops[0])
++    elif m == "sts" and len(ops) == 2:
++        r = _add_r(ops[1])
++        if r is not None:
++            sinks.add(r)
++    elif m == "ld" and len(ops) == 2:
++        pt = parse_ptr_operand(ops[1])
++        if pt is not None:
++            lo, mode = pt
++            reads.update((lo, lo + 1))
++            if mode in ("+", "-"):
++                writes.update((lo, lo + 1))
++        _add_w(ops[0])
++    elif m == "ldd" and len(ops) == 2:
++        dp = parse_disp_operand(ops[1])
++        if dp is not None:
++            reads.update((dp[0], dp[0] + 1))
++        _add_w(ops[0])
++    elif m == "st" and len(ops) == 2:
++        pt = parse_ptr_operand(ops[0])
++        if pt is not None:
++            lo, mode = pt
++            reads.update((lo, lo + 1))
++            if mode in ("+", "-"):
++                writes.update((lo, lo + 1))
++        r = _add_r(ops[1])
++        if r is not None:
++            sinks.add(r)
++    elif m == "std" and len(ops) == 2:
++        dp = parse_disp_operand(ops[0])
++        if dp is not None:
++            reads.update((dp[0], dp[0] + 1))
++        r = _add_r(ops[1])
++        if r is not None:
++            sinks.add(r)
++    elif m in ("lpm", "elpm"):
++        if not ops:
++            reads.update((30, 31))
++            writes.add(0)
++        elif len(ops) == 2:
++            pt = parse_ptr_operand(ops[1])
++            reads.update((30, 31))
++            if pt is not None and pt[1] == "+":
++                writes.update((30, 31))
++            _add_w(ops[0])
++    elif m == "push" and len(ops) == 1:
++        _add_r(ops[0])
++    elif m == "pop" and len(ops) == 1:
++        _add_w(ops[0])
++    elif m in ("ijmp", "icall", "eijmp", "eicall"):
++        reads.update((30, 31))
++        if m in ("icall", "eicall"):
++            writes.update(_CALLER_SAVED)
++            reads.update((22, 23, 24, 25))
++    elif m in ("call", "rcall"):
++        # По умолчанию считаем, что вызов перезаписывает caller-saved;
++        # реальные аргументы уточняются через межпроцедурный шаг.
++        writes.update(_CALLER_SAVED)
++    elif m == "spm":
++        reads.update((0, 1, 30, 31))
++
++    return reads, writes, sinks
++
++
++def _build_cfg(insns: Sequence[Any], label_to_addr: Dict[str, int]) -> List[BasicBlock]:
++    n = len(insns)
++    if n == 0:
++        return []
++    addr_to_idx: Dict[int, int] = {int(ins.addr): i for i, ins in enumerate(insns)}
++    leaders: Set[int] = {0}
++
++    for i, ins in enumerate(insns):
++        m = ins.mnemonic
++        if m in _RET_MNEMS or m in _UNCOND_JUMP_MNEMS:
++            if m in ("jmp", "rjmp"):
++                tgt = resolve_branch_target(ins, label_to_addr)
++                if tgt is not None and tgt in addr_to_idx:
++                    leaders.add(addr_to_idx[tgt])
++            if i + 1 < n:
++                leaders.add(i + 1)
++        elif is_cond_branch(m):
++            tgt = resolve_branch_target(ins, label_to_addr)
++            if tgt is not None and tgt in addr_to_idx:
++                leaders.add(addr_to_idx[tgt])
++            if i + 1 < n:
++                leaders.add(i + 1)
++        elif m in _SKIP_MNEMS:
++            if i + 1 < n:
++                leaders.add(i + 1)
++            if i + 2 < n:
++                leaders.add(i + 2)
++
++    sorted_leaders = sorted(leaders)
++    start_to_bid = {st: bid for bid, st in enumerate(sorted_leaders)}
++    blocks: List[BasicBlock] = []
++    for bid, st in enumerate(sorted_leaders):
++        en = sorted_leaders[bid + 1] if bid + 1 < len(sorted_leaders) else n
++        blocks.append(BasicBlock(block_id=bid, start=st, end=en))
++
++    for blk in blocks:
++        last_idx = blk.end - 1
++        last = insns[last_idx]
++        m = last.mnemonic
++        succ_starts: List[int] = []
++        if m in _RET_MNEMS or m in ("ijmp", "eijmp"):
++            pass
++        elif m in ("jmp", "rjmp"):
++            tgt = resolve_branch_target(last, label_to_addr)
++            if tgt is not None and tgt in addr_to_idx:
++                succ_starts.append(addr_to_idx[tgt])
++        elif is_cond_branch(m):
++            tgt = resolve_branch_target(last, label_to_addr)
++            if tgt is not None and tgt in addr_to_idx:
++                succ_starts.append(addr_to_idx[tgt])
++            if last_idx + 1 < n:
++                succ_starts.append(last_idx + 1)
++        elif m in _SKIP_MNEMS:
++            if last_idx + 1 < n:
++                succ_starts.append(last_idx + 1)
++            if last_idx + 2 < n:
++                succ_starts.append(last_idx + 2)
++        else:
++            if last_idx + 1 < n:
++                succ_starts.append(last_idx + 1)
++
++        seen_s: Set[int] = set()
++        for ss in succ_starts:
++            sbid = start_to_bid.get(ss)
++            if sbid is not None and sbid not in seen_s:
++                seen_s.add(sbid)
++                blk.succs.append(sbid)
++                blocks[sbid].preds.append(blk.block_id)
++
++    return blocks
++
++
++def _transfer_insn(
++    ins: Any,
++    regs: List[int],
++    carry: int,
++    pair_base: Dict[int, int],
++    pending_subi: Dict[int, int],
++) -> Tuple[int, Dict[int, int], Dict[int, int]]:
++    """Выполняет один шаг распространения констант для AVR-инструкции (мутирует `regs`)."""
++    m = ins.mnemonic
++    ops = ins.operands
++    if ins.is_raw:
++        return carry, pair_base, pending_subi
++
++    pb = dict(pair_base)
++    ps = dict(pending_subi)
++
++    def _inv_pair(r: int) -> None:
++        lo = r & ~1
++        pb.pop(lo, None)
++        if r % 2 == 0:
++            ps.pop(r, None)
++        else:
++            ps.pop(r - 1, None)
++
++    if m == "ldi" and len(ops) == 2:
++        rd, iv = parse_reg(ops[0]), parse_imm(ops[1])
++        if rd is not None:
++            regs[rd] = (iv & 0xFF) if iv is not None else TOP
++            _inv_pair(rd)
++    elif m == "mov" and len(ops) == 2:
++        rd, rs = parse_reg(ops[0]), parse_reg(ops[1])
++        if rd is not None:
++            regs[rd] = regs[rs] if rs is not None else TOP
++            _inv_pair(rd)
++    elif m == "movw" and len(ops) == 2:
++        rd, rs = parse_reg(ops[0]), parse_reg(ops[1])
++        if rd is not None and rd % 2 == 0:
++            if rs is not None and rs % 2 == 0:
++                regs[rd] = regs[rs]
++                regs[rd + 1] = regs[rs + 1]
++                if rs in pb:
++                    pb[rd] = pb[rs]
++                else:
++                    pb.pop(rd, None)
++            else:
++                regs[rd] = TOP
++                regs[rd + 1] = TOP
++                pb.pop(rd, None)
++            ps.pop(rd, None)
++    elif m == "clr" and len(ops) == 1:
++        rd = parse_reg(ops[0])
++        if rd is not None:
++            regs[rd] = 0
++            _inv_pair(rd)
++        carry = 0
++    elif m == "ser" and len(ops) == 1:
++        rd = parse_reg(ops[0])
++        if rd is not None:
++            regs[rd] = 0xFF
++            _inv_pair(rd)
++    elif m == "eor" and len(ops) == 2:
++        rd, rr = parse_reg(ops[0]), parse_reg(ops[1])
++        if rd is not None:
++            if rd == rr:
++                regs[rd] = 0
++            elif rr is not None and regs[rd] >= 0 and regs[rr] >= 0:
++                regs[rd] = (regs[rd] ^ regs[rr]) & 0xFF
++            else:
++                regs[rd] = TOP
++            _inv_pair(rd)
++    elif m == "add" and len(ops) == 2:
++        rd, rr = parse_reg(ops[0]), parse_reg(ops[1])
++        if rd is not None:
++            if rr is not None and regs[rd] >= 0 and regs[rr] >= 0:
++                s = regs[rd] + regs[rr]
++                regs[rd] = s & 0xFF
++                carry = 1 if s > 0xFF else 0
++                _inv_pair(rd)
++            else:
++                # Сохраняем базу для `ldi r30, lo; ldi r31, hi; add r30, idx; adc r31, r1`
++                saved_base = get_pair_const(regs, rd) if rd in (24, 26, 28, 30) else None
++                regs[rd] = TOP
++                carry = TOP
++                _inv_pair(rd)
++                if saved_base is not None:
++                    pb[rd] = saved_base
++    elif m == "adc" and len(ops) == 2:
++        rd, rr = parse_reg(ops[0]), parse_reg(ops[1])
++        if rd is not None:
++            if rr is not None and regs[rd] >= 0 and regs[rr] >= 0 and carry in (0, 1):
++                s = regs[rd] + regs[rr] + carry
++                regs[rd] = s & 0xFF
++                carry = 1 if s > 0xFF else 0
++                _inv_pair(rd)
++            else:
++                # Сохраняем `pb[rd-1]` если это `adc r31, r1` (или `adc r31, idx_hi`)
++                keep_base = pb.get(rd - 1) if rd in (25, 27, 29, 31) else None
++                regs[rd] = TOP
++                carry = TOP
++                _inv_pair(rd)
++                if keep_base is not None:
++                    pb[rd - 1] = keep_base
++    elif m == "sub" and len(ops) == 2:
++        rd, rr = parse_reg(ops[0]), parse_reg(ops[1])
++        if rd is not None:
++            if rd == rr:
++                regs[rd] = 0
++                carry = 0
++            elif rr is not None and regs[rd] >= 0 and regs[rr] >= 0:
++                d = regs[rd] - regs[rr]
++                carry = 1 if d < 0 else 0
++                regs[rd] = d & 0xFF
++            else:
++                regs[rd] = TOP
++                carry = TOP
++            _inv_pair(rd)
++    elif m == "subi" and len(ops) == 2:
++        rd, iv = parse_reg(ops[0]), parse_imm(ops[1])
++        if rd is not None and iv is not None:
++            iv &= 0xFF
++            if regs[rd] >= 0:
++                d = regs[rd] - iv
++                carry = 1 if d < 0 else 0
++                regs[rd] = d & 0xFF
++                _inv_pair(rd)
++            else:
++                regs[rd] = TOP
++                carry = TOP
++                _inv_pair(rd)
++                if rd % 2 == 0:
++                    ps[rd] = iv
++        elif rd is not None:
++            regs[rd] = TOP
++            carry = TOP
++            _inv_pair(rd)
++    elif m == "sbci" and len(ops) == 2:
++        rd, iv = parse_reg(ops[0]), parse_imm(ops[1])
++        if rd is not None and iv is not None:
++            iv &= 0xFF
++            if regs[rd] >= 0 and carry in (0, 1):
++                d = regs[rd] - iv - carry
++                carry = 1 if d < 0 else 0
++                regs[rd] = d & 0xFF
++                _inv_pair(rd)
++            else:
++                lo_sub = ps.pop(rd - 1, None) if rd % 2 == 1 else None
++                regs[rd] = TOP
++                carry = TOP
++                _inv_pair(rd)
++                if lo_sub is not None:
++                    # `subi r30, lo(-base); sbci r31, hi(-base)` -> `r31:r30 += base`
++                    imm16 = (iv << 8) | lo_sub
++                    base_added = (0x10000 - imm16) & 0xFFFF
++                    if base_added >= 0x0020:
++                        pb[rd - 1] = base_added
++        elif rd is not None:
++            regs[rd] = TOP
++            carry = TOP
++            _inv_pair(rd)
++    elif m == "sbc" and len(ops) == 2:
++        rd, rr = parse_reg(ops[0]), parse_reg(ops[1])
++        if rd is not None:
++            if rr is not None and regs[rd] >= 0 and regs[rr] >= 0 and carry in (0, 1):
++                d = regs[rd] - regs[rr] - carry
++                carry = 1 if d < 0 else 0
++                regs[rd] = d & 0xFF
++            else:
++                regs[rd] = TOP
++                carry = TOP
++            _inv_pair(rd)
++    elif m in ("andi", "cbr") and len(ops) == 2:
++        rd, iv = parse_reg(ops[0]), parse_imm(ops[1])
++        if rd is not None:
++            if iv is not None:
++                mask = (~iv & 0xFF) if m == "cbr" else (iv & 0xFF)
++                if mask == 0:
++                    regs[rd] = 0
++                elif regs[rd] >= 0:
++                    regs[rd] = regs[rd] & mask
++                else:
++                    regs[rd] = TOP
++            else:
++                regs[rd] = TOP
++            _inv_pair(rd)
++    elif m in ("ori", "sbr") and len(ops) == 2:
++        rd, iv = parse_reg(ops[0]), parse_imm(ops[1])
++        if rd is not None:
++            if iv is not None:
++                mask = iv & 0xFF
++                if mask == 0xFF:
++                    regs[rd] = 0xFF
++                elif regs[rd] >= 0:
++                    regs[rd] = regs[rd] | mask
++                else:
++                    regs[rd] = TOP
++            else:
++                regs[rd] = TOP
++            _inv_pair(rd)
++    elif m == "and" and len(ops) == 2:
++        rd, rr = parse_reg(ops[0]), parse_reg(ops[1])
++        if rd is not None:
++            if rr is not None and (regs[rd] == 0 or regs[rr] == 0):
++                regs[rd] = 0
++            elif rr is not None and regs[rd] >= 0 and regs[rr] >= 0:
++                regs[rd] = regs[rd] & regs[rr]
++            else:
++                regs[rd] = TOP
++            _inv_pair(rd)
++    elif m == "or" and len(ops) == 2:
++        rd, rr = parse_reg(ops[0]), parse_reg(ops[1])
++        if rd is not None:
++            if rr is not None and (regs[rd] == 0xFF or regs[rr] == 0xFF):
++                regs[rd] = 0xFF
++            elif rr is not None and regs[rd] >= 0 and regs[rr] >= 0:
++                regs[rd] = regs[rd] | regs[rr]
++            else:
++                regs[rd] = TOP
++            _inv_pair(rd)
++    elif m == "inc" and len(ops) == 1:
++        rd = parse_reg(ops[0])
++        if rd is not None:
++            regs[rd] = ((regs[rd] + 1) & 0xFF) if regs[rd] >= 0 else TOP
++            _inv_pair(rd)
++    elif m == "dec" and len(ops) == 1:
++        rd = parse_reg(ops[0])
++        if rd is not None:
++            regs[rd] = ((regs[rd] - 1) & 0xFF) if regs[rd] >= 0 else TOP
++            _inv_pair(rd)
++    elif m == "com" and len(ops) == 1:
++        rd = parse_reg(ops[0])
++        if rd is not None:
++            regs[rd] = ((~regs[rd]) & 0xFF) if regs[rd] >= 0 else TOP
++            _inv_pair(rd)
++    elif m == "neg" and len(ops) == 1:
++        rd = parse_reg(ops[0])
++        if rd is not None:
++            regs[rd] = ((-regs[rd]) & 0xFF) if regs[rd] >= 0 else TOP
++            _inv_pair(rd)
++    elif m == "lsl" and len(ops) == 1:
++        rd = parse_reg(ops[0])
++        if rd is not None:
++            if regs[rd] >= 0:
++                carry = (regs[rd] >> 7) & 1
++                regs[rd] = (regs[rd] << 1) & 0xFF
++            else:
++                carry = TOP
++                regs[rd] = TOP
++            _inv_pair(rd)
++    elif m == "lsr" and len(ops) == 1:
++        rd = parse_reg(ops[0])
++        if rd is not None:
++            if regs[rd] >= 0:
++                carry = regs[rd] & 1
++                regs[rd] = (regs[rd] >> 1) & 0xFF
++            else:
++                carry = TOP
++                regs[rd] = TOP
++            _inv_pair(rd)
++    elif m == "swap" and len(ops) == 1:
++        rd = parse_reg(ops[0])
++        if rd is not None:
++            if regs[rd] >= 0:
++                regs[rd] = ((regs[rd] & 0x0F) << 4) | ((regs[rd] >> 4) & 0x0F)
++            else:
++                regs[rd] = TOP
++            _inv_pair(rd)
++    elif m in ("adiw", "sbiw") and len(ops) == 2:
++        rd, iv = parse_reg(ops[0]), parse_imm(ops[1])
++        if rd is not None and rd % 2 == 0:
++            cur16 = get_pair_const(regs, rd)
++            if cur16 is not None and iv is not None:
++                res16 = (cur16 + iv) if m == "adiw" else (cur16 - iv)
++                carry = 1 if (res16 > 0xFFFF or res16 < 0) else 0
++                regs[rd] = res16 & 0xFF
++                regs[rd + 1] = (res16 >> 8) & 0xFF
++            else:
++                regs[rd] = TOP
++                regs[rd + 1] = TOP
++                carry = TOP
++            pb.pop(rd, None)
++            ps.pop(rd, None)
++    elif m in _CALL_MNEMS:
++        for r in _CALLER_SAVED:
++            regs[r] = TOP
++            _inv_pair(r)
++        regs[1] = 0  # AVR-GCC ABI: r1 == 0 после вызова
++        carry = TOP
++        ps.clear()
++    elif m in ("ld", "lpm", "elpm") and len(ops) == 2:
++        rd = parse_reg(ops[0])
++        if rd is not None:
++            regs[rd] = TOP
++            _inv_pair(rd)
++        pt = parse_ptr_operand(ops[1])
++        if pt is not None and pt[1] in ("+", "-"):
++            lo, mode = pt
++            cur16 = get_pair_const(regs, lo)
++            if cur16 is not None:
++                nv = (cur16 + 1) & 0xFFFF if mode == "+" else (cur16 - 1) & 0xFFFF
++                regs[lo] = nv & 0xFF
++                regs[lo + 1] = (nv >> 8) & 0xFF
++            else:
++                regs[lo] = TOP
++                regs[lo + 1] = TOP
++            pb.pop(lo, None)
++    elif m in ("lpm", "elpm") and not ops:
++        regs[0] = TOP
++        _inv_pair(0)
++    elif m == "st" and len(ops) == 2:
++        pt = parse_ptr_operand(ops[0])
++        if pt is not None and pt[1] in ("+", "-"):
++            lo, mode = pt
++            cur16 = get_pair_const(regs, lo)
++            if cur16 is not None:
++                nv = (cur16 + 1) & 0xFFFF if mode == "+" else (cur16 - 1) & 0xFFFF
++                regs[lo] = nv & 0xFF
++                regs[lo + 1] = (nv >> 8) & 0xFF
++            else:
++                regs[lo] = TOP
++                regs[lo + 1] = TOP
++            pb.pop(lo, None)
++    elif m in ("cp", "cpc", "cpi", "tst"):
++        carry = TOP
++    elif m in ("in", "lds", "ldd", "pop", "rol", "ror", "asr", "bld"):
++        if ops:
++            rd = parse_reg(ops[0])
++            if rd is not None:
++                regs[rd] = TOP
++                _inv_pair(rd)
++        if m in ("rol", "ror", "asr"):
++            carry = TOP
++    elif m in ("mul", "muls", "mulsu", "fmul", "fmuls", "fmulsu"):
++        regs[0] = TOP
++        regs[1] = TOP
++        _inv_pair(0)
++        carry = TOP
++
++    return carry, pb, ps
++
++
++def _detect_saved_and_fp(insns: Sequence[Any]) -> Tuple[Set[int], Set[int], bool, int]:
++    """Определяет прологовые/эпилоговые push/pop и стековый фрейм на Y."""
++    prologue_pushes: Dict[int, int] = {}  # reg -> insn_idx
++    for i, ins in enumerate(insns[:24]):
++        m = ins.mnemonic
++        if m == "push" and len(ins.operands) == 1:
++            r = parse_reg(ins.operands[0])
++            if r is not None and r not in prologue_pushes:
++                prologue_pushes[r] = i
++        elif m in _CALL_MNEMS or is_cond_branch(m) or m in _UNCOND_JUMP_MNEMS or m in _RET_MNEMS:
++            break
++
++    epilogue_pops: Set[int] = set()
++    tail_start = max(0, len(insns) - 24)
++    for ins in insns[tail_start:]:
++        if ins.mnemonic == "pop" and len(ins.operands) == 1:
++            r = parse_reg(ins.operands[0])
++            if r is not None:
++                epilogue_pops.add(r)
++
++    saved_regs = (set(prologue_pushes.keys()) & epilogue_pops) & _CALLEE_SAVED
++    saved_push_indices = {prologue_pushes[r] for r in saved_regs}
++
++    # Проверка стекового фрейма: `in r28, 0x3d; in r29, 0x3e`
++    saw_spl = False
++    saw_sph = False
++    fp_idx = -1
++    for i, ins in enumerate(insns[:24]):
++        if ins.mnemonic == "in" and len(ins.operands) == 2:
++            r = parse_reg(ins.operands[0])
++            io_a = parse_imm(ins.operands[1])
++            if r == 28 and io_a == 0x3D:
++                saw_spl = True
++                fp_idx = max(fp_idx, i)
++            elif r == 29 and io_a == 0x3E:
++                saw_sph = True
++                fp_idx = max(fp_idx, i)
++        elif ins.mnemonic in _CALL_MNEMS or is_cond_branch(ins.mnemonic) or ins.mnemonic in _RET_MNEMS:
++            break
++
++    has_fp = saw_spl and saw_sph
++    frame_size = 0
++    if has_fp:
++        subi_lo: Optional[int] = None
++        for ins in insns[fp_idx + 1 : fp_idx + 8]:
++            if ins.mnemonic == "sbiw" and len(ins.operands) == 2 and parse_reg(ins.operands[0]) == 28:
++                iv = parse_imm(ins.operands[1])
++                if iv is not None and 0 < iv <= 512:
++                    frame_size = iv
++                    break
++            elif ins.mnemonic == "subi" and len(ins.operands) == 2 and parse_reg(ins.operands[0]) == 28:
++                subi_lo = parse_imm(ins.operands[1])
++            elif ins.mnemonic == "sbci" and len(ins.operands) == 2 and parse_reg(ins.operands[0]) == 29 and subi_lo is not None:
++                hi = parse_imm(ins.operands[1])
++                if hi is not None:
++                    sz = ((hi & 0xFF) << 8) | (subi_lo & 0xFF)
++                    if 0 < sz <= 1024:
++                        frame_size = sz
++                    break
++
++    return saved_regs, saved_push_indices, has_fp, frame_size
++
++
++def _compute_ret_candidates(insns: Sequence[Any], saved_regs: Set[int], has_fp: bool) -> Set[int]:
++    """Оценивает, какие регистры из r22..r25 могли быть вычислены как возвращаемое значение."""
++    candidates: Set[int] = set()
++    ret_indices = [i for i, ins in enumerate(insns) if ins.mnemonic == "ret"]
++    for ri in ret_indices:
++        # Идём назад от `ret` по линейному эпилогу (до 16 инструкций, не выходя за метку/прыжок)
++        status: Dict[int, str] = {}  # reg -> 'val' | 'sink' | 'pop'
++        for j in range(ri - 1, max(-1, ri - 18), -1):
++            ins = insns[j]
++            m = ins.mnemonic
++            if m in _RET_MNEMS or m in _UNCOND_JUMP_MNEMS:
++                break
++            reads, writes, sinks = avr_insn_rw(ins)
++            for r in sinks:
++                if r in (22, 23, 24, 25) and r not in status:
++                    status[r] = "sink"
++            if m == "pop" and ops_reg(ins, 0) in (22, 23, 24, 25):
++                r = ops_reg(ins, 0)
++                if r is not None and r not in status:
++                    status[r] = "pop"
++                continue
++            # `sts UDR0, r24` уже помечен как sink; `call` тоже перезаписывает r24 (возможно возвращая его!)
++            if m in _CALL_MNEMS:
++                break
++            for r in writes:
++                if r in (22, 23, 24, 25) and r not in status:
++                    status[r] = "val"
++            if m in ("sts", "out", "st", "std"):
++                continue
++        for r, st in status.items():
++            if st == "val" and r not in saved_regs and not (has_fp and r in (28, 29)):
++                candidates.add(r)
++    return candidates
++
++
++def ops_reg(ins: Any, idx: int) -> Optional[int]:
++    return parse_reg(ins.operands[idx]) if idx < len(ins.operands) else None
++
++
++def analyze_function_dataflow(
++    func_addr: str,
++    insns: Sequence[Any],
++    label_to_addr: Dict[str, int],
++) -> FunctionDataFlow:
++    """Выполняет forward constant propagation и backward liveness для одной AVR-функции."""
++    n = len(insns)
++    if n == 0:
++        return FunctionDataFlow(func_addr, [], [], [], [], set(), set())
++
++    saved_regs, saved_push_indices, has_fp, frame_size = _detect_saved_and_fp(insns)
++    ret_cands = _compute_ret_candidates(insns, saved_regs, has_fp)
++
++    # Проверяем наличие 32-битного сложения/сравнения r25:r22 (признак uint32_t arg0)
++    has_32bit_arg0 = False
++    for ins in insns:
++        if ins.mnemonic in ("adc", "sbc", "cpc") and len(ins.operands) == 2:
++            rd = parse_reg(ins.operands[0])
++            if rd == 24:
++                has_32bit_arg0 = True
++                break
++
++    if n > _MAX_WORKLIST_INSNS:
++        # Быстрый 1-проходный режим для гигантских неразбитых функций
++        regs = [TOP] * 32
++        regs[1] = 0
++        carry = TOP
++        pb: Dict[int, int] = {}
++        ps: Dict[int, int] = {}
++        regs_before: List[Tuple[int, ...]] = []
++        pb_before: List[Dict[int, int]] = []
++        seen_written: Set[int] = set()
++        live_in: Set[int] = set()
++        for i, ins in enumerate(insns):
++            regs_before.append(tuple(regs))
++            pb_before.append(dict(pb))
++            reads, writes, _ = avr_insn_rw(ins)
++            if i not in saved_push_indices:
++                for r in reads:
++                    if r not in seen_written and r not in saved_regs and r not in (0, 1):
++                        live_in.add(r)
++            seen_written.update(writes)
++            carry, pb, ps = _transfer_insn(ins, regs, carry, pb, ps)
++        return FunctionDataFlow(
++            func_addr=func_addr,
++            blocks=[BasicBlock(0, 0, n)],
++            regs_before=regs_before,
++            pair_base_before=pb_before,
++            live_after=[0] * n,
++            live_in_entry=live_in,
++            saved_regs=saved_regs,
++            has_frame_pointer=has_fp,
++            stack_frame_size=frame_size,
++            ret_candidate_regs=ret_cands,
++            has_32bit_arg0=has_32bit_arg0,
++            simplified=True,
++        )
++
++    blocks = _build_cfg(insns, label_to_addr)
++    nb = len(blocks)
++
++    # --- 1) Forward constant propagation (worklist) ---
++    in_regs: List[List[int]] = [[UNDEF] * 32 for _ in range(nb)]
++    in_carry: List[int] = [UNDEF] * nb
++    in_pb: List[Optional[Dict[int, int]]] = [None] * nb
++
++    in_regs[0] = [TOP] * 32
++    in_regs[0][1] = 0  # AVR-GCC ABI: r1 == 0
++    in_carry[0] = TOP
++    in_pb[0] = {}
++
++    wl: deque[int] = deque([0])
++    in_wl: Set[int] = {0}
++    max_iters = max(256, nb * 24)
++    iters = 0
++
++    while wl and iters < max_iters:
++        iters += 1
++        bid = wl.popleft()
++        in_wl.discard(bid)
++        blk = blocks[bid]
++
++        cur_r = list(in_regs[bid])
++        cur_c = in_carry[bid]
++        cur_pb = dict(in_pb[bid] or {})
++        cur_ps: Dict[int, int] = {}
++        for i in range(blk.start, blk.end):
++            cur_c, cur_pb, cur_ps = _transfer_insn(insns[i], cur_r, cur_c, cur_pb, cur_ps)
++
++        for sbid in blk.succs:
++            changed = False
++            sr = in_regs[sbid]
++            for r in range(32):
++                mv = meet_val(sr[r], cur_r[r])
++                if mv != sr[r]:
++                    sr[r] = mv
++                    changed = True
++            mc = meet_val(in_carry[sbid], cur_c)
++            if mc != in_carry[sbid]:
++                in_carry[sbid] = mc
++                changed = True
++            if in_pb[sbid] is None:
++                in_pb[sbid] = dict(cur_pb)
++                changed = True
++            else:
++                spb = in_pb[sbid]
++                assert spb is not None
++                for k in list(spb.keys()):
++                    if cur_pb.get(k) != spb[k]:
++                        del spb[k]
++                        changed = True
++            if changed and sbid not in in_wl:
++                wl.append(sbid)
++                in_wl.add(sbid)
++
++    # Собираем `regs_before` и `pair_base_before` для каждой инструкции
++    default_top = tuple(0 if r == 1 else TOP for r in range(32))
++    regs_before = [default_top] * n
++    pb_before = [{} for _ in range(n)]
++    for blk in blocks:
++        if in_regs[blk.block_id][0] == UNDEF and blk.block_id != 0:
++            cur_r = list(default_top)
++            cur_c = TOP
++            cur_pb = {}
++        else:
++            cur_r = [TOP if v == UNDEF else v for v in in_regs[blk.block_id]]
++            cur_c = TOP if in_carry[blk.block_id] == UNDEF else in_carry[blk.block_id]
++            cur_pb = dict(in_pb[blk.block_id] or {})
++        cur_ps = {}
++        for i in range(blk.start, blk.end):
++            regs_before[i] = tuple(cur_r)
++            pb_before[i] = dict(cur_pb)
++            cur_c, cur_pb, cur_ps = _transfer_insn(insns[i], cur_r, cur_c, cur_pb, cur_ps)
++
++    # --- 2) Backward liveness (битовые маски r0..r31) ---
++    blk_use = [0] * nb
++    blk_def = [0] * nb
++    rw_cache: List[Tuple[int, int]] = []
++    for i, ins in enumerate(insns):
++        reads, writes, _ = avr_insn_rw(ins)
++        if i in saved_push_indices:
++            reads = set()
++        rm = 0
++        for r in reads:
++            rm |= 1 << r
++        wm = 0
++        for r in writes:
++            wm |= 1 << r
++        rw_cache.append((rm, wm))
++
++    for blk in blocks:
++        u = 0
++        d = 0
++        for i in range(blk.start, blk.end):
++            rm, wm = rw_cache[i]
++            u |= rm & ~d
++            d |= wm
++        blk_use[blk.block_id] = u
++        blk_def[blk.block_id] = d
++
++    live_in_b = [0] * nb
++    live_out_b = [0] * nb
++    bwl: deque[int] = deque(range(nb - 1, -1, -1))
++    in_bwl: Set[int] = set(range(nb))
++    biters = 0
++    while bwl and biters < max_iters:
++        biters += 1
++        bid = bwl.popleft()
++        in_bwl.discard(bid)
++        lo = 0
++        for sbid in blocks[bid].succs:
++            lo |= live_in_b[sbid]
++        li = blk_use[bid] | (lo & ~blk_def[bid])
++        if lo != live_out_b[bid] or li != live_in_b[bid]:
++            live_out_b[bid] = lo
++            live_in_b[bid] = li
++            for pbid in blocks[bid].preds:
++                if pbid not in in_bwl:
++                    bwl.append(pbid)
++                    in_bwl.add(pbid)
++
++    live_after = [0] * n
++    for blk in blocks:
++        cur = live_out_b[blk.block_id]
++        for i in range(blk.end - 1, blk.start - 1, -1):
++            live_after[i] = cur
++            rm, wm = rw_cache[i]
++            cur = rm | (cur & ~wm)
++
++    entry_mask = live_in_b[0]
++    live_in_entry = {
++        r for r in range(32)
++        if (entry_mask & (1 << r)) and r not in saved_regs and r not in (0, 1, 28, 29)
++    }
++
++    return FunctionDataFlow(
++        func_addr=func_addr,
++        blocks=blocks,
++        regs_before=regs_before,
++        pair_base_before=pb_before,
++        live_after=live_after,
++        live_in_entry=live_in_entry,
++        saved_regs=saved_regs,
++        has_frame_pointer=has_fp,
++        stack_frame_size=frame_size,
++        ret_candidate_regs=ret_cands,
++        has_32bit_arg0=has_32bit_arg0,
++        simplified=False,
++    )
++
++
++def infer_function_signature(
++    df: FunctionDataFlow,
++    *,
++    caller_ret_reads_mask: int = 0,
++    has_callers: bool = False,
++    func_name: str = "",
++) -> FunctionSignature:
++    """Выводит C-прототип AVR-GCC ABI по результатам Data-Flow и точкам вызова."""
++    li = df.live_in_entry
++    params: List[Tuple[str, str, Tuple[int, ...]]] = []
++
++    if df.has_32bit_arg0 and {22, 23, 24, 25}.issubset(li):
++        params.append(("uint32_t", "arg0", (22, 23, 24, 25)))
++        start_slot = 2
++    else:
++        start_slot = 0
++
++    for lo, hi in _ABI_SLOTS[start_slot:]:
++        has_lo = lo in li
++        has_hi = hi in li
++        if has_lo and has_hi:
++            params.append(("uint16_t", f"arg{len(params)}", (lo, hi)))
++        elif has_lo:
++            params.append(("uint8_t", f"arg{len(params)}", (lo,)))
++        else:
++            break
++
++    # Осмысленные имена первого параметра для типовых распознанных функций
++    fn_low = func_name.lower()
++    if len(params) == 1:
++        t0, _n0, r0 = params[0]
++        if t0 == "uint8_t" and fn_low.startswith("uart") and "putc" in fn_low:
++            params[0] = (t0, "ch", r0)
++        elif t0 == "uint8_t" and "spi_transfer" in fn_low:
++            params[0] = (t0, "byte", r0)
++        elif t0 == "uint16_t" and "delay" in fn_low:
++            params[0] = (t0, "count", r0)
++
++    # Возвращаемое значение
++    ret_type = "void"
++    conf = "medium"
++    if has_callers:
++        if (caller_ret_reads_mask & 0x03C00000) == 0x03C00000 and {22, 23, 24, 25}.issubset(df.ret_candidate_regs):
++            ret_type = "uint32_t"
++            conf = "high"
++        elif (caller_ret_reads_mask & ((1 << 24) | (1 << 25))) == ((1 << 24) | (1 << 25)):
++            ret_type = "uint16_t"
++            conf = "high"
++        elif caller_ret_reads_mask & (1 << 24):
++            ret_type = "uint8_t"
++            conf = "high"
++        elif 24 in df.ret_candidate_regs and 25 in df.ret_candidate_regs and fn_low.startswith("adc_read"):
++            ret_type = "uint16_t"
++            conf = "medium"
++    else:
++        if {24, 25}.issubset(df.ret_candidate_regs):
++            ret_type = "uint16_t"
++            conf = "medium"
++        elif 24 in df.ret_candidate_regs:
++            ret_type = "uint8_t"
++            conf = "medium"
++        else:
++            conf = "low"
++
++    return FunctionSignature(return_type=ret_type, params=params, confidence=conf)
+diff --git a/core/analysis/deep_passes.py b/core/analysis/deep_passes.py
+new file mode 100644
+index 0000000..eaa6750
+--- /dev/null
++++ b/core/analysis/deep_passes.py
+@@ -0,0 +1,887 @@
++"""
++Проходы глубокого статического анализа AVR (Stage 6B, без Qt):
++
++1. `DataFlowAndAbiPass` — распространение констант и liveness, расшифровка
++   битовых масок SFR (`format_bitmask`), уточнение UART `UBRR` и вложенных
++   задержек `_delay_ms`, polling-циклы и находки `wdt_busy_wait`, вывод
++   сигнатур AVR-GCC ABI и аннотация константных аргументов на вызовах.
++2. `StructuresAndTablesPass` — детектор `switch/case` (`ijmp`/таблица переходов
++   и каскады `cpi+breq`), стековые фреймы и `struct` по `ldd`/`std` (`Y+k`/`Z+k`),
++   а также константные таблицы во Flash (`PROGMEM` через `lpm`/`elpm`).
++"""
++
++from __future__ import annotations
++
++import re
++import struct
++from collections import defaultdict
++from typing import Any, Dict, List, Optional, Set, Tuple
++
++from core.analysis.analysis_db import normalize_address
++from core.analysis.dataflow import (
++    FunctionDataFlow,
++    FunctionSignature,
++    analyze_function_dataflow,
++    get_pair_const,
++    infer_function_signature,
++    is_cond_branch,
++    parse_disp_operand,
++    parse_imm,
++    parse_reg,
++    resolve_branch_target,
++)
++from core.analysis.static_analyzer import (
++    AnalysisContext,
++    AnalysisPass,
++    ParsedInsn,
++    _CALL_MNEMS,
++    _nearest_std_baud,
++)
++
++_MAX_SWITCH_CASES = 64
++_MAX_PROGMEM_BYTES = 128
++_SKIP_MASK_REGS = frozenset({"SREG", "SPL", "SPH", "RAMPZ", "EIND"})
++_PRINTABLE_MIN = 0x20
++_PRINTABLE_MAX = 0x7E
++
++
++def _label_addr_ints(ctx: AnalysisContext) -> Dict[str, int]:
++    out: Dict[str, int] = {}
++    for lbl, ah in ctx.label_to_addr.items():
++        try:
++            out[lbl] = int(ah, 16)
++        except ValueError:
++            pass
++    return out
++
++
++def _is_special_func(name: str) -> bool:
++    return (
++        name == "reset_handler"
++        or name == "main"
++        or name.startswith(("ISR_", "__vector_", "__do_", "__ctors", "__dtors", "__bad_interrupt", "__tablejump"))
++    )
++
++
++def _fmt_const_arg(val: int, width: int, string_by_addr: Dict[int, str]) -> str:
++    if width == 2 and val in string_by_addr:
++        return f'"{string_by_addr[val][:28]}" (0x{val:04X})'
++    if width == 1:
++        if _PRINTABLE_MIN <= val <= _PRINTABLE_MAX:
++            ch = chr(val).replace("'", "\\'")
++            return f"0x{val:02X} ('{ch}')"
++        return f"0x{val:02X} ({val})" if val >= 10 else str(val)
++    if width == 2:
++        return f"0x{val:04X} ({val})" if val >= 10 else str(val)
++    return f"0x{val:08X}"
++
++
++class DataFlowAndAbiPass(AnalysisPass):
++    """Проход 4: Data-Flow (константы + liveness), SFR-маски, polling/WDT, AVR-GCC ABI."""
++
++    name = "dataflow_abi"
++
++    def run(self, ctx: AnalysisContext) -> None:
++        if ctx.architecture != "avr":
++            return
++
++        lbl_ints = _label_addr_ints(ctx)
++
++        # 1) Внутрипроцедурный Data-Flow для каждой функции
++        for fn_addr, insns in sorted(ctx.func_insns.items()):
++            ctx.check_cancelled()
++            df = analyze_function_dataflow(fn_addr, insns, lbl_ints)
++            ctx.func_df[fn_addr] = df
++
++        # 2) Собираем вызовы: (callee_addr_hex -> [(caller_addr_hex, call_idx)])
++        calls_to: Dict[str, List[Tuple[str, int]]] = defaultdict(list)
++        calls_from: Dict[str, List[Tuple[int, str]]] = defaultdict(list)
++        for fn_addr, insns in ctx.func_insns.items():
++            for i, ins in enumerate(insns):
++                if ins.mnemonic in ("call", "rcall"):
++                    tgt = resolve_branch_target(ins, lbl_ints)
++                    if tgt is not None:
++                        _, tgt_hex = normalize_address(tgt)
++                        if tgt_hex in ctx.func_insns:
++                            calls_to[tgt_hex].append((fn_addr, i))
++                            calls_from[fn_addr].append((i, tgt_hex))
++
++        # 3) SFR-маски, polling-циклы, WDT busy-wait, уточнённый UART и вложенные задержки
++        for fn_addr, insns in sorted(ctx.func_insns.items()):
++            ctx.check_cancelled()
++            df = ctx.func_df[fn_addr]
++            self._annotate_sfr_masks(ctx, insns, df)
++            self._detect_uart_from_df(ctx, fn_addr, insns, df)
++            self._detect_nested_delay(ctx, fn_addr, insns, df, lbl_ints)
++            self._detect_polling_and_wdt(ctx, fn_addr, insns, lbl_ints)
++
++        # 4) Вывод сигнатур AVR-GCC ABI (с 1 доп. итерацией проброса аргументов через wrapper)
++        caller_ret_masks: Dict[str, int] = defaultdict(int)
++        for callee_hex, sites in calls_to.items():
++            mask = 0
++            for caller_hex, cidx in sites:
++                cdf = ctx.func_df.get(caller_hex)
++                if cdf and not cdf.simplified and 0 <= cidx < len(cdf.live_after):
++                    mask |= cdf.live_after[cidx]
++            caller_ret_masks[callee_hex] = mask
++
++        sigs: Dict[str, FunctionSignature] = {}
++        for _iter in range(2):
++            changed = False
++            for fn_addr in sorted(ctx.func_df.keys()):
++                df = ctx.func_df[fn_addr]
++                # Проброс: если fn вызывает callee до записи r24/r25, а callee читает их
++                extra_li: Set[int] = set()
++                if _iter == 1 and fn_addr in calls_from and not df.simplified:
++                    insns = ctx.func_insns[fn_addr]
++                    for cidx, callee_hex in calls_from[fn_addr]:
++                        csig = sigs.get(callee_hex)
++                        if not csig:
++                            continue
++                        regs_b = df.regs_before[cidx]
++                        for _ct, _pn, pregs in csig.params:
++                            for pr in pregs:
++                                # Неизвестный перед вызовом и ни разу не записан линейно до вызова
++                                if regs_b[pr] < 0 and pr not in df.saved_regs and pr not in (0, 1, 28, 29):
++                                    if not any(
++                                        insns[k].mnemonic in ("ldi", "in", "lds", "ld", "ldd", "lpm", "mov", "movw", "clr", "ser", "pop", "call", "rcall")
++                                        and insns[k].operands and parse_reg(insns[k].operands[0]) == pr
++                                        for k in range(cidx)
++                                    ):
++                                        extra_li.add(pr)
++                if extra_li and not extra_li.issubset(df.live_in_entry):
++                    df.live_in_entry |= extra_li
++                    changed = True
++
++                orig_name = ctx.func_name_by_addr.get(fn_addr, "")
++                new_sig = infer_function_signature(
++                    df,
++                    caller_ret_reads_mask=caller_ret_masks.get(fn_addr, 0),
++                    has_callers=bool(calls_to.get(fn_addr)),
++                    func_name=orig_name,
++                )
++                prev = sigs.get(fn_addr)
++                if prev is None or prev.return_type != new_sig.return_type or len(prev.params) != len(new_sig.params):
++                    sigs[fn_addr] = new_sig
++                    changed = True
++            if not changed:
++                break
++
++        ctx.func_signatures.update(sigs)
++
++        # 5) Аннотация константных аргументов на местах вызова
++        for fn_addr, insns in sorted(ctx.func_insns.items()):
++            df = ctx.func_df[fn_addr]
++            for i, ins in enumerate(insns):
++                if ins.mnemonic not in ("call", "rcall"):
++                    continue
++                tgt = resolve_branch_target(ins, lbl_ints)
++                if tgt is None:
++                    continue
++                _, tgt_hex = normalize_address(tgt)
++                csig = sigs.get(tgt_hex)
++                if not csig or not csig.params:
++                    continue
++                regs_b = df.regs_before[i]
++                arg_strs: List[str] = []
++                has_string = False
++                for _ct, pname, pregs in csig.params:
++                    w = len(pregs)
++                    val: Optional[int] = None
++                    if w == 1 and regs_b[pregs[0]] >= 0:
++                        val = regs_b[pregs[0]]
++                    elif w == 2:
++                        val = get_pair_const(regs_b, pregs[0])
++                    elif w == 4 and all(regs_b[r] >= 0 for r in pregs):
++                        val = regs_b[pregs[0]] | (regs_b[pregs[1]] << 8) | (regs_b[pregs[2]] << 16) | (regs_b[pregs[3]] << 24)
++                    if val is None:
++                        arg_strs.append("?")
++                    else:
++                        if w == 2 and val in ctx.string_by_addr:
++                            has_string = True
++                        arg_strs.append(f"{pname}={_fmt_const_arg(val, w, ctx.string_by_addr)}")
++                if any(a != "?" for a in arg_strs):
++                    ctx.add_comment(
++                        ins.addr_hex,
++                        f"аргументы: {', '.join(arg_strs)}",
++                        kind="eol",
++                        verbosity="compact" if has_string else "verbose",
++                    )
++
++    def _annotate_sfr_masks(self, ctx: AnalysisContext, insns: List[ParsedInsn], df: FunctionDataFlow) -> None:
++        hw = ctx.hw_defs
++        for i, ins in enumerate(insns):
++            m, ops = ins.mnemonic, ins.operands
++            if len(ops) != 2 or m not in ("out", "sts"):
++                continue
++            addr = parse_imm(ops[0])
++            rn = parse_reg(ops[1])
++            if addr is None or rn is None:
++                continue
++            ri = hw.lookup_io(addr) if m == "out" else hw.lookup_mem(addr)
++            if ri is None or ri.name in _SKIP_MASK_REGS:
++                continue
++            val = df.regs_before[i][rn]
++            if val < 0:
++                continue
++            # Для UDR/UBRR/OCR битовая маска не нужна — показываем просто число/символ
++            if ri.name.startswith(("UBRR", "OCR", "TCNT", "ICR", "EEAR", "EEDR")):
++                ctx.add_comment(ins.addr_hex, f"= 0x{val:02X} ({val})", kind="eol", verbosity="verbose")
++                continue
++            if ri.name.startswith("UDR"):
++                ctx.add_comment(
++                    ins.addr_hex,
++                    f"отправка {_fmt_const_arg(val, 1, {})}",
++                    kind="eol",
++                    verbosity="compact",
++                )
++                ctx.sfr_masks_decoded += 1
++                continue
++            decoded = hw.format_bitmask(ri, val, f_cpu=ctx.f_cpu)
++            if "(" in decoded:
++                ctx.add_comment(ins.addr_hex, f"= {decoded}", kind="eol", verbosity="compact")
++                ctx.sfr_masks_decoded += 1
++            else:
++                ctx.add_comment(ins.addr_hex, f"= {decoded}", kind="eol", verbosity="verbose")
++
++    def _detect_uart_from_df(
++        self,
++        ctx: AnalysisContext,
++        fn_addr: str,
++        insns: List[ParsedInsn],
++        df: FunctionDataFlow,
++    ) -> None:
++        hw = ctx.hw_defs
++        ubrr_l: Dict[int, Tuple[int, str]] = {}
++        ubrr_h: Dict[int, int] = {}
++        u2x: Dict[int, bool] = {}
++        for i, ins in enumerate(insns):
++            if ins.mnemonic in ("sts", "out") and len(ins.operands) == 2:
++                a = parse_imm(ins.operands[0])
++                rn = parse_reg(ins.operands[1])
++                if a is None or rn is None:
++                    continue
++                ri = hw.lookup_mem(a) if ins.mnemonic == "sts" else hw.lookup_io(a)
++                if ri is None:
++                    continue
++                val = df.regs_before[i][rn]
++                if val < 0:
++                    continue
++                ml = re.fullmatch(r"UBRR(\d?)L", ri.name)
++                mh = re.fullmatch(r"UBRR(\d?)H", ri.name)
++                ma = re.fullmatch(r"UCSR(\d?)A", ri.name)
++                if ml:
++                    uidx = int(ml.group(1) or "0")
++                    ubrr_l[uidx] = (val, ins.addr_hex)
++                elif mh:
++                    uidx = int(mh.group(1) or "0")
++                    ubrr_h[uidx] = val
++                elif ma:
++                    uidx = int(ma.group(1) or "0")
++                    u2x[uidx] = bool(val & 0x02)
++
++        for uidx, (lo, ah) in ubrr_l.items():
++            hi = ubrr_h.get(uidx, 0)
++            ubrr = (hi << 8) | lo
++            div = 8 if u2x.get(uidx, False) else 16
++            if ctx.f_cpu <= 0:
++                continue
++            baud = ctx.f_cpu / (div * (ubrr + 1))
++            std = _nearest_std_baud(baud)
++            shown = std if std is not None else int(round(baud))
++            if 150 <= shown <= 2_000_000:
++                ctx.func_df_baud[fn_addr] = (uidx, shown)
++                ctx.add_comment(
++                    ah,
++                    f"UART{uidx} UBRR={ubrr} ({'U2X' if div == 8 else '1x'}) ≈ {shown} бод @ {ctx.f_cpu // 1_000_000} MHz",
++                    kind="eol",
++                    verbosity="compact",
++                )
++                return
++
++    def _detect_nested_delay(
++        self,
++        ctx: AnalysisContext,
++        fn_addr: str,
++        insns: List[ParsedInsn],
++        df: FunctionDataFlow,
++        lbl_ints: Dict[str, int],
++    ) -> None:
++        """Распознаёт 2- и 3-уровневый цикл `_delay_ms` (`avr-libc`)."""
++        if ctx.f_cpu <= 0:
++            return
++        n = len(insns)
++        for i in range(n - 3):
++            ins = insns[i]
++            # Паттерн `subi r24, 1; sbci r25, 0; sbci r18, 0; brne .-8` (5 тактов/итерация)
++            if (
++                ins.mnemonic == "subi" and len(ins.operands) == 2 and parse_imm(ins.operands[1]) == 1
++                and insns[i + 1].mnemonic == "sbci" and len(insns[i + 1].operands) == 2 and parse_imm(insns[i + 1].operands[1]) == 0
++                and insns[i + 2].mnemonic == "sbci" and len(insns[i + 2].operands) == 2 and parse_imm(insns[i + 2].operands[1]) == 0
++                and insns[i + 3].mnemonic == "brne"
++            ):
++                r0 = parse_reg(ins.operands[0])
++                r1 = parse_reg(insns[i + 1].operands[0])
++                r2 = parse_reg(insns[i + 2].operands[0])
++                tgt = resolve_branch_target(insns[i + 3], lbl_ints)
++                if r0 is not None and r1 is not None and r2 is not None and tgt == ins.addr and i > 0:
++                    # Берём значения из состояния перед циклом (i-1 или i если нет другого входа)
++                    pre = df.regs_before[max(0, i - 1)]
++                    # После `ldi` перед циклом значения видны напрямую в предшественниках
++                    vals = self._lookup_loop_init_regs(insns, i, (r0, r1, r2))
++                    if vals is not None:
++                        cnt = vals[0] | (vals[1] << 8) | (vals[2] << 16)
++                        if cnt >= 100:
++                            ms = (cnt * 5.0) / ctx.f_cpu * 1000.0
++                            txt = f"_delay_ms: {cnt} итер. ≈ {ms:.1f} мс" if ms >= 1.0 else f"_delay_us: {cnt} итер. ≈ {ms * 1000:.0f} мкс"
++                            ctx.add_comment(ins.addr_hex, txt, kind="eol", verbosity="compact")
++                            ctx.func_df_delay_ms.setdefault(fn_addr, ms)
++                    _ = pre
++                continue
++
++            # Паттерн `sbiw r24, 1; brne .-4` внутри внешнего `dec r18; brne ...`
++            if ins.mnemonic == "sbiw" and len(ins.operands) == 2 and parse_imm(ins.operands[1]) == 1:
++                rn = parse_reg(ins.operands[0])
++                if rn in (24, 26, 28, 30) and insns[i + 1].mnemonic == "brne":
++                    tgt_in = resolve_branch_target(insns[i + 1], lbl_ints)
++                    if tgt_in == ins.addr and insns[i + 2].mnemonic in ("dec", "subi") and insns[i + 3].mnemonic == "brne":
++                        ro = parse_reg(insns[i + 2].operands[0]) if insns[i + 2].operands else None
++                        tgt_out = resolve_branch_target(insns[i + 3], lbl_ints)
++                        if ro is not None and tgt_out is not None and tgt_out <= ins.addr:
++                            vals = self._lookup_loop_init_regs(insns, i, (rn, rn + 1, ro))
++                            if vals is not None:
++                                inner = (vals[1] << 8) | vals[0]
++                                outer = vals[2] or 256
++                                inner_eff = inner or 65536
++                                cycles = outer * (inner_eff * 4 + 4)
++                                ms = cycles / ctx.f_cpu * 1000.0
++                                if ms >= 0.05:
++                                    txt = f"вложенная задержка ({outer}×{inner_eff}) ≈ {ms:.1f} мс"
++                                    ctx.add_comment(ins.addr_hex, txt, kind="eol", verbosity="compact")
++                                    ctx.func_df_delay_ms.setdefault(fn_addr, ms)
++
++    @staticmethod
++    def _lookup_loop_init_regs(insns: List[ParsedInsn], loop_idx: int, regs: Tuple[int, ...]) -> Optional[Tuple[int, ...]]:
++        found: Dict[int, int] = {}
++        for k in range(loop_idx - 1, max(-1, loop_idx - 10), -1):
++            ins = insns[k]
++            if ins.mnemonic == "ldi" and len(ins.operands) == 2:
++                r = parse_reg(ins.operands[0])
++                iv = parse_imm(ins.operands[1])
++                if r in regs and iv is not None and r not in found:
++                    found[r] = iv & 0xFF
++            elif ins.mnemonic == "clr" and len(ins.operands) == 1:
++                r = parse_reg(ins.operands[0])
++                if r in regs and r not in found:
++                    found[r] = 0
++            elif ins.mnemonic in _CALL_MNEMS or ins.mnemonic in ("ret", "reti", "rjmp", "jmp"):
++                break
++        if all(r in found for r in regs):
++            return tuple(found[r] for r in regs)
++        return None
++
++    def _detect_polling_and_wdt(
++        self,
++        ctx: AnalysisContext,
++        fn_addr: str,
++        insns: List[ParsedInsn],
++        lbl_ints: Dict[str, int],
++    ) -> None:
++        hw = ctx.hw_defs
++        addr_to_idx = {ins.addr: i for i, ins in enumerate(insns)}
++        reported_loops: Set[str] = set()
++        n = len(insns)
++
++        for i, ins in enumerate(insns):
++            if ins.mnemonic not in ("rjmp", "jmp", "brne", "breq"):
++                continue
++            tgt = resolve_branch_target(ins, lbl_ints)
++            if tgt is None or tgt > ins.addr or (ins.addr - tgt) > 32:
++                continue
++            tidx = addr_to_idx.get(tgt)
++            if tidx is None or tidx > i:
++                continue
++
++            body = insns[tidx : i + 1]
++            body_mnems = {b.mnemonic for b in body}
++            has_wdr = "wdr" in body_mnems
++            has_call = bool(body_mnems & _CALL_MNEMS)
++            start_hex = insns[tidx].addr_hex
++            if start_hex in reported_loops:
++                continue
++
++            # 1) Polling I/O бита: `sbis/sbic io, b; rjmp .-4`
++            if ins.mnemonic == "rjmp" and len(body) == 2 and body[0].mnemonic in ("sbis", "sbic") and len(body[0].operands) == 2:
++                io_a = parse_imm(body[0].operands[0])
++                bit = parse_imm(body[0].operands[1])
++                ri = hw.lookup_io(io_a) if io_a is not None else None
++                if ri is not None and bit is not None:
++                    want = "1" if body[0].mnemonic == "sbis" else "0"
++                    blbl = hw.bit_label(ri, bit).split(" (", 1)[0]
++                    ctx.add_comment(start_hex, f"ждать {ri.name}.{blbl} == {want}", kind="eol", verbosity="compact")
++                    ctx.busy_waits_found += 1
++                    reported_loops.add(start_hex)
++                    if ctx.wdt_used_anywhere:
++                        ctx.pending_findings.append((
++                            start_hex,
++                            "MEDIUM",
++                            "wdt_busy_wait",
++                            f"Цикл ожидания {ri.name}.{blbl} == {want} без WDR и таймаута при активном Watchdog.",
++                        ))
++                    continue
++
++            # 2) Polling через `lds/in r, REG; sbrs/sbrc r, b; rjmp .-8`
++            if (
++                ins.mnemonic == "rjmp"
++                and len(body) == 3
++                and body[0].mnemonic in ("lds", "in")
++                and body[1].mnemonic in ("sbrs", "sbrc")
++                and len(body[0].operands) == 2
++                and len(body[1].operands) == 2
++            ):
++                r_load = parse_reg(body[0].operands[0])
++                r_test = parse_reg(body[1].operands[0])
++                reg_a = parse_imm(body[0].operands[1])
++                bit = parse_imm(body[1].operands[1])
++                if r_load is not None and r_load == r_test and reg_a is not None and bit is not None:
++                    ri = hw.lookup_mem(reg_a) if body[0].mnemonic == "lds" else hw.lookup_io(reg_a)
++                    if ri is not None:
++                        want = "1" if body[1].mnemonic == "sbrs" else "0"
++                        blbl = hw.bit_label(ri, bit).split(" (", 1)[0]
++                        ctx.add_comment(start_hex, f"ждать {ri.name}.{blbl} == {want}", kind="eol", verbosity="compact")
++                        ctx.busy_waits_found += 1
++                        reported_loops.add(start_hex)
++                        if ctx.wdt_used_anywhere:
++                            ctx.pending_findings.append((
++                                start_hex,
++                                "MEDIUM",
++                                "wdt_busy_wait",
++                                f"Цикл ожидания {ri.name}.{blbl} == {want} без WDR и таймаута при активном Watchdog.",
++                            ))
++                        continue
++
++            # 3) Чистый бесконечный цикл `rjmp .` / `rjmp self` (1–2 инструкции) без WDR и вызовов
++            if ins.mnemonic == "rjmp" and len(body) == 1 and not has_wdr and not has_call:
++                fn_name = ctx.func_name_by_addr.get(fn_addr, "")
++                if not fn_name.startswith("__bad_interrupt"):
++                    ctx.add_comment(start_hex, "бесконечный цикл (halt)", kind="eol", verbosity="compact")
++                    ctx.busy_waits_found += 1
++                    reported_loops.add(start_hex)
++                    if ctx.wdt_used_anywhere:
++                        ctx.pending_findings.append((
++                            start_hex,
++                            "LOW",
++                            "wdt_busy_wait",
++                            f"Бесконечный цикл {start_hex} без WDR (при включённом Watchdog вызовет сброс МК).",
++                        ))
++
++
++class StructuresAndTablesPass(AnalysisPass):
++    """Проход 6: switch/case (`ijmp` и `cpi+breq`), структуры (`ldd`/`std`) и PROGMEM-таблицы (`lpm`)."""
++
++    name = "structs_tables_switch"
++
++    def run(self, ctx: AnalysisContext) -> None:
++        if ctx.architecture != "avr":
++            return
++
++        lbl_ints = _label_addr_ints(ctx)
++
++        # Собираем байты из всех .byte-строк на случай отсутствия BinaryInspector
++        raw_byte_map = _collect_raw_bytes(ctx)
++        label_addr_set = set(lbl_ints.values())
++
++        # 1) Детектор switch/case
++        for fn_addr, insns in sorted(ctx.func_insns.items()):
++            ctx.check_cancelled()
++            df = ctx.func_df.get(fn_addr)
++            fn_name = ctx.func_name_by_addr.get(fn_addr, fn_addr)
++            if df is not None:
++                self._detect_table_switches(ctx, fn_name, insns, df, lbl_ints, raw_byte_map)
++            self._detect_cascade_switches(ctx, fn_name, insns, lbl_ints)
++
++        # 2) Стековые фреймы и структуры (ldd / std)
++        self._detect_frames_and_structs(ctx)
++
++        # 3) Константные таблицы во Flash (PROGMEM / lpm / elpm)
++        self._detect_progmem_tables(ctx, raw_byte_map, label_addr_set)
++
++    def _detect_table_switches(
++        self,
++        ctx: AnalysisContext,
++        fn_name: str,
++        insns: List[ParsedInsn],
++        df: FunctionDataFlow,
++        lbl_ints: Dict[str, int],
++        raw_byte_map: Dict[int, int],
++    ) -> None:
++        n = len(insns)
++        for i, ins in enumerate(insns):
++            is_tablejump = ins.mnemonic in ("ijmp", "eijmp")
++            if not is_tablejump and ins.mnemonic in ("rcall", "call", "jmp", "rjmp") and ins.operands:
++                if ins.operands[0].startswith("__tablejump"):
++                    is_tablejump = True
++            if not is_tablejump:
++                continue
++
++            # Ищем базу таблицы Z в окне до 12 инструкций назад (в `lpm r0, Z+; lpm r31, Z; mov r30, r0; ijmp`
++            # база в `pair_base_before` была за 2–4 инструкции до `ijmp`!)
++            tbl_base: Optional[int] = None
++            is_word_table = True
++            for k in range(i, max(-1, i - 14), -1):
++                if insns[k].mnemonic == "ijmp" and k != i:
++                    break
++                pb = df.pair_base_before[k]
++                if 30 in pb:
++                    tbl_base = pb[30]
++                    break
++                zc = get_pair_const(df.regs_before[k], 30)
++                if zc is not None and zc >= 0x0040 and k < i:
++                    tbl_base = zc
++                    break
++                if k != i and insns[k].mnemonic in _CALL_MNEMS:
++                    break
++
++            if tbl_base is None:
++                ctx.add_comment(ins.addr_hex, "косвенный переход (возможный switch/указатель на функцию)", kind="eol", verbosity="verbose")
++                continue
++
++            # В `avr-gcc` `subi r30, lo8(-(pm(jt)))` даёт word-адрес, но часто `lpm` требует byte-адрес.
++            # Ищем верхнюю границу `cpi rX, N; brcc/brsh default`
++            bound_n: Optional[int] = None
++            min_case = 0
++            switch_reg = "idx"
++            for k in range(max(0, i - 24), i):
++                bi = insns[k]
++                if bi.mnemonic == "subi" and len(bi.operands) == 2 and parse_reg(bi.operands[0]) in (24, 22, 20, 18, 16, 17, 19, 21, 23, 25):
++                    iv = parse_imm(bi.operands[1])
++                    if iv is not None and 0 < iv <= 128 and k + 1 < i and insns[k + 1].mnemonic in ("cpi", "sbci"):
++                        min_case = iv
++                        switch_reg = bi.operands[0]
++                if bi.mnemonic == "cpi" and len(bi.operands) == 2 and k + 1 < i and insns[k + 1].mnemonic in ("brcc", "brsh", "brge"):
++                    iv = parse_imm(bi.operands[1])
++                    if iv is not None and 2 <= iv <= _MAX_SWITCH_CASES:
++                        bound_n = iv
++                        switch_reg = bi.operands[0]
++
++            # Пробуем прочитать до `bound_n` (или до _MAX_SWITCH_CASES) 16-бит записей
++            limit = bound_n if bound_n is not None else 16
++            targets: List[Tuple[int, int]] = []  # (case_val, byte_target)
++            actual_byte_base = tbl_base
++            data = _read_flash_bytes(ctx, raw_byte_map, tbl_base, limit * 2)
++            if len(data) < 4 and tbl_base * 2 < 0x40000:
++                data2 = _read_flash_bytes(ctx, raw_byte_map, tbl_base * 2, limit * 2)
++                if len(data2) >= 4:
++                    data = data2
++                    actual_byte_base = tbl_base * 2
++
++            for idx_c in range(len(data) // 2):
++                w = struct.unpack_from("<H", data, idx_c * 2)[0]
++                if w == 0xFFFF or w == 0x0000:
++                    if bound_n is None:
++                        break
++                    continue
++                cand_word = w * 2
++                if cand_word in ctx.code_addrs:
++                    targets.append((min_case + idx_c, cand_word))
++                elif w in ctx.code_addrs and not is_word_table:
++                    targets.append((min_case + idx_c, w))
++                elif bound_n is not None:
++                    # Запись указана, даже если цель вне разобранных code_addrs (например, .byte)
++                    targets.append((min_case + idx_c, cand_word))
++                else:
++                    break
++
++            if len(targets) < 2 and bound_n is None:
++                continue
++
++            _, tbl_hex = normalize_address(actual_byte_base)
++            ctx.switch_table_addrs.add(actual_byte_base)
++            cnt_shown = len(targets) if targets else (bound_n or 0)
++            ctx.add_comment(
++                ins.addr_hex,
++                f"switch({switch_reg}): {cnt_shown} веток (таблица переходов {tbl_hex})",
++                kind="pre",
++                verbosity="compact",
++            )
++            ctx.add_xref(tbl_hex, ins.addr_hex, "switch", fn_name)
++            ctx.add_comment(tbl_hex, f"таблица переходов switch ({cnt_shown} записей, {cnt_shown * 2} Б)", kind="pre", verbosity="compact")
++
++            by_tgt: Dict[int, List[int]] = defaultdict(list)
++            for cv, ta in targets:
++                by_tgt[ta].append(cv)
++            for ta, cvs in sorted(by_tgt.items()):
++                _, ta_hex = normalize_address(ta)
++                ctx.add_xref(ta_hex, ins.addr_hex, "switch", fn_name)
++                if len(cvs) <= 4:
++                    lbl = ", ".join(f"case {c}:" for c in cvs)
++                else:
++                    lbl = f"case {cvs[0]}..{cvs[-1]} ({len(cvs)}):"
++                ctx.add_comment(ta_hex, f"switch -> {lbl}", kind="pre", verbosity="compact")
++            ctx.switches_found += 1
++
++    def _detect_cascade_switches(
++        self,
++        ctx: AnalysisContext,
++        fn_name: str,
++        insns: List[ParsedInsn],
++        lbl_ints: Dict[str, int],
++    ) -> None:
++        """Находит каскад `cpi rX, C1; breq L1; cpi rX, C2; breq L2; ...` (>= 3 ветки)."""
++        n = len(insns)
++        i = 0
++        while i + 5 < n:
++            ins = insns[i]
++            nxt = insns[i + 1]
++            if ins.mnemonic != "cpi" or nxt.mnemonic != "breq" or len(ins.operands) != 2:
++                i += 1
++                continue
++            reg = ins.operands[0].strip()
++            cases: List[Tuple[int, int, str]] = []  # (val, target_addr, ins_addr_hex)
++            j = i
++            while j + 1 < n and insns[j].mnemonic == "cpi" and insns[j + 1].mnemonic == "breq":
++                if len(insns[j].operands) != 2 or insns[j].operands[0].strip() != reg:
++                    break
++                cv = parse_imm(insns[j].operands[1])
++                tgt = resolve_branch_target(insns[j + 1], lbl_ints)
++                if cv is None or tgt is None:
++                    break
++                cases.append((cv, tgt, insns[j + 1].addr_hex))
++                j += 2
++            if len(cases) >= 3:
++                vals_preview = ", ".join(str(c[0]) for c in cases[:8])
++                if len(cases) > 8:
++                    vals_preview += ", ..."
++                ctx.add_comment(
++                    ins.addr_hex,
++                    f"switch({reg}): каскад из {len(cases)} веток ({vals_preview})",
++                    kind="pre",
++                    verbosity="compact",
++                )
++                for cv, tgt, br_hex in cases:
++                    _, ta_hex = normalize_address(tgt)
++                    ctx.add_comment(ta_hex, f"case {cv} (0x{cv:02X}):", kind="pre", verbosity="compact")
++                ctx.switches_found += 1
++                i = j
++            else:
++                i += 1
++
++    def _detect_frames_and_structs(self, ctx: AnalysisContext) -> None:
++        hw = ctx.hw_defs
++        # base_sram_addr -> offset -> list[(addr_hex, is_write, reg_num)]
++        const_accesses: Dict[int, Dict[int, List[Tuple[str, bool, Optional[int]]]]] = defaultdict(lambda: defaultdict(list))
++        # Смежные пары (base, off) для объединения в uint16_t
++        const_pairs16: Set[Tuple[int, int]] = set()
++
++        for fn_addr, insns in sorted(ctx.func_insns.items()):
++            df = ctx.func_df.get(fn_addr)
++            if df is None:
++                continue
++            if df.has_frame_pointer and df.stack_frame_size > 0 and insns:
++                ctx.add_comment(
++                    insns[0].addr_hex,
++                    f"стековый фрейм: {df.stack_frame_size} Б (Y = frame pointer)",
++                    kind="pre",
++                    verbosity="compact",
++                )
++
++            dyn_offsets: Dict[int, Set[int]] = defaultdict(set)  # ptr_lo -> {offsets}
++            prev_access: Optional[Tuple[int, int, bool, int]] = None  # (base, off, is_write, ins_idx)
++
++            for i, ins in enumerate(insns):
++                m, ops = ins.mnemonic, ins.operands
++                if m not in ("ldd", "std") or len(ops) != 2:
++                    continue
++                is_write = m == "std"
++                dp = parse_disp_operand(ops[0] if is_write else ops[1])
++                rn = parse_reg(ops[1] if is_write else ops[0])
++                if dp is None:
++                    continue
++                ptr_lo, off = dp
++
++                if ptr_lo == 28 and df.has_frame_pointer:
++                    ctx.add_comment(ins.addr_hex, f"local_{off}", kind="eol", verbosity="verbose")
++                    continue
++
++                base = get_pair_const(df.regs_before[i], ptr_lo)
++                if base is not None and hw.is_sram(base):
++                    const_accesses[base][off].append((ins.addr_hex, is_write, rn))
++                    if prev_access is not None:
++                        pb, po, pw, pi = prev_access
++                        if pb == base and pw == is_write and (i - pi) <= 2 and abs(off - po) == 1:
++                            const_pairs16.add((base, min(off, po)))
++                    prev_access = (base, off, is_write, i)
++                else:
++                    dyn_offsets[ptr_lo].add(off)
++                    prev_access = None
++
++            for ptr_lo, offs in dyn_offsets.items():
++                if len(offs) >= 3:
++                    ctx.func_extra_tags[fn_addr].append("struct_ptr")
++                    for ins in insns:
++                        if ins.mnemonic in ("ldd", "std") and len(ins.operands) == 2:
++                            dp = parse_disp_operand(ins.operands[0] if ins.mnemonic == "std" else ins.operands[1])
++                            if dp is not None and dp[0] == ptr_lo:
++                                ctx.add_comment(ins.addr_hex, f"ptr->field_{dp[1]:02X}", kind="eol", verbosity="verbose")
++
++        # Формируем `struct sram_XXXX_t` для константных баз с >= 2 различными смещениями
++        for base, off_map in sorted(const_accesses.items()):
++            if len(off_map) < 2:
++                continue
++            _, base_hex = normalize_address(base)
++            tname = f"sram_{base:04x}_t"
++            sname = f"g_struct_{base:04x}"
++
++            sorted_offs = sorted(off_map.keys())
++            fields: List[str] = []
++            field_names: Dict[int, str] = {}
++            cursor = 0
++            skip_next: Set[int] = set()
++            for off in sorted_offs:
++                if off in skip_next:
++                    continue
++                if off > cursor:
++                    gap = off - cursor
++                    if gap == 1:
++                        fields.append(f"    uint8_t _pad_{cursor:02x};")
++                    else:
++                        fields.append(f"    uint8_t _pad_{cursor:02x}[{gap}];")
++                if (base, off) in const_pairs16 and (off + 1) in off_map:
++                    fnm = f"field_{off:02x}"
++                    fields.append(f"    uint16_t {fnm};")
++                    field_names[off] = f"{fnm} [lo]"
++                    field_names[off + 1] = f"{fnm} [hi]"
++                    skip_next.add(off + 1)
++                    cursor = off + 2
++                else:
++                    fnm = f"field_{off:02x}"
++                    fields.append(f"    uint8_t {fnm};")
++                    field_names[off] = fnm
++                    cursor = off + 1
++
++            tdef = f"struct {tname} {{\n" + "\n".join(fields) + "\n};"
++            ctx.pending_types[tname] = (tdef, f"обнаружена по {len(sorted_offs)} смещениям от базы {base_hex}")
++            ctx.pending_symbols[base] = (sname, f"struct {tname}", f"база структуры ({len(sorted_offs)} полей)")
++            ctx.structs_found += 1
++
++            for off, hits in off_map.items():
++                flbl = field_names.get(off, f"field_{off:02x}")
++                for ah, is_w, _rn in hits:
++                    ctx.add_comment(ah, f"{sname}.{flbl}" + (" =" if is_w else ""), kind="eol", verbosity="compact")
++                    ctx.add_xref(base_hex, ah, "write" if is_w else "read", ctx.addr_to_insn[int(ah, 16)].func_name if int(ah, 16) in ctx.addr_to_insn else "")
++
++    def _detect_progmem_tables(
++        self,
++        ctx: AnalysisContext,
++        raw_byte_map: Dict[int, int],
++        label_addr_set: Set[int],
++    ) -> None:
++        # Собираем кандидаты (base_addr -> list[(lpm_addr_hex, fn_name)])
++        candidates: Dict[int, List[Tuple[str, str]]] = defaultdict(list)
++        for fn_addr, insns in sorted(ctx.func_insns.items()):
++            df = ctx.func_df.get(fn_addr)
++            if df is None:
++                continue
++            fn_name = ctx.func_name_by_addr.get(fn_addr, fn_addr)
++            for i, ins in enumerate(insns):
++                if ins.mnemonic not in ("lpm", "elpm"):
++                    continue
++                base = df.pair_base_before[i].get(30)
++                if base is None:
++                    base = get_pair_const(df.regs_before[i], 30)
++                if base is None or base < 0x0020:
++                    continue
++                if base in ctx.switch_table_addrs or base in ctx.code_addrs:
++                    continue
++                candidates[base].append((ins.addr_hex, fn_name))
++
++        for base, uses in sorted(candidates.items()):
++            # Читаем до следующей метки/инструкции или _MAX_PROGMEM_BYTES
++            raw = _read_flash_bytes(ctx, raw_byte_map, base, _MAX_PROGMEM_BYTES)
++            if len(raw) < 4:
++                continue
++            trimmed = _trim_progmem_slice(raw, base, label_addr_set, ctx.code_addrs)
++            if len(trimmed) < 4:
++                continue
++
++            _, base_hex = normalize_address(base)
++
++            # Если это печатная NUL-терминированная ASCII-строка -> привязываем как строку
++            nul_pos = trimmed.find(0)
++            if nul_pos >= 4 and all(_PRINTABLE_MIN <= b <= _PRINTABLE_MAX or b in (9, 10, 13) for b in trimmed[:nul_pos]):
++                text = trimmed[:nul_pos].decode("ascii", errors="replace").replace("\r", "\\r").replace("\n", "\\n")
++                if len(text) > 48:
++                    text = text[:45] + "..."
++                if base not in ctx.string_by_addr:
++                    ctx.string_by_addr[base] = text
++                    ctx.strings_linked += 1
++                for ah, fn_nm in uses:
++                    ctx.add_comment(ah, f'PROGMEM строка {base_hex}: "{text}"', kind="eol", verbosity="compact")
++                    ctx.add_xref(base_hex, ah, "string", fn_nm)
++                continue
++
++            # Пропускаем тривиальные нулевые/стёртые области
++            if all(b in (0x00, 0xFF) for b in trimmed):
++                continue
++
++            tname = f"pgm_table_{base:04x}"
++            if tname in ctx.pending_types:
++                continue
++            hex_items = ", ".join(f"0x{b:02X}" for b in trimmed)
++            tdef = f"static const uint8_t {tname}[{len(trimmed)}] PROGMEM = {{ {hex_items} }};"
++            preview = " ".join(f"{b:02X}" for b in trimmed[:12]) + (" ..." if len(trimmed) > 12 else "")
++            ctx.pending_types[tname] = (tdef, f"PROGMEM-таблица @ {base_hex} ({len(trimmed)} Б)")
++            ctx.progmem_tables_found += 1
++            ctx.add_comment(base_hex, f"PROGMEM таблица {tname}[{len(trimmed)}]: {preview}", kind="pre", verbosity="compact")
++            for ah, fn_nm in uses:
++                ctx.add_comment(ah, f"чтение {tname} ({base_hex}, {len(trimmed)} Б)", kind="eol", verbosity="compact")
++                ctx.add_xref(base_hex, ah, "data", fn_nm)
++
++
++def _collect_raw_bytes(ctx: AnalysisContext) -> Dict[int, int]:
++    out: Dict[int, int] = {}
++    for ins in ctx.instructions:
++        if not ins.is_raw or ins.mnemonic != ".byte":
++            continue
++        cur = ins.addr
++        for part in ins.ops_raw.split(","):
++            iv = parse_imm(part.strip())
++            if iv is not None and 0 <= iv <= 0xFF:
++                out[cur] = iv
++                cur += 1
++    return out
++
++
++def _read_flash_bytes(ctx: AnalysisContext, raw_byte_map: Dict[int, int], start: int, max_len: int) -> bytes:
++    if ctx.inspector is not None:
++        try:
++            res = ctx.inspector.read_bytes(start, max_len)
++            data = res.get("data")
++            if isinstance(data, (bytes, bytearray)) and data:
++                return bytes(data)
++        except Exception:
++            pass
++    buf = bytearray()
++    for off in range(max_len):
++        b = raw_byte_map.get(start + off)
++        if b is None:
++            break
++        buf.append(b)
++    return bytes(buf)
++
++
++def _trim_progmem_slice(raw: bytes, base: int, label_addrs: Set[int], code_addrs: Set[int]) -> bytes:
++    ff_run = 0
++    end = len(raw)
++    for i, b in enumerate(raw):
++        if i > 0 and ((base + i) in label_addrs or (base + i) in code_addrs):
++            end = i
++            break
++        if b == 0xFF:
++            ff_run += 1
++            if ff_run >= 8:
++                end = i - ff_run + 1
++                break
++        else:
++            ff_run = 0
++    return raw[:max(0, end)]
+diff --git a/core/analysis/static_analyzer.py b/core/analysis/static_analyzer.py
+index 2e33fdc..e08ed3b 100644
+--- a/core/analysis/static_analyzer.py
++++ b/core/analysis/static_analyzer.py
+@@ -124,8 +124,10 @@ class StaticAnalysisReport:
+     instructions_parsed: int = 0
+     skipped_ff_insns: int = 0
+     sfr_hits: int = 0
++    sfr_masks_decoded: int = 0
+     functions_total: int = 0
+     functions_renamed: int = 0
++    prototypes_inferred: int = 0
+     symbols_added: int = 0
+     comments_added: int = 0
+     comments_compact: int = 0
+@@ -134,6 +136,10 @@ class StaticAnalysisReport:
+     xrefs_targets: int = 0
+     xrefs_total: int = 0
+     strings_linked: int = 0
++    switches_found: int = 0
++    structs_found: int = 0
++    progmem_tables_found: int = 0
++    busy_waits_found: int = 0
+     elapsed_s: float = 0.0
+     cancelled: bool = False
+ 
+@@ -142,9 +148,10 @@ class StaticAnalysisReport:
+             f"Статический автоанализ (без AI) — {self.mcu_type} ({self.architecture}, {self.f_cpu} Гц)",
+             f"Проходы: {', '.join(self.passes_run) or 'нет'} | время: {self.elapsed_s:.2f} с",
+             f"Инструкций разобрано: {self.instructions_parsed} (пропущено 0xFF-пустот: {self.skipped_ff_insns})",
+-            f"SFR/регистров расшифровано: {self.sfr_hits} | строк привязано: {self.strings_linked}",
+-            f"Функций переименовано: {self.functions_renamed} / {self.functions_total}",
+-            f"Переменных (SRAM) добавлено: {self.symbols_added}",
++            f"SFR/регистров расшифровано: {self.sfr_hits} (масок: {self.sfr_masks_decoded}) | строк привязано: {self.strings_linked}",
++            f"Функций переименовано: {self.functions_renamed} / {self.functions_total} | прототипов ABI: {self.prototypes_inferred}",
++            f"Переменных (SRAM): {self.symbols_added} | структур: {self.structs_found} | PROGMEM-таблиц: {self.progmem_tables_found}",
++            f"Конструкций switch: {self.switches_found} | циклов ожидания (polling/halt): {self.busy_waits_found}",
+             f"Комментариев: {self.comments_added} (компактных: {self.comments_compact}, подробных: {self.comments_verbose})",
+             f"Xrefs: {self.xrefs_total} ссылок на {self.xrefs_targets} целей | находок: {self.findings_added}",
+         ]
+@@ -161,8 +168,10 @@ class StaticAnalysisReport:
+             "instructions_parsed": self.instructions_parsed,
+             "skipped_ff_insns": self.skipped_ff_insns,
+             "sfr_hits": self.sfr_hits,
++            "sfr_masks_decoded": self.sfr_masks_decoded,
+             "functions_total": self.functions_total,
+             "functions_renamed": self.functions_renamed,
++            "prototypes_inferred": self.prototypes_inferred,
+             "symbols_added": self.symbols_added,
+             "comments_added": self.comments_added,
+             "comments_compact": self.comments_compact,
+@@ -171,6 +180,10 @@ class StaticAnalysisReport:
+             "xrefs_targets": self.xrefs_targets,
+             "xrefs_total": self.xrefs_total,
+             "strings_linked": self.strings_linked,
++            "switches_found": self.switches_found,
++            "structs_found": self.structs_found,
++            "progmem_tables_found": self.progmem_tables_found,
++            "busy_waits_found": self.busy_waits_found,
+             "elapsed_s": round(self.elapsed_s, 3),
+             "cancelled": self.cancelled,
+         }
+@@ -209,6 +222,8 @@ class AnalysisContext:
+         self.progress_cb = progress_cb
+ 
+         self.instructions: List[ParsedInsn] = []
++        self.addr_to_insn: Dict[int, ParsedInsn] = {}
++        self.code_addrs: Set[int] = set()
+         self.label_to_addr: Dict[str, str] = {}
+         self.func_insns: Dict[str, List[ParsedInsn]] = defaultdict(list)
+         self.func_name_by_addr: Dict[str, str] = {}
+@@ -227,13 +242,27 @@ class AnalysisContext:
+         self.wdt_used_anywhere: bool = False
+         self.crit_section_addrs: Set[str] = set()
+         self.sfr_hits: int = 0
++        self.sfr_masks_decoded: int = 0
+         self.strings_linked: int = 0
+         self.string_by_addr: Dict[int, str] = {}
+ 
++        # Структуры Stage 6B (Data-Flow, ABI, switch, struct, PROGMEM)
++        self.func_df: Dict[str, Any] = {}
++        self.func_signatures: Dict[str, Any] = {}
++        self.func_df_baud: Dict[str, Tuple[int, int]] = {}
++        self.func_df_delay_ms: Dict[str, float] = {}
++        self.func_extra_tags: Dict[str, List[str]] = defaultdict(list)
++        self.switch_table_addrs: Set[int] = set()
++        self.switches_found: int = 0
++        self.structs_found: int = 0
++        self.progmem_tables_found: int = 0
++        self.busy_waits_found: int = 0
++
+         # Отложенные записи в AnalysisDB (слой "auto")
+         self.pending_func_names: Dict[str, Tuple[str, str]] = {}     # addr_hex -> (name, rationale)
+         self.pending_func_summaries: Dict[str, Tuple[str, List[str]]] = {}  # addr_hex -> (summary, tags)
+         self.pending_symbols: Dict[int, Tuple[str, str, str]] = {}   # addr -> (name, var_type, rationale)
++        self.pending_types: Dict[str, Tuple[str, str]] = {}          # name -> (definition, rationale)
+         self.pending_findings: List[Tuple[str, str, str, str]] = []  # (addr_hex, sev, category, desc)
+ 
+     def check_cancelled(self) -> None:
+@@ -355,6 +384,7 @@ def _parse_asm_into_context(ctx: AnalysisContext) -> None:
+                 func_addr_hex=cur_fn_addr, section=cur_section, is_raw=True,
+             )
+             ctx.instructions.append(ins)
++            ctx.addr_to_insn.setdefault(addr_int, ins)
+             continue
+ 
+         m_ins = _INSN_RE.match(code_part)
+@@ -371,6 +401,8 @@ def _parse_asm_into_context(ctx: AnalysisContext) -> None:
+             func_addr_hex=cur_fn_addr, section=cur_section, is_raw=False,
+         )
+         ctx.instructions.append(ins)
++        ctx.addr_to_insn[addr_int] = ins
++        ctx.code_addrs.add(addr_int)
+         if cur_fn_addr:
+             ctx.func_insns[cur_fn_addr].append(ins)
+ 
+@@ -764,12 +796,14 @@ class FunctionsAndFindingsPass(AnalysisPass):
+             if push_cnt >= 2:
+                 ctx.add_comment(insns[0].addr_hex, f"пролог: сохранено {push_cnt} рег. в стеке", kind="pre", verbosity="verbose")
+ 
+-            # 1) Проверка скорости UART (UBRR0L/UBRR0H)
++            # 1) Проверка скорости UART (UBRR0L/UBRR0H) — приоритет у Data-Flow
+             detected_baud: Optional[Tuple[int, int]] = None  # (uart_idx, baud)
+             detected_delay_ms: Optional[float] = None
+             if ctx.architecture == "avr":
+-                detected_baud = self._detect_uart_baud(ctx, insns)
+-                detected_delay_ms = self._detect_sbiw_delay(ctx, insns)
++                detected_baud = ctx.func_df_baud.get(fn_addr) or self._detect_uart_baud(ctx, insns)
++                detected_delay_ms = ctx.func_df_delay_ms.get(fn_addr)
++                if detected_delay_ms is None:
++                    detected_delay_ms = self._detect_sbiw_delay(ctx, insns)
+ 
+             # 2) Автоименование `sub_*`
+             suggested: Optional[Tuple[str, str]] = None
+@@ -977,11 +1011,15 @@ class FunctionsAndFindingsPass(AnalysisPass):
+ 
+ 
+ def default_passes() -> List[AnalysisPass]:
++    from core.analysis.deep_passes import DataFlowAndAbiPass, StructuresAndTablesPass
++
+     return [
+         HardwareSfrPass(),
+         XrefsAndSymbolsPass(),
+         IdiomsAndStringsPass(),
++        DataFlowAndAbiPass(),
+         FunctionsAndFindingsPass(),
++        StructuresAndTablesPass(),
+     ]
+ 
+ 
+@@ -1078,9 +1116,42 @@ class StaticAnalysisPipeline:
+                 except ValueError:
+                     pass
+ 
+-            for faddr, (summary, tags) in ctx.pending_func_summaries.items():
++            for faddr, (summary, tags) in sorted(ctx.pending_func_summaries.items()):
++                extra = ctx.func_extra_tags.get(faddr)
++                merged_tags = list(dict.fromkeys([*tags, *(extra or [])]))
++                proto = _format_func_prototype(ctx, db, faddr)
++                try:
++                    db.set_function_summary(
++                        faddr, summary, prototype=proto, tags=merged_tags,
++                        layer="auto", author="static_analyzer",
++                    )
++                    if proto:
++                        report.prototypes_inferred += 1
++                except ValueError:
++                    pass
++
++            for faddr in sorted(ctx.func_signatures.keys()):
++                if faddr in ctx.pending_func_summaries:
++                    continue
++                proto = _format_func_prototype(ctx, db, faddr)
++                if not proto:
++                    continue
++                extra = list(dict.fromkeys(ctx.func_extra_tags.get(faddr, [])))
++                try:
++                    db.set_function_summary(
++                        faddr, "", prototype=proto, tags=extra or None,
++                        layer="auto", author="static_analyzer",
++                    )
++                    report.prototypes_inferred += 1
++                except ValueError:
++                    pass
++
++            for tname, (tdef, trat) in sorted(ctx.pending_types.items()):
+                 try:
+-                    db.set_function_summary(faddr, summary, tags=tags, layer="auto", author="static_analyzer")
++                    db.define_type(
++                        tname, tdef, layer="auto",
++                        author="static_analyzer", rationale=trat,
++                    )
+                 except ValueError:
+                     pass
+ 
+@@ -1115,7 +1186,42 @@ class StaticAnalysisPipeline:
+ 
+         db.set_xrefs(dict(ctx.xrefs))
+         report.sfr_hits = ctx.sfr_hits
++        report.sfr_masks_decoded = ctx.sfr_masks_decoded
+         report.strings_linked = ctx.strings_linked
+         report.functions_total = len(ctx.func_insns)
+         report.xrefs_targets = len(ctx.xrefs)
+         report.xrefs_total = sum(len(v) for v in ctx.xrefs.values())
++        report.switches_found = ctx.switches_found
++        report.structs_found = ctx.structs_found
++        report.progmem_tables_found = ctx.progmem_tables_found
++        report.busy_waits_found = ctx.busy_waits_found
++
++
++def _format_func_prototype(ctx: AnalysisContext, db: AnalysisDB, faddr: str) -> str:
++    """Форматирует C-прототип функции с её финальным именем после переименования."""
++    sig = ctx.func_signatures.get(faddr)
++    if sig is None:
++        return ""
++    orig = ctx.func_name_by_addr.get(faddr, "")
++    pend = ctx.pending_func_names.get(faddr)
++    if pend:
++        eff = pend[0]
++    else:
++        rn = db.resolve_function_name(faddr)
++        eff = str(rn.get("name") or orig) if isinstance(rn, dict) else (str(rn) if rn else orig)
++    if not eff or eff == "reset_handler" or eff.startswith(
++        ("ISR_", "__vector_", "__do_", "__ctors", "__dtors", "__bad_interrupt", "__tablejump")
++    ):
++        return ""
++    if eff == "main":
++        return "int main(void)"
++    if len(sig.params) == 1:
++        t0, n0, r0 = sig.params[0]
++        el = eff.lower()
++        if t0 == "uint8_t" and el.startswith("uart") and "putc" in el and n0 != "ch":
++            sig.params[0] = (t0, "ch", r0)
++        elif t0 == "uint8_t" and "spi_transfer" in el and n0 != "byte":
++            sig.params[0] = (t0, "byte", r0)
++        elif t0 == "uint16_t" and "delay" in el and n0 != "count":
++            sig.params[0] = (t0, "count", r0)
++    return sig.format_c(eff, static=False)
+diff --git a/gui/main_window.py b/gui/main_window.py
+index 4d11142..70f72bd 100644
+--- a/gui/main_window.py
++++ b/gui/main_window.py
+@@ -2366,10 +2366,20 @@ class MainWindow(QMainWindow):
+                 if report.cancelled:
+                     self.statusBar().showMessage("Статический автоанализ отменён пользователем.")
+                 else:
++                    extras = []
++                    if report.prototypes_inferred:
++                        extras.append(f"прото={report.prototypes_inferred}")
++                    if report.switches_found:
++                        extras.append(f"switch={report.switches_found}")
++                    if report.structs_found:
++                        extras.append(f"struct={report.structs_found}")
++                    if report.progmem_tables_found:
++                        extras.append(f"PROGMEM={report.progmem_tables_found}")
++                    extra_s = f", {', '.join(extras)}" if extras else ""
+                     self.statusBar().showMessage(
+                         f"Автоанализ завершён за {report.elapsed_s:.2f} с: "
+-                        f"SFR={report.sfr_hits}, ф-ций={report.functions_renamed}, "
+-                        f"Xrefs={report.xrefs_total}, находок={report.findings_added}."
++                        f"SFR={report.sfr_hits}, ф-ций={report.functions_renamed}"
++                        f"{extra_s}, Xrefs={report.xrefs_total}, находок={report.findings_added}."
+                     )
+                     self._auto_commit("Static auto-analysis [auto]")
+ 
+diff --git a/tests/test_stage9_deep_static_analysis.py b/tests/test_stage9_deep_static_analysis.py
+new file mode 100644
+index 0000000..f3deb4c
+--- /dev/null
++++ b/tests/test_stage9_deep_static_analysis.py
+@@ -0,0 +1,496 @@
++"""Тесты Stage 6B: глубокий оффлайн статический анализ (Data-Flow, ABI, switch, struct, PROGMEM, WDT)."""
++
++from __future__ import annotations
++
++import struct
++import sys
++from pathlib import Path
++from types import SimpleNamespace
++
++ROOT = Path(__file__).resolve().parent.parent
++if str(ROOT) not in sys.path:
++    sys.path.insert(0, str(ROOT))
++
++from core.analysis import (
++    AnalysisDB,
++    BinaryInspector,
++    FunctionRecord,
++    StaticAnalysisPipeline,
++    analyze_function_dataflow,
++    generate_c_skeleton,
++    get_hardware_defs,
++)
++from core.analysis.dataflow import TOP, UNDEF, get_pair_const
++from core.analysis.static_analyzer import ParsedInsn
++
++
++def _reg_fn(db: AnalysisDB, addr: int, name: str) -> None:
++    ah = f"0x{addr:04X}"
++    db.functions[ah] = FunctionRecord(
++        address=addr,
++        address_hex=ah,
++        original_name=name,
++        is_entry=name in ("reset_handler", "main") or name.startswith(("ISR_", "__vector_")),
++    )
++
++
++def _mk_ins(addr: int, mnem: str, ops: str = "", fn: str = "f") -> ParsedInsn:
++    tup = tuple(p.strip() for p in ops.split(",") if p.strip()) if ops else ()
++    return ParsedInsn(
++        line_no=1,
++        addr=addr,
++        addr_hex=f"0x{addr:04X}",
++        mnemonic=mnem,
++        ops_raw=ops,
++        operands=tup,
++        comment="",
++        func_name=fn,
++        func_addr_hex="0x0000",
++        section=".text",
++        is_raw=False,
++    )
++
++
++def test_format_bitmask_timers_adc_uart_wdt_gpio():
++    hw = get_hardware_defs("atmega328p", board_id="arduino_uno")
++
++    t0 = hw.lookup_io(0x25)  # TCCR0B
++    assert t0 is not None
++    txt_t0 = hw.format_bitmask(t0, 0x05)
++    assert "CS02" in txt_t0 and "CS00" in txt_t0 and "/1024" in txt_t0
++
++    t2 = hw.lookup_mem(0xB1)  # TCCR2B
++    assert t2 is not None
++    assert "/128" in hw.format_bitmask(t2, 0x05)
++
++    adc = hw.lookup_mem(0x7A)  # ADCSRA
++    assert adc is not None
++    txt_adc = hw.format_bitmask(adc, 0x87, f_cpu=16_000_000)
++    assert "ADEN" in txt_adc and "125 kHz" in txt_adc and "/128" in txt_adc
++
++    uc = hw.lookup_mem(0xC2)  # UCSR0C
++    assert uc is not None
++    assert "8N1" in hw.format_bitmask(uc, 0x06)
++    assert "8E2" in hw.format_bitmask(uc, 0x2E)
++
++    wdt = hw.lookup_mem(0x60)  # WDTCSR
++    assert wdt is not None
++    assert "WDE" in hw.format_bitmask(wdt, 0x0E) and "~1 s" in hw.format_bitmask(wdt, 0x0E)
++    assert "~8 s" in hw.format_bitmask(wdt, 0x29)
++
++    pb = hw.lookup_io(0x05)  # PORTB
++    assert pb is not None
++    txt_pb = hw.format_bitmask(pb, 0x20)
++    assert "PORTB5" in txt_pb and "D13" in txt_pb
++
++    assert "stopped" in hw.format_bitmask(t0, 0x00)
++
++
++def test_analysis_db_clear_layer_data_types_and_helpers():
++    db = AnalysisDB(mcu_type="atmega328p")
++    _reg_fn(db, 0x0040, "sub_0040")
++    db.define_type("auto_t", "struct auto_t { uint8_t a; };", layer="auto", rationale="auto")
++    db.define_type("shared_t", "struct shared_t { uint8_t x; };", layer="auto", rationale="auto")
++    db.define_type("shared_t", "struct shared_t { uint16_t x; };", layer="user", rationale="user")
++
++    db.set_function_summary(0x0040, "s", prototype="void sub_0040(uint8_t a)", layer="auto")
++    p_auto = db.resolve_function_prototype(0x0040)
++    assert p_auto is not None and p_auto["layer"] == "auto" and "uint8_t a" in p_auto["prototype"]
++
++    db.set_function_summary(0x0040, "s", prototype="void sub_0040(uint16_t ms)", layer="user")
++    p_user = db.resolve_function_prototype(0x0040)
++    assert p_user is not None and p_user["layer"] == "user" and "uint16_t ms" in p_user["prototype"]
++
++    types = {t["name"]: t for t in db.list_resolved_types()}
++    assert set(types.keys()) == {"auto_t", "shared_t"}
++    assert types["shared_t"]["layer"] == "user" and "uint16_t" in types["shared_t"]["definition"]
++
++    with db.transaction("clear auto", layer="auto"):
++        removed = db.clear_layer("auto")
++    assert removed >= 2
++    assert "auto_t" not in db.data_types
++    assert "shared_t" in db.data_types and "auto" not in db.data_types["shared_t"].layers
++    assert db.resolve_function_prototype(0x0040)["layer"] == "user"
++
++    assert db.can_undo
++    db.undo()
++    assert "auto_t" in db.data_types
++
++
++def test_dataflow_constant_propagation_and_join():
++    insns = [
++        _mk_ins(0x00, "ldi", "r16, 0x04"),
++        _mk_ins(0x02, "ldi", "r24, 0x10"),
++        _mk_ins(0x04, "ori", "r24, 0x05"),
++        _mk_ins(0x06, "mov", "r25, r1"),
++        _mk_ins(0x08, "adiw", "r24, 0x03"),
++        _mk_ins(0x0A, "tst", "r22"),
++        _mk_ins(0x0C, "breq", ".+4"),
++        _mk_ins(0x0E, "ldi", "r18, 0xAA"),
++        _mk_ins(0x10, "rjmp", ".+2"),
++        _mk_ins(0x12, "ldi", "r18, 0xBB"),
++        _mk_ins(0x14, "nop"),
++        _mk_ins(0x16, "rcall", "0x0100"),
++        _mk_ins(0x18, "ret"),
++    ]
++    df = analyze_function_dataflow("0x0000", insns, {})
++    assert not df.simplified
++    assert df.regs_before[4][24] == 0x15
++    assert df.regs_before[4][25] == 0x00
++    assert get_pair_const(df.regs_before[5], 24) == 0x0018
++    # После merge двух разных веток r18 -> TOP, r16 сохраняет 0x04
++    assert df.regs_before[10][18] == TOP
++    assert df.regs_before[10][16] == 0x04
++    assert df.regs_before[10][16] != UNDEF
++    # После rcall caller-saved r24 -> TOP, r1 == 0, callee-saved r16 == 0x04
++    assert df.regs_before[12][24] == TOP
++    assert df.regs_before[12][1] == 0
++    assert df.regs_before[12][16] == 0x04
++
++
++def test_dataflow_pair_base_subi_sbci_and_add_adc():
++    # subi/sbci lo8(-0x0160) / hi8(-0x0160): 0x10000 - 0x0160 = 0xFEA0
++    insns1 = [
++        _mk_ins(0x00, "movw", "r30, r24"),
++        _mk_ins(0x02, "subi", "r30, 0xA0"),
++        _mk_ins(0x04, "sbci", "r31, 0xFE"),
++        _mk_ins(0x06, "lpm", "r24, Z"),
++        _mk_ins(0x08, "ret"),
++    ]
++    df1 = analyze_function_dataflow("0x0000", insns1, {})
++    assert df1.pair_base_before[3].get(30) == 0x0160
++
++    insns2 = [
++        _mk_ins(0x00, "ldi", "r30, 0x00"),
++        _mk_ins(0x02, "ldi", "r31, 0x02"),
++        _mk_ins(0x04, "add", "r30, r24"),
++        _mk_ins(0x06, "adc", "r31, r1"),
++        _mk_ins(0x08, "lpm", "r24, Z"),
++        _mk_ins(0x0A, "ret"),
++    ]
++    df2 = analyze_function_dataflow("0x0000", insns2, {})
++    assert df2.pair_base_before[4].get(30) == 0x0200
++
++
++def test_dataflow_liveness_and_abi_signatures():
++    asm = (
++        "sub_0040:\n"
++        "    ldi r24, 0x00      ; 0x0040\n"
++        "    sts 0x00c5, r24    ; 0x0042\n"
++        "    ldi r24, 0x67      ; 0x0046\n"
++        "    sts 0x00c4, r24    ; 0x0048\n"
++        "    ldi r24, 0x18      ; 0x004C\n"
++        "    sts 0x00c1, r24    ; 0x004E\n"
++        "    ret                ; 0x0052\n"
++        "\n"
++        "sub_0060:\n"
++        "    lds r25, 0x00c0    ; 0x0060\n"
++        "    sbrs r25, 5        ; 0x0064\n"
++        "    rjmp .-8           ; 0x0066\n"
++        "    sts 0x00c6, r24    ; 0x0068\n"
++        "    ret                ; 0x006C\n"
++        "\n"
++        "sub_0080:\n"
++        "    push r16           ; 0x0080\n"
++        "    lds r24, 0x0078    ; 0x0082\n"
++        "    lds r25, 0x0079    ; 0x0086\n"
++        "    pop r16            ; 0x008A\n"
++        "    ret                ; 0x008C\n"
++        "\n"
++        "add16:\n"
++        "    add r24, r22       ; 0x00A0\n"
++        "    adc r25, r23       ; 0x00A2\n"
++        "    ret                ; 0x00A4\n"
++        "\n"
++        "wrap_putc:\n"
++        "    rcall sub_0060     ; 0x00B0\n"
++        "    ret                ; 0x00B2\n"
++        "\n"
++        "main:\n"
++        "    rcall sub_0040     ; 0x00C0\n"
++        "    ldi r24, 0x41      ; 0x00C2\n"
++        "    rcall sub_0060     ; 0x00C4\n"
++        "    rcall sub_0080     ; 0x00C6\n"
++        "    sts 0x0100, r24    ; 0x00C8\n"
++        "    sts 0x0101, r25    ; 0x00CC\n"
++        "    rjmp .-2           ; 0x00D0\n"
++    )
++    db = AnalysisDB(mcu_type="atmega328p")
++    _reg_fn(db, 0x00A0, "add16")
++    _reg_fn(db, 0x00B0, "wrap_putc")
++    rep = StaticAnalysisPipeline().run(asm, db, mcu_type="atmega328p", f_cpu=16_000_000)
++    assert not rep.cancelled
++    assert "dataflow_abi" in rep.passes_run
++    assert "structs_tables_switch" in rep.passes_run
++    assert rep.prototypes_inferred >= 5
++
++    p_init = db.resolve_function_prototype(0x0040)["prototype"]
++    assert p_init.startswith("void ") and p_init.endswith("(void)")
++
++    p_putc = db.resolve_function_prototype(0x0060)["prototype"]
++    assert p_putc.startswith("void ") and "(uint8_t " in p_putc
++
++    p_adc = db.resolve_function_prototype(0x0080)["prototype"]
++    assert p_adc.startswith("uint16_t ") and p_adc.endswith("(void)")
++
++    p_add = db.resolve_function_prototype(0x00A0)["prototype"]
++    assert p_add == "uint16_t add16(uint16_t arg0, uint16_t arg1)"
++
++    p_wrap = db.resolve_function_prototype(0x00B0)["prototype"]
++    assert p_wrap == "void wrap_putc(uint8_t arg0)"
++
++    # На месте вызова sub_0060 с 'A' (0x41) должен быть verbose-комментарий с аргументом
++    rendered = db.render_annotated_asm(asm, verbosity="verbose")
++    assert "0x41 ('A')" in rendered
++    assert "TXEN0" in rendered and "RXEN0" in rendered
++
++
++def test_sfr_masks_uart_df_and_nested_delay():
++    asm = (
++        "sub_0020:\n"
++        "    ldi r24, 0x05      ; 0x0020\n"
++        "    out 0x25, r24      ; 0x0022\n"
++        "    ldi r24, 0x87      ; 0x0024\n"
++        "    sts 0x007a, r24    ; 0x0026\n"
++        "    ldi r20, 0x67      ; 0x002A\n"
++        "    mov r24, r20       ; 0x002C\n"
++        "    sts 0x00c4, r24    ; 0x002E\n"
++        "    ldi r18, 0x11      ; 0x0032\n"
++        "    ldi r24, 0x55      ; 0x0034\n"
++        "    ldi r25, 0x3C      ; 0x0036\n"
++        "    subi r24, 0x01     ; 0x0038\n"
++        "    sbci r25, 0x00     ; 0x003A\n"
++        "    sbci r18, 0x00     ; 0x003C\n"
++        "    brne .-8           ; 0x003E\n"
++        "    ret                ; 0x0040\n"
++    )
++    db = AnalysisDB(mcu_type="atmega328p")
++    rep = StaticAnalysisPipeline().run(asm, db, mcu_type="atmega328p", f_cpu=16_000_000)
++    assert rep.sfr_masks_decoded >= 2
++    txt = db.render_annotated_asm(asm, verbosity="compact")
++    assert "prescaler /1024" in txt
++    assert "125 kHz" in txt
++    assert "9600 бод" in txt
++    assert "_delay_ms:" in txt and "мс" in txt
++
++
++def test_polling_and_wdt_busy_wait():
++    base_asm = (
++        "__bad_interrupt:\n"
++        "    rjmp .-2           ; 0x0020\n"
++        "\n"
++        "sub_0040:\n"
++        "    lds r24, 0x00c0    ; 0x0040\n"
++        "    sbrs r24, 5        ; 0x0044\n"
++        "    rjmp .-8           ; 0x0046\n"
++        "    sbis 0x2d, 7       ; 0x0048\n"
++        "    rjmp .-4           ; 0x004A\n"
++        "    ret                ; 0x004C\n"
++        "\n"
++        "halt_fn:\n"
++        "    rjmp .-2           ; 0x0050\n"
++    )
++    # 1) Без WDT: нет находок wdt_busy_wait, но polling аннотирован
++    db_no = AnalysisDB(mcu_type="atmega328p")
++    _reg_fn(db_no, 0x0020, "__bad_interrupt")
++    _reg_fn(db_no, 0x0050, "halt_fn")
++    rep_no = StaticAnalysisPipeline().run(base_asm, db_no, mcu_type="atmega328p")
++    assert rep_no.busy_waits_found == 3
++    wdt_f_no = [f for f in db_no.list_findings() if f["category"] == "wdt_busy_wait"]
++    assert wdt_f_no == []
++    rendered = db_no.render_annotated_asm(base_asm, verbosity="compact")
++    assert "ждать UCSR0A.UDRE0 == 1" in rendered
++    assert "ждать SPSR.SPIF == 1" in rendered
++
++    # 2) С WDT (`wdr` в другой функции): появляются MEDIUM и LOW, но не на __bad_interrupt
++    wdt_asm = base_asm + "\nkick_wdt:\n    wdr ; 0x0060\n    ret ; 0x0062\n"
++    db_yes = AnalysisDB(mcu_type="atmega328p")
++    _reg_fn(db_yes, 0x0020, "__bad_interrupt")
++    _reg_fn(db_yes, 0x0050, "halt_fn")
++    _reg_fn(db_yes, 0x0060, "kick_wdt")
++    StaticAnalysisPipeline().run(wdt_asm, db_yes, mcu_type="atmega328p")
++    wdt_f = [f for f in db_yes.list_findings() if f["category"] == "wdt_busy_wait"]
++    addrs = {f["address"]: f["severity"] for f in wdt_f}
++    assert "0x0020" not in addrs  # __bad_interrupt не трогаем
++    assert addrs.get("0x0040") == "MEDIUM"
++    assert addrs.get("0x0048") == "MEDIUM"
++    assert addrs.get("0x0050") == "LOW"
++
++
++def test_switch_table_ijmp_and_cascade_cpi(tmp_path: Path):
++    # Таблица переходов по 0x0100: 3 word-адреса -> байтовые 0x0030, 0x0034, 0x0038
++    blob = bytearray(b"\xFF" * 0x0120)
++    struct.pack_into("<HHH", blob, 0x0100, 0x0018, 0x001A, 0x001C)
++    bin_path = tmp_path / "fw.bin"
++    bin_path.write_bytes(blob)
++    insp = BinaryInspector.from_file(bin_path)
++
++    # -0x0100 mod 65536 = 0xFF00 -> subi 0x00, sbci 0xFF
++    asm = (
++        "sw_tbl:\n"
++        "    cpi r24, 3         ; 0x0010\n"
++        "    brcc .+38          ; 0x0012\n"
++        "    movw r30, r24      ; 0x0014\n"
++        "    lsl r30            ; 0x0016\n"
++        "    rol r31            ; 0x0018\n"
++        "    subi r30, 0x00     ; 0x001A\n"
++        "    sbci r31, 0xFF     ; 0x001C\n"
++        "    lpm r0, Z+         ; 0x001E\n"
++        "    lpm r31, Z         ; 0x0020\n"
++        "    mov r30, r0        ; 0x0022\n"
++        "    ijmp               ; 0x0024\n"
++        "    nop                ; 0x0030\n"
++        "    ret                ; 0x0032\n"
++        "    nop                ; 0x0034\n"
++        "    ret                ; 0x0036\n"
++        "    nop                ; 0x0038\n"
++        "    ret                ; 0x003A\n"
++        "\n"
++        "sw_casc:\n"
++        "    cpi r24, 1         ; 0x0060\n"
++        "    breq .+16          ; 0x0062\n"
++        "    cpi r24, 2         ; 0x0064\n"
++        "    breq .+14          ; 0x0066\n"
++        "    cpi r24, 5         ; 0x0068\n"
++        "    breq .+12          ; 0x006A\n"
++        "    ret                ; 0x006C\n"
++        "    nop                ; 0x0074\n"
++        "    nop                ; 0x0076\n"
++        "    ret                ; 0x0078\n"
++    )
++    db = AnalysisDB(mcu_type="atmega328p")
++    _reg_fn(db, 0x0010, "sw_tbl")
++    _reg_fn(db, 0x0060, "sw_casc")
++    rep = StaticAnalysisPipeline().run(asm, db, mcu_type="atmega328p", inspector=insp)
++    assert rep.switches_found >= 2
++    xr_case0 = db.get_xrefs("0x0030")
++    assert any(x["kind"] == "switch" for x in xr_case0)
++    txt = db.render_annotated_asm(asm, verbosity="compact")
++    assert "таблица переходов 0x0100" in txt
++    assert "case 0:" in txt and "case 2:" in txt
++    assert "каскад из 3 веток (1, 2, 5)" in txt
++
++
++def test_stack_frame_and_sram_struct_detection():
++    asm = (
++        "fn_fp:\n"
++        "    push r28           ; 0x0010\n"
++        "    push r29           ; 0x0012\n"
++        "    in r28, 0x3d       ; 0x0014\n"
++        "    in r29, 0x3e       ; 0x0016\n"
++        "    sbiw r28, 8        ; 0x0018\n"
++        "    std Y+1, r24       ; 0x001A\n"
++        "    ldd r24, Y+1       ; 0x001C\n"
++        "    adiw r28, 8        ; 0x001E\n"
++        "    pop r29            ; 0x0020\n"
++        "    pop r28            ; 0x0022\n"
++        "    ret                ; 0x0024\n"
++        "\n"
++        "fn_struct:\n"
++        "    ldi r30, 0x20      ; 0x0040\n"
++        "    ldi r31, 0x01      ; 0x0042\n"
++        "    std Z+0, r24       ; 0x0044\n"
++        "    std Z+1, r25       ; 0x0046\n"
++        "    std Z+4, r22       ; 0x0048\n"
++        "    ret                ; 0x004A\n"
++        "\n"
++        "fn_dyn:\n"
++        "    ldd r18, Z+0       ; 0x0060\n"
++        "    ldd r19, Z+2       ; 0x0062\n"
++        "    ldd r20, Z+5       ; 0x0064\n"
++        "    ret                ; 0x0066\n"
++    )
++    db = AnalysisDB(mcu_type="atmega328p")
++    _reg_fn(db, 0x0010, "fn_fp")
++    _reg_fn(db, 0x0040, "fn_struct")
++    _reg_fn(db, 0x0060, "fn_dyn")
++    rep = StaticAnalysisPipeline().run(asm, db, mcu_type="atmega328p")
++    assert rep.structs_found == 1  # Только 0x0120, стековый фрейм и dyn не создают struct
++    types = {t["name"]: t["definition"] for t in db.list_resolved_types()}
++    assert "sram_0120_t" in types
++    sdef = types["sram_0120_t"]
++    assert "uint16_t field_00;" in sdef
++    assert "_pad_02[2]" in sdef
++    assert "uint8_t field_04;" in sdef
++
++    txt = db.render_annotated_asm(asm, verbosity="verbose")
++    assert "стековый фрейм: 8 Б" in txt
++    assert "local_1" in txt
++    assert "g_struct_0120.field_00" in txt
++    assert "ptr->field_05" in txt
++
++
++def test_progmem_table_and_string_via_lpm(tmp_path: Path):
++    blob = bytearray(b"\xFF" * 0x0240)
++    seg7 = bytes([0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07])
++    blob[0x0180 : 0x0180 + len(seg7)] = seg7
++    msg = b"READY!\x00"
++    blob[0x0200 : 0x0200 + len(msg)] = msg
++    bin_path = tmp_path / "pgm.bin"
++    bin_path.write_bytes(blob)
++    insp = BinaryInspector.from_file(bin_path)
++
++    asm = (
++        "read_seg7:\n"
++        "    ldi r30, 0x80      ; 0x0020\n"
++        "    ldi r31, 0x01      ; 0x0022\n"
++        "    add r30, r24       ; 0x0024\n"
++        "    adc r31, r1        ; 0x0026\n"
++        "    lpm r24, Z         ; 0x0028\n"
++        "    ret                ; 0x002A\n"
++        "\n"
++        "read_msg:\n"
++        "    ldi r30, 0x00      ; 0x0040\n"
++        "    ldi r31, 0x02      ; 0x0042\n"
++        "    lpm r24, Z+        ; 0x0044\n"
++        "    ret                ; 0x0046\n"
++    )
++    db = AnalysisDB(mcu_type="atmega328p")
++    _reg_fn(db, 0x0020, "read_seg7")
++    _reg_fn(db, 0x0040, "read_msg")
++    rep = StaticAnalysisPipeline().run(asm, db, mcu_type="atmega328p", inspector=insp)
++    assert rep.progmem_tables_found == 1
++    types = {t["name"]: t["definition"] for t in db.list_resolved_types()}
++    assert "pgm_table_0180" in types
++    assert "PROGMEM" in types["pgm_table_0180"] and "0x3F" in types["pgm_table_0180"]
++    assert "pgm_table_0200" not in types  # строка, а не бинарная таблица
++    assert any(x["kind"] == "data" for x in db.get_xrefs("0x0180"))
++    assert any(x["kind"] == "string" for x in db.get_xrefs("0x0200"))
++
++
++def test_c_skeleton_includes_types_progmem_and_prototypes():
++    db = AnalysisDB(mcu_type="atmega328p")
++    _reg_fn(db, 0x0020, "__vector_16")
++    _reg_fn(db, 0x0040, "sub_0040")
++    _reg_fn(db, 0x0060, "sub_0060")
++    _reg_fn(db, 0x0080, "main")
++
++    db.set_function_name(0x0040, "uart0_putc", layer="auto")
++    db.set_function_summary(0x0040, "Отправка байта", prototype="void uart0_putc(uint8_t ch)", layer="auto")
++    db.set_function_summary(0x0060, "Чтение АЦП", prototype="uint16_t sub_0060(void)", layer="auto")
++    db.set_function_summary(0x0060, "Чтение АЦП", prototype="uint16_t sub_0060(uint8_t ch)", layer="user")
++
++    db.define_type("sram_0120_t", "struct sram_0120_t {\n    uint16_t field_00;\n};", layer="auto")
++    db.define_type("pgm_table_0180", "static const uint8_t pgm_table_0180[2] PROGMEM = { 0x3F, 0x06 };", layer="auto")
++    db.set_variable_name(0x0120, "g_struct_0120", var_type="struct sram_0120_t", layer="auto")
++
++    skel = generate_c_skeleton(db, mcu_type="atmega328p")
++    assert "#include <avr/pgmspace.h>" in skel
++    assert "struct sram_0120_t {" in skel
++    assert "static const uint8_t pgm_table_0180[2] PROGMEM" in skel
++    assert "struct sram_0120_t g_struct_0120;" in skel
++    assert "static void uart0_putc(uint8_t ch);" in skel
++    assert "static uint16_t sub_0060(uint8_t ch) {" in skel  # user победил auto
++    assert "return 0;" in skel
++    assert "ISR(__vector_16) {" in skel
++
++
++def test_non_avr_and_oversized_function_safety():
++    db = AnalysisDB(mcu_type="stm32f103c8")
++    rep = StaticAnalysisPipeline().run("reset:\n    mov r0, #1 ; 0x08000000\n    bx lr ; 0x08000002\n", db, mcu_type="stm32f103c8")
++    assert not rep.cancelled
++    assert rep.switches_found == 0 and rep.structs_found == 0
++
++    big = [SimpleNamespace(mnemonic="nop", operands=(), addr=i * 2, is_raw=False) for i in range(4200)]
++    df = analyze_function_dataflow("0x0000", big, {})
++    assert df.simplified is True
+diff --git a/verify_real_boards.py b/verify_real_boards.py
+index 4749703..fa2f46f 100644
+--- a/verify_real_boards.py
++++ b/verify_real_boards.py
+@@ -871,8 +871,11 @@ def run_board_suite(
+         sa_skel = generate_c_skeleton(sa_db, mcu_type=mcu, f_cpu=f_cpu, board_id=resolved_bid)
+         sa_ok = (not sa_rep.cancelled) and isinstance(sa_compact, str) and isinstance(sa_verbose, str) and "avr/io.h" in sa_skel
+         sa_detail = (
+-            f"SFR={sa_rep.sfr_hits}, ф-ций={sa_rep.functions_renamed}, "
+-            f"Xrefs={sa_rep.xrefs_total}, находок={sa_rep.findings_added}, скелет={len(sa_skel)} Б"
++            f"SFR={sa_rep.sfr_hits} (масок={sa_rep.sfr_masks_decoded}), "
++            f"ф-ций={sa_rep.functions_renamed}, прото={sa_rep.prototypes_inferred}, "
++            f"switch={sa_rep.switches_found}, struct={sa_rep.structs_found}, "
++            f"PROGMEM={sa_rep.progmem_tables_found}, Xrefs={sa_rep.xrefs_total}, "
++            f"находок={sa_rep.findings_added}, скелет={len(sa_skel)} Б"
+         )
+     except Exception as exc:
+         sa_ok = False
+-- 
+2.47.3
+
