@@ -801,4 +801,18 @@ class HardwareManager:
         if count_00 == total or (non_00 < min_non_empty_bytes and (count_00 / total) > 0.995):
             return {"is_valid": False, "reason": f"Flash заблокирован защитой (заполнено 0x00; ненулевых байт: {non_00} из {total})."}
 
+        # Классический аппаратный паттерн залоченного AVR (LB1=0, LB2=0) при чтении через ISP:
+        # микроконтроллер возвращает младший байт адреса слова дважды (00 00 01 01 02 02 ... 7F 7F).
+        if total >= 256 and all(a in raw_dict for a in range(256)):
+            lock_hits = sum(1 for a in range(256) if int(raw_dict[a]) == ((a // 2) & 0xFF))
+            if lock_hits >= 252:
+                return {
+                    "is_valid": False,
+                    "is_lock_pattern": True,
+                    "reason": (
+                        "Flash защищён от чтения lock-битами (обнаружен паттерн 00 00 01 01 02 02 ...; "
+                        f"совпадений {lock_hits}/256). Дамп не содержит реальную прошивку."
+                    ),
+                }
+
         return {"is_valid": True, "reason": "OK", "non_ff_bytes": non_ff, "total_bytes": total}
