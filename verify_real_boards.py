@@ -17,13 +17,16 @@ Arduino Mega 2560 (ATmega2560).
     python verify_real_boards.py --nano COM3
     python verify_real_boards.py --mega COM4
     python verify_real_boards.py --nano COM3 --mega COM4
+    python verify_real_boards.py --nano COM3 --keep-workspace   # сохранить backup/ на диск
+    python verify_real_boards.py --nano COM3 --double-read --rizin-multiarch --run-audit
     python verify_real_boards.py --nano COM3 --allow-flash
-    python verify_real_boards.py --mock --allow-flash   # самопроверка без плат
+    python verify_real_boards.py --mock --allow-flash --rizin-multiarch --double-read --run-audit
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import json
 import os
@@ -54,19 +57,33 @@ from intelhex import IntelHex
 from core.ai.ai_orchestrator import AIOrchestrator
 from core.ai.firmware_agent import FirmwareAgent, apply_proposed_changes
 from core.ai.prompts import get_arch_cpp_guidelines
-from core.analysis.analysis_db import AnalysisDB
+from core.analysis.analysis_db import AnalysisDB, normalize_address
 from core.analysis.binary_inspector import BinaryInspector
+from core.analysis.call_graph import (
+    build_call_graph,
+    build_cfg_from_asm,
+    build_cfg_from_rizin,
+    filter_call_graph_neighborhood,
+)
+from core.analysis.code_tools import extract_cpp_outline, find_asm_symbol_line
+from core.analysis.device_desc import parse_atdf, parse_svd
+from core.analysis.firmware_diff import diff_disasm_functions, diff_firmware_files
+from core.analysis.rizin_importer import apply_rizin_analysis, build_decompiled_bundle
+from core.analysis.symbol_importer import apply_imported_symbols, import_symbols_file
 from core.backends.avr_backend import AVRBackend
+from core.backends.rizin_backend import RizinBackend
 from core.behavioral_verifier import BehavioralVerifier
 from core.binary_verifier import BinaryVerifier
 from core.config_manager import config
 from core.cpp_compiler import CppCompiler, check_cpp_safety
-from core.emulator.emulator_engine import EmulatorEngine
+from core.emulator.emulator_engine import EmulatorEngine, ExecutionResult
 from core.git_tracker import ProjectGitTracker
 from core.hardware_manager import (
     HardwareManager,
+    _validate_avrdude_file_path,
     check_firmware_bootloader_safety,
     compute_transfer_timeout,
+    is_bootloader_programmer,
     is_usb_programmer,
     validate_baudrate,
 )
@@ -323,7 +340,23 @@ class TestReporter:
 # Общие вспомогательные проверки (Блок 0)
 # ---------------------------------------------------------------------------
 
-def check_environment(rep: TestReporter, custom_tc_dir: str | None) -> tuple[ToolchainPaths, Any]:
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_environment(
+    rep: TestReporter,
+    custom_tc_dir: str | None,
+    *,
+    custom_rizin_path: str | None = None,
+    require_rizin: bool = False,
+    no_rizin: bool = False,
+    run_audit: bool = False,
+) -> tuple[ToolchainPaths, Any]:
     sec = "0. Окружение и тулчейн"
     rep.section(sec)
 
@@ -419,6 +452,77 @@ def check_environment(rep: TestReporter, custom_tc_dir: str | None) -> tuple[Too
         "PASS",
         f"{avr_count} AVR профилей, {len(ARDUINO_BOARD_PRESETS)} пресетов плат",
     )
+
+    # Rizin и rz-ghidra (декомпилятор и мультиархитектурный анализ)
+    if no_rizin:
+        rep.record(sec, "Rizin / rz-ghidra", "SKIP", "отключено флагом --no-rizin")
+    else:
+        rz_path = (custom_rizin_path or "").strip() or (config.get("custom_rizin_path") or None)
+        rz_info = RizinBackend(custom_rizin_path=rz_path).get_version_info()
+        if rz_info.get("installed"):
+            sleigh = RizinBackend._find_sleigh_home(Path(str(rz_info["path"])))
+            avr_cnt = sum(1 for p in sleigh.iterdir() if "avr" in p.name.lower()) if (sleigh and sleigh.is_dir()) else 0
+            rep.record(
+                sec,
+                "Rizin CLI",
+                "PASS",
+                f"{rz_info.get('version') or 'OK'} | {rz_info.get('path')}",
+            )
+            has_gh = bool(rz_info.get("has_ghidra"))
+            rep.record(
+                sec,
+                "Плагин rz-ghidra + SLEIGHHOME",
+                "PASS" if (has_gh and sleigh is not None) else ("FAIL" if require_rizin else "WARN"),
+                f"has_ghidra={has_gh}, sleigh={sleigh} (*avr*: {avr_cnt})" if has_gh else "плагин ghidra не обнаружен в Lc",
+            )
+        else:
+            rep.record(
+                sec,
+                "Rizin / rz-ghidra",
+                "FAIL" if require_rizin else "SKIP",
+                "не найден (укажите --rizin или установите через python tools/install_rizin.py)",
+            )
+
+    # Безопасность путей с пробелами (важно для Windows) и запрет двоеточий в avrdude -U
+    with tempfile.TemporaryDirectory(prefix="mcu path with spaces ") as sp_td:
+        sp_ok = False
+        colon_blocked = False
+        try:
+            sp_file = Path(sp_td) / "sub folder" / "dump file.hex"
+            sp_file.parent.mkdir(parents=True, exist_ok=True)
+            _validate_avrdude_file_path(sp_file)
+            sp_ok = True
+        except Exception:
+            sp_ok = False
+        try:
+            _validate_avrdude_file_path(Path(sp_td) / "bad:name.hex")
+        except ValueError:
+            colon_blocked = True
+        rep.record(
+            sec,
+            "Пути с пробелами и защита от ':' (avrdude -U)",
+            "PASS" if (sp_ok and colon_blocked) else "FAIL",
+            f"spaces_ok={sp_ok}, colon_blocked={colon_blocked}",
+        )
+
+    # Опциональный аудит безопасности самой IDE (tests/test_full_audit.py)
+    if run_audit:
+        audit_script = ROOT_DIR / "tests" / "test_full_audit.py"
+        if audit_script.is_file():
+            t0 = time.monotonic()
+            ap = subprocess.run(
+                [sys.executable, str(audit_script)],
+                cwd=str(ROOT_DIR),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                timeout=90,
+            )
+            summary_ln = next((ln.strip() for ln in reversed(ap.stdout.splitlines()) if "PASS:" in ln), ap.stdout[-160:].strip())
+            rep.record(sec, "Аудит безопасности IDE (test_full_audit.py)", "PASS" if ap.returncode == 0 else "FAIL", summary_ln, time.monotonic() - t0)
+        else:
+            rep.record(sec, "Аудит безопасности IDE", "SKIP", "tests/test_full_audit.py не найден")
 
     # COM-порты
     ports = HardwareManager.list_serial_ports()
@@ -582,6 +686,7 @@ def run_board_suite(
             rep.record(sec1, "1200-bps сброс", "WARN", str(tr.get("error", "")), time.monotonic() - t0)
 
     # Lock & Fuses
+    isp_read_protected = False
     t0 = time.monotonic()
     sec_res = pre_sec if pre_sec is not None else hw.read_mcu_security_and_fuses(
         port=port,
@@ -597,10 +702,12 @@ def run_board_suite(
         fuses = sec_res.get("fuses") or {}
         fuse_str = ", ".join(f"{k}={v}" for k, v in fuses.items())
         warns = sec_res.get("warnings") or []
+        if (not is_bootloader_programmer(programmer)) and bool(sinfo.get("is_read_protected")):
+            isp_read_protected = True
         detail = f"lock={sinfo.get('raw_value')} ({sinfo.get('description')}); {fuse_str}"
         if warns:
             detail += " | прим.: бутлоадер вернул 0x00 (норма для Optiboot/Wiring)"
-        rep.record(sec1, "Чтение Lock и Fuse-битов", "PASS", detail, dt)
+        rep.record(sec1, "Чтение Lock и Fuse-битов", "WARN" if isp_read_protected else "PASS", detail, dt)
     else:
         rep.record(sec1, "Чтение Lock и Fuse-битов", "FAIL", str(sec_res.get("error", ""))[:220], dt)
         # Если даже Lock не читается, плата может быть не на том порту/скорости — всё равно пробуем dump для диагностики
@@ -635,6 +742,32 @@ def run_board_suite(
     else:
         rep.record(sec1, "Дамп Flash (dump_flash)", "FAIL", str(dump_res.get("error", ""))[:260], dt)
         return False
+
+    # Опциональное двойное чтение Flash (проверка стабильности кабеля/USB-UART/питания)
+    if args.double_read:
+        time.sleep(0.3 if not args.mock else 0.0)
+        tmp_flash2 = board_dir / "raw_flash_dump_check2.hex"
+        t0 = time.monotonic()
+        d2 = hw.dump_flash(
+            port=port, output_path=tmp_flash2, mcu_type=mcu,
+            programmer=programmer, baudrate=baudrate, resolved_port=resolved_port,
+        )
+        dt = time.monotonic() - t0
+        if d2.get("success") and tmp_flash2.is_file():
+            h1, h2 = _file_sha256(tmp_flash), _file_sha256(tmp_flash2)
+            same = h1 == h2
+            rep.record(
+                sec1,
+                "Двойное чтение Flash (стабильность линии)",
+                "PASS" if same else "FAIL",
+                f"SHA-256 совпал ({h1[:16]}...)" if same else f"РАСХОЖДЕНИЕ! {h1[:12]} != {h2[:12]} (проверьте USB-кабель/питание!)",
+                dt,
+            )
+            if not same:
+                return False
+        else:
+            rep.record(sec1, "Двойное чтение Flash (стабильность линии)", "FAIL", str(d2.get("error", ""))[:220], dt)
+            return False
 
     time.sleep(0.3 if not args.mock else 0.0)
 
@@ -844,19 +977,20 @@ def run_board_suite(
         time.monotonic() - t0,
     )
 
-    # 4b. Статический автоанализ (без AI), compact/verbose/substitute и C-скелет
+    # 4b. Статический автоанализ (без AI), compact/verbose/substitute, аудит уязвимостей и C-скелет
     t0 = time.monotonic()
+    sa_db = AnalysisDB.from_dict(db.to_dict())
+    sa_asm = raw_asm if (raw_asm and raw_asm.strip()) else (
+        "reset:\n"
+        "    sbi 0x04, 5 ; 0x0000\n"
+        "    sbi 0x05, 5 ; 0x0002\n"
+        "    rjmp reset  ; 0x0004\n"
+    )
+    sa_summary = ""
     try:
         from core.analysis.c_skeleton import generate_c_skeleton
         from core.analysis.static_analyzer import StaticAnalysisPipeline
 
-        sa_asm = raw_asm if (raw_asm and raw_asm.strip()) else (
-            "reset:\n"
-            "    sbi 0x04, 5 ; 0x0000\n"
-            "    sbi 0x05, 5 ; 0x0002\n"
-            "    rjmp reset  ; 0x0004\n"
-        )
-        sa_db = AnalysisDB.from_dict(db.to_dict())
         sa_rep = StaticAnalysisPipeline().run(
             sa_asm,
             sa_db,
@@ -869,7 +1003,8 @@ def run_board_suite(
         sa_compact = sa_db.render_annotated_asm(sa_asm[:10000], verbosity="compact", substitute_operands=False)
         sa_verbose = sa_db.render_annotated_asm(sa_asm[:10000], verbosity="verbose", substitute_operands=True)
         sa_skel = generate_c_skeleton(sa_db, mcu_type=mcu, f_cpu=f_cpu, board_id=resolved_bid)
-        sa_ok = (not sa_rep.cancelled) and isinstance(sa_compact, str) and isinstance(sa_verbose, str) and "avr/io.h" in sa_skel
+        sa_summary = sa_rep.format_summary()
+        sa_ok = (not sa_rep.cancelled) and isinstance(sa_compact, str) and isinstance(sa_verbose, str) and "avr/io.h" in sa_skel and bool(sa_summary.strip())
         sa_detail = (
             f"SFR={sa_rep.sfr_hits} (масок={sa_rep.sfr_masks_decoded}), "
             f"ф-ций={sa_rep.functions_renamed}, сиг={sa_rep.signatures_matched}, "
@@ -882,11 +1017,325 @@ def run_board_suite(
         sa_detail = str(exc)[:260]
     rep.record(
         sec4,
-        "4b. Статический автоанализ (без AI) + C-скелет",
+        "4b. Статический автоанализ (без AI) + C-скелет + сводка",
         "PASS" if sa_ok else "FAIL",
         sa_detail,
         time.monotonic() - t0,
     )
+
+    # Негативная проверка верификатора ASM (1 изменённый байт должен быть пойман)
+    t0 = time.monotonic()
+    try:
+        mut_hex = board_dir / "mutated_1byte.hex"
+        ih_m, _ = load_intel_hex(saved_fw)
+        ih_m[first_addr] = (int(ih_m[first_addr]) ^ 0x01) & 0xFF
+        ih_m.write_hex_file(str(mut_hex))
+        neg_ver = BinaryVerifier.compare_files(saved_fw, mut_hex)
+        sym_line = find_asm_symbol_line(sa_asm[:12000], first_fn.address_hex)
+        exp_asm = sa_db.render_annotated_asm(sa_asm[:8000], verbosity="compact")
+        neg_ok = (not neg_ver.get("is_exact_match")) and float(neg_ver.get("match_percent_bits", 100.0)) < 100.0 and bool(exp_asm)
+        rep.record(
+            sec4,
+            "Верификатор: детект 1-байтового отличия + поиск/экспорт ASM",
+            "PASS" if neg_ok else "FAIL",
+            f"match={neg_ver.get('match_percent_bits', 0):.4f}%, sym_line={sym_line}",
+            time.monotonic() - t0,
+        )
+    except Exception as exc:
+        rep.record(sec4, "Верификатор: детект 1-байтового отличия", "FAIL", str(exc)[:220], time.monotonic() - t0)
+
+    # Детектор уязвимостей и аппаратных багов (на реальном дампе + контрольный ISR-кейс)
+    t0 = time.monotonic()
+    try:
+        from core.analysis.static_analyzer import StaticAnalysisPipeline
+
+        vuln_asm = (
+            "ISR_TIMER0_OVF:\n"
+            "    sei ; 0x0080\n"
+            "    lds r24, 0x0100 ; 0x0082\n"
+            "    lds r25, 0x0101 ; 0x0086\n"
+            "    sts 0x0100, r24 ; 0x008A\n"
+            "    sts 0x0101, r25 ; 0x008E\n"
+            "    reti ; 0x0092\n"
+            "main:\n"
+            "    lds r24, 0x0100 ; 0x0094\n"
+            "    lds r25, 0x0101 ; 0x0098\n"
+            "    ret ; 0x009C\n"
+        )
+        v_db = AnalysisDB(mcu_type="atmega328p", architecture="avr")
+        v_db.sync_from_disassembly(
+            {"functions": [{"name": "ISR_TIMER0_OVF", "address": 0x80}, {"name": "main", "address": 0x94}]},
+            mcu_type="atmega328p",
+            architecture="avr",
+        )
+        StaticAnalysisPipeline().run(vuln_asm, v_db, mcu_type="atmega328p", clear_previous_auto=True)
+        v_findings = v_db.list_findings()
+        cats = sorted({str(getattr(f, "category", "") if not isinstance(f, dict) else f.get("category", "")) for f in v_findings})
+        real_findings = sa_db.list_findings()
+        rep.record(
+            sec4,
+            "Аудит уязвимостей и багов (реальный дамп + ISR-тест)",
+            "PASS" if len(v_findings) >= 1 else "FAIL",
+            f"на плате={len(real_findings)}, контрольный тест={len(v_findings)} ({', '.join(cats)})",
+            time.monotonic() - t0,
+        )
+    except Exception as exc:
+        rep.record(sec4, "Аудит уязвимостей и багов", "FAIL", str(exc)[:220], time.monotonic() - t0)
+
+    # ------------------------------------------------------------------
+    # 4c. Rizin и rz-ghidra на реальном дампе платы
+    # ------------------------------------------------------------------
+    sec4c = f"[{label}] 4c. Rizin и rz-ghidra (декомпиляция и анализ)"
+    rep.section(sec4c)
+
+    rz_analysis_res: dict[str, Any] = {}
+    rz_decomp_res: dict[str, Any] = {}
+    if args.no_rizin:
+        rep.record(sec4c, "Rizin / rz-ghidra", "SKIP", "отключено флагом --no-rizin")
+    else:
+        rz_path = (args.rizin or "").strip() or (config.get("custom_rizin_path") or None)
+        rz = RizinBackend(custom_rizin_path=rz_path)
+        rz_info = rz.get_version_info()
+        if not rz_info.get("installed"):
+            rep.record(sec4c, "Rizin / rz-ghidra", "FAIL" if args.require_rizin else "SKIP", "Rizin не установлен")
+        else:
+            # 1) Дизассемблирование через Rizin
+            t0 = time.monotonic()
+            try:
+                rz_dis = rz.disassemble(saved_fw, mcu_type=mcu)
+                n_rz_ins = int((rz_dis.get("stats") or {}).get("instructions", 0))
+                rep.record(
+                    sec4c,
+                    "RizinBackend.disassemble (реальный дамп)",
+                    "PASS" if n_rz_ins > 0 else "FAIL",
+                    f"инструкций={n_rz_ins}, функций={len(rz_dis.get('functions', []))}",
+                    time.monotonic() - t0,
+                )
+            except Exception as exc:
+                rep.record(sec4c, "RizinBackend.disassemble", "FAIL", str(exc)[:240], time.monotonic() - t0)
+
+            # 2) Пакетный анализ (aflj / axlj / afvlj / pdg)
+            t0 = time.monotonic()
+            try:
+                rz_analysis_res = rz.analyze_firmware(
+                    saved_fw,
+                    mcu_type=mcu,
+                    include_vars=True,
+                    include_xrefs=True,
+                    include_decompile=bool(rz_info.get("has_ghidra")),
+                    max_vars_funcs=40,
+                    max_decompile=8,
+                )
+                if rz_analysis_res.get("success"):
+                    rz_fns = rz_analysis_res.get("functions") or []
+                    rz_xrs = rz_analysis_res.get("xrefs") or []
+                    rz_vars = rz_analysis_res.get("vars") or {}
+                    rz_dec = rz_analysis_res.get("decompiled") or {}
+                    rep.record(
+                        sec4c,
+                        "RizinBackend.analyze_firmware (aflj/axlj/afvlj/pdg)",
+                        "PASS",
+                        f"funcs={len(rz_fns)}, vars={len(rz_vars)}, xrefs={len(rz_xrs)}, pdg={len(rz_dec)}",
+                        time.monotonic() - t0,
+                    )
+                else:
+                    rz_fns = []
+                    rep.record(sec4c, "RizinBackend.analyze_firmware", "FAIL", str(rz_analysis_res.get("error", ""))[:240], time.monotonic() - t0)
+            except Exception as exc:
+                rz_fns = []
+                rep.record(sec4c, "RizinBackend.analyze_firmware", "FAIL", str(exc)[:240], time.monotonic() - t0)
+
+            # Выбираем целевую функцию выше таблицы векторов (>= 0x0100, иначе >= 0x0068)
+            fn_offsets = sorted(
+                {int(f["offset"]) for f in rz_fns if isinstance(f, dict) and "offset" in f}
+            )
+            if not fn_offsets:
+                fn_offsets = sorted(int(f.address) for f in sa_db.functions.values())
+            rz_target = next(
+                (a for a in fn_offsets if a >= 0x0100),
+                next((a for a in fn_offsets if a >= 0x0068), fn_offsets[0] if fn_offsets else 0x0100),
+            )
+
+            # 3) Декомпиляция одной функции через rz-ghidra (pdg)
+            if not rz_info.get("has_ghidra"):
+                rep.record(sec4c, "rz-ghidra decompile_function (pdg)", "FAIL" if args.require_rizin else "SKIP", "плагин ghidra не найден")
+            else:
+                t0 = time.monotonic()
+                rz_decomp_res = rz.decompile_function(saved_fw, rz_target, mcu_type=mcu)
+                dt = time.monotonic() - t0
+                if rz_decomp_res.get("success") and (rz_decomp_res.get("code") or "").strip():
+                    preview = next(
+                        (ln.strip() for ln in str(rz_decomp_res["code"]).splitlines() if ln.strip() and not ln.strip().startswith("//")),
+                        "",
+                    )
+                    rep.record(
+                        sec4c,
+                        f"rz-ghidra decompile_function @ 0x{rz_target:04X}",
+                        "PASS",
+                        f"{len(str(rz_decomp_res['code']))} симв. | {preview[:80]}",
+                        dt,
+                    )
+                else:
+                    err_s = str(rz_decomp_res.get("error", ""))
+                    in_vec = rz_target < 0x100 and "No function in Scope" in err_s
+                    rep.record(
+                        sec4c,
+                        f"rz-ghidra decompile_function @ 0x{rz_target:04X}",
+                        "WARN" if in_vec else "FAIL",
+                        err_s[:220],
+                        dt,
+                    )
+
+                # Проверка осмысленной подсказки для адреса в таблице векторов (0x0008)
+                t0 = time.monotonic()
+                vec_res = rz.decompile_function(saved_fw, 0x0008, mcu_type=mcu)
+                vec_err = str(vec_res.get("error", ""))
+                vec_ok = (not vec_res.get("success")) and (
+                    ("No function in Scope" in vec_err and "векторов" in vec_err)
+                    or "No function at this offset" in vec_err
+                    or bool(vec_err)
+                )
+                rep.record(
+                    sec4c,
+                    "rz-ghidra: диагностика адреса в таблице векторов (0x0008)",
+                    "PASS" if vec_ok else "WARN",
+                    vec_err[:160] if vec_err else "неожиданно декомпилировано",
+                    time.monotonic() - t0,
+                )
+
+            # 4) CFG функции (agf json / agfj) + build_cfg_from_rizin
+            t0 = time.monotonic()
+            cfg_res = rz.get_function_cfg(saved_fw, rz_target, mcu_type=mcu)
+            if cfg_res.get("success") and isinstance(cfg_res.get("cfg"), dict):
+                gd_rz = build_cfg_from_rizin(cfg_res["cfg"])
+                dot_ok = "digraph" in gd_rz.to_dot()
+                rep.record(
+                    sec4c,
+                    f"Rizin CFG (agf json @ 0x{rz_target:04X})",
+                    "PASS" if (len(gd_rz.nodes) > 0 and dot_ok) else "FAIL",
+                    f"nodes={len(gd_rz.nodes)}, edges={len(gd_rz.edges)}",
+                    time.monotonic() - t0,
+                )
+            else:
+                rep.record(sec4c, f"Rizin CFG (agf json @ 0x{rz_target:04X})", "WARN", str(cfg_res.get("error", ""))[:200], time.monotonic() - t0)
+
+            # 5) Импорт в AnalysisDB (слой imported), приоритет user > imported, bundle и Undo
+            if rz_analysis_res.get("success"):
+                t0 = time.monotonic()
+                rz_db = AnalysisDB.from_dict(sa_db.to_dict())
+                _, target_ah = normalize_address(rz_target)
+                rz_db.set_function_name(target_ah, "user_locked_name", layer="user") if target_ah in rz_db.functions else None
+                imp_rep = apply_rizin_analysis(rz_db, rz_analysis_res, layer="imported")
+                user_kept = (target_ah not in rz_db.functions) or (
+                    rz_db.resolve_function_name(target_ah)["name"] == "user_locked_name"
+                    or imp_rep.functions_renamed == 0
+                )
+                bundle = build_decompiled_bundle(rz_analysis_res, db=rz_db)
+                can_u = rz_db.can_undo
+                if can_u:
+                    rz_db.undo()
+                rz_cg = build_call_graph(rz_db)
+                rep.record(
+                    sec4c,
+                    "Импорт Rizin в AnalysisDB (imported) + user-guard + Undo",
+                    "PASS" if user_kept else "FAIL",
+                    f"reg={imp_rep.functions_registered}, xrefs={imp_rep.xrefs_added}, pdg={imp_rep.decompiled_count}, bundle={len(bundle)} Б, cg_nodes={len(rz_cg.nodes)}, undo={can_u}",
+                    time.monotonic() - t0,
+                )
+
+            # 6) Опциональный мультиархитектурный smoke (ARM Thumb + PowerPC BE)
+            if args.rizin_multiarch and rz_info.get("has_ghidra"):
+                arm_b = board_dir / "smoke_arm_thumb.bin"
+                arm_b.write_bytes(b"\x00" * 0x100 + bytes.fromhex("03 30 70 47"))
+                da = rz.decompile_function(arm_b, 0x08000100, mcu_type="stm32f103c8")
+                rep.record(
+                    sec4c,
+                    "Мультиархитектура: ARM Thumb (stm32f103c8)",
+                    "PASS" if (da.get("success") and "+ 3" in str(da.get("code", ""))) else "FAIL",
+                    str(da.get("error") or "OK (+ 3)")[:140],
+                )
+                ppc_b = board_dir / "smoke_ppc_be.bin"
+                ppc_b.write_bytes(b"\x00" * 0x100 + bytes.fromhex("38 63 00 03 4e 80 00 20"))
+                dp = rz.decompile_function(ppc_b, 0x0100, mcu_type="mpc5554_ecu")
+                rep.record(
+                    sec4c,
+                    "Мультиархитектура: PowerPC BE (mpc5554_ecu, -E big)",
+                    "PASS" if (dp.get("success") and "+ 3" in str(dp.get("code", ""))) else "FAIL",
+                    str(dp.get("error") or "OK (+ 3)")[:140],
+                )
+
+    # ------------------------------------------------------------------
+    # 4d. Графы (Call Graph + CFG из ASM + окрестность + DOT)
+    # ------------------------------------------------------------------
+    sec4d = f"[{label}] 4d. Графы (Call Graph / CFG) и импорт/Diff"
+    rep.section(sec4d)
+
+    t0 = time.monotonic()
+    try:
+        cg = build_call_graph(sa_db, sa_asm[:120_000], hide_isolated=False)
+        any_nid = next(iter(cg.nodes), "")
+        sub_cg = filter_call_graph_neighborhood(cg, any_nid, depth=2) if any_nid else cg
+        cfg_asm = build_cfg_from_asm(sa_asm[:120_000], first_fn.address_hex, db=sa_db)
+        g_ok = (len(cg.nodes) >= 1) and ("digraph" in cg.to_dot()) and ("digraph" in cfg_asm.to_dot())
+        rep.record(
+            sec4d,
+            "Call Graph + окрестность + CFG из ASM + DOT",
+            "PASS" if g_ok else "FAIL",
+            f"cg={len(cg.nodes)} узл./{len(cg.edges)} рёб., sub={len(sub_cg.nodes)}, cfg_asm={len(cfg_asm.nodes)} узл./{len(cfg_asm.edges)} рёб.",
+            time.monotonic() - t0,
+        )
+    except Exception as exc:
+        rep.record(sec4d, "Call Graph + CFG из ASM", "FAIL", str(exc)[:220], time.monotonic() - t0)
+
+    # Импорт внешних символов (.sym), описаний (ATDF/SVD) и Firmware Diff
+    t0 = time.monotonic()
+    try:
+        sym_file = board_dir / "smoke.sym"
+        sym_file.write_text(f"{first_fn.address:08x} T board_entry_sym\n00800100 B g_state\n", encoding="utf-8")
+        sym_fmt, syms = import_symbols_file(sym_file, mcu_type=mcu)
+        sym_db = AnalysisDB.from_dict(sa_db.to_dict())
+        apply_imported_symbols(sym_db, syms, source_name="smoke.sym")
+        if sym_db.can_undo:
+            sym_db.undo()
+
+        atdf_dd = parse_atdf(
+            b'<avr-tools-device-file><devices><device name="ATmega328P"/></devices>'
+            b'<modules><module name="PORT"><register-group name="PORTB">'
+            b'<register name="PORTB" offset="0x25" size="1"/></register-group></module></modules>'
+            b'</avr-tools-device-file>',
+            source_path="smoke.atdf",
+        )
+        svd_dd = parse_svd(
+            b'<device><name>STM32_SMOKE</name><peripherals><peripheral><name>GPIOA</name>'
+            b'<baseAddress>0x40010800</baseAddress><registers><register><name>ODR</name>'
+            b'<addressOffset>0x0C</addressOffset><size>32</size></register></registers>'
+            b'</peripheral></peripherals></device>',
+            source_path="smoke.svd",
+        )
+        mut_diff_hex = board_dir / "mutated_1byte.hex"
+        if not mut_diff_hex.is_file():
+            ih_md, _ = load_intel_hex(saved_fw)
+            ih_md[first_addr] = (int(ih_md[first_addr]) ^ 0x01) & 0xFF
+            ih_md.write_hex_file(str(mut_diff_hex))
+        fd_res = diff_firmware_files(saved_fw, mut_diff_hex)
+        dd_res = diff_disasm_functions(sa_asm[:12000], sa_asm[:12000])
+        sim_val = float(fd_res.similarity_pct()) if callable(getattr(fd_res, "similarity_pct", None)) else float(getattr(fd_res, "similarity_pct", 0.0))
+        ie_ok = (
+            len(syms) >= 1
+            and bool(atdf_dd.name)
+            and bool(svd_dd.name)
+            and sim_val < 100.0
+            and dd_res is not None
+        )
+        rep.record(
+            sec4d,
+            "Импорт символов (.sym) + ATDF/SVD + Firmware Diff",
+            "PASS" if ie_ok else "FAIL",
+            f"sym({sym_fmt})={len(syms)}, atdf={atdf_dd.name}, svd={svd_dd.name}, diff_sim={sim_val:.3f}%",
+            time.monotonic() - t0,
+        )
+    except Exception as exc:
+        rep.record(sec4d, "Импорт символов + ATDF/SVD + Firmware Diff", "FAIL", str(exc)[:220], time.monotonic() - t0)
 
     # ------------------------------------------------------------------
     # 5. Компиляция C++ (avr-g++) и проверка безопасности / бутлоадера
@@ -962,20 +1411,70 @@ def run_board_suite(
             "запись отклонена до запуска avrdude" if blk.get("overlaps_bootloader") else str(blk.get("error", "")),
         )
 
+    # Проверка синтаксиса C++ (check_syntax: OK + ошибка) и outline-навигации
+    t0 = time.monotonic()
+    outline = extract_cpp_outline(blink_cpp)
+    if compiler.check_tools():
+        syn_ok_res = compiler.check_syntax(blink_cpp, mcu_type=mcu, f_cpu=f_cpu)
+        syn_bad_res = compiler.check_syntax("int main() {\n    undeclared_var_xyz = 1;\n}\n", mcu_type=mcu, f_cpu=f_cpu)
+        bad_diags = syn_bad_res.get("diagnostics") or []
+        syn_pass = bool(syn_ok_res.get("success")) and (not syn_bad_res.get("success")) and any(d.get("line") == 2 for d in bad_diags)
+        rep.record(
+            sec5,
+            "Верификация синтаксиса C++ (check_syntax OK/ERR)",
+            "PASS" if syn_pass else "FAIL",
+            f"ok={syn_ok_res.get('success')}, bad_detected={not syn_bad_res.get('success')} (строка 2), outline={len(outline)}",
+            time.monotonic() - t0,
+        )
+    else:
+        rep.record(sec5, "Верификация синтаксиса C++ (check_syntax)", "SKIP", "avr-g++ не найден")
+
+    # Бинарная сверка собранного C++ образа против оригинала с платы
+    cpp_ver_pct = 0.0
+    if blink_built and blink_hex.is_file():
+        t0 = time.monotonic()
+        bv_cpp = BinaryVerifier.compare_files(saved_fw, blink_hex)
+        cpp_ver_pct = float(bv_cpp.get("match_percent_bits", 0.0))
+        rep.record(
+            sec5,
+            "Верификация C++ образа против дампа (BinaryVerifier)",
+            "PASS" if "match_percent_bits" in bv_cpp else "FAIL",
+            f"совпадение={cpp_ver_pct:.2f}% (ожидаемо <100% для тестового Blink), exact={bv_cpp.get('is_exact_match')}",
+            time.monotonic() - t0,
+        )
+
+    # Проверка логики поведенческого верификатора I/O (даже без simavr)
+    t0 = time.monotonic()
+    bv_eng = BehavioralVerifier(EmulatorEngine(toolchain=tc))
+    r_a = ExecutionResult(success=True, uart_output=b"OK\r\n", gpio_trace=[(10, 0x25, 0x20)], cycles_executed=100)
+    r_b = ExecutionResult(success=True, uart_output=b"OK\r\n", gpio_trace=[(10, 0x25, 0x20)], cycles_executed=100)
+    r_c = ExecutionResult(success=True, uart_output=b"ERR\r\n", gpio_trace=[(10, 0x25, 0x00)], cycles_executed=100)
+    r_m = ExecutionResult(success=False, is_mock=True, error_message="no simavr")
+    cmp_eq = bv_eng.compare_executions(r_a, r_b)
+    cmp_neq = bv_eng.compare_executions(r_a, r_c)
+    cmp_mk = bv_eng.compare_executions(r_m, r_m)
+    io_logic_ok = bool(cmp_eq.get("equivalent")) and (not cmp_neq.get("equivalent")) and bool(cmp_mk.get("inconclusive"))
+    rep.record(
+        sec5,
+        "Верификатор I/O (UART+GPIO сравнение + mock-guard)",
+        "PASS" if io_logic_ok else "FAIL",
+        f"eq={cmp_eq.get('match_percentage')}%, diff={cmp_neq.get('match_percentage')}%, mock_inconclusive={cmp_mk.get('inconclusive')}",
+        time.monotonic() - t0,
+    )
+
     # Проверка simavr (если есть)
     if tc.simavr is not None and tc.simavr.is_file() and blink_built:
         t0 = time.monotonic()
-        verifier = BehavioralVerifier(EmulatorEngine(toolchain=tc))
-        v_res = verifier.verify_io_equivalence(saved_fw, blink_hex, mcu_type=mcu)
+        v_res = bv_eng.verify_io_equivalence(saved_fw, blink_hex, mcu_type=mcu)
         rep.record(
             sec5,
-            "Поведенческий верификатор (simavr)",
+            "Поведенческий верификатор (живой simavr)",
             "PASS" if not v_res.get("is_mock") else "WARN",
             f"match={v_res.get('match_percent')}% ({v_res.get('reason', 'OK')})",
             time.monotonic() - t0,
         )
     else:
-        rep.record(sec5, "Поведенческий верификатор (simavr)", "SKIP", "simavr не установлен")
+        rep.record(sec5, "Поведенческий верификатор (живой simavr)", "SKIP", "simavr не установлен")
 
     # ------------------------------------------------------------------
     # 6. Внутренний AI-агент (на реальных данных, мок LLM; --live-ai опц.)
@@ -1136,6 +1635,106 @@ def run_board_suite(
                     time.monotonic() - t0,
                 )
 
+        # Проверяем, что SerialClient полностью освободил COM-порт и avrdude снова видит плату
+        if not touch_1200:
+            time.sleep(0.4)
+            t0 = time.monotonic()
+            rel_res = hw.read_mcu_security_and_fuses(
+                port=port, mcu_type=mcu, programmer=programmer, baudrate=baudrate,
+                include_fuses=False, resolved_port=resolved_port,
+            )
+            rep.record(
+                sec8,
+                "Освобождение COM-порта после SerialClient (для avrdude)",
+                "PASS" if rel_res.get("success") else "WARN",
+                "avrdude снова подключился" if rel_res.get("success") else str(rel_res.get("error", ""))[:180],
+                time.monotonic() - t0,
+            )
+
+        # 8c. Опциональная отправка реального ping-пакета (только по явному флагу!)
+        if args.serial_ping or args.serial_ping_hex:
+            p_baud = validate_baudrate(args.serial_baud)
+            t0 = time.monotonic()
+            pc = SerialClient()
+            ok_p, err_p = pc.open_port(SerialConfig(port=port, baudrate=p_baud, timeout=0.1))
+            if ok_p:
+                rx_p = bytearray()
+                pc.data_received.connect(lambda b, buf=rx_p: buf.extend(b))
+                time.sleep(1.8)  # ждём завершения авто-сброса Arduino после DTR
+                sent_ok = pc.send_hex(args.serial_ping_hex) if args.serial_ping_hex else pc.send_text(str(args.serial_ping))
+                time.sleep(0.6)
+                qapp.processEvents()
+                pc.close_port()
+                rep.record(
+                    sec8,
+                    f"Живой UART ping @ {p_baud} бод",
+                    "PASS" if sent_ok else "FAIL",
+                    f"отправлено={'HEX ' + args.serial_ping_hex if args.serial_ping_hex else repr(args.serial_ping)}, "
+                    f"принято {len(rx_p)} Б (HEX: {bytes(rx_p[:32]).hex(' ').upper() or '—'})",
+                    time.monotonic() - t0,
+                )
+            else:
+                rep.record(sec8, f"Живой UART ping @ {p_baud} бод", "FAIL", str(err_p)[:180], time.monotonic() - t0)
+
+    # 8b. SerialDockWidget: HEX вывод, текстовый вывод, ввод текста и HEX (и отклонение битого HEX)
+    if qapp is not None:
+        t0 = time.monotonic()
+        try:
+            from gui.widgets.serial_dock import SerialDockWidget
+
+            sd = SerialDockWidget(theme_name="dark")
+            sent_bytes_log: list[bytes] = []
+            sent_text_log: list[str] = []
+
+            class _FakeSerial:
+                is_connected = True
+                def send_bytes(self, payload: bytes) -> bool:
+                    sent_bytes_log.append(bytes(payload))
+                    return True
+                def send_text(self, text: str) -> bool:
+                    sent_text_log.append(str(text))
+                    return True
+                def close_port(self) -> None:
+                    pass
+
+            sd.serial_client = _FakeSerial()  # type: ignore[assignment]
+            # Текстовый вывод
+            sd.hex_view_chk.setChecked(False)
+            sd._on_data_received(b"READY_OK\r\n")
+            txt_rx_ok = "READY_OK" in sd.terminal_view.toPlainText()
+            # HEX вывод
+            sd.clear_terminal()
+            sd.hex_view_chk.setChecked(True)
+            sd._on_data_received(b"\xAA\x55\x01\xFF")
+            hex_rx_ok = "AA 55 01 FF" in sd.terminal_view.toPlainText()
+            # Ввод текста
+            sd.hex_send_chk.setChecked(False)
+            sd.send_input.setText("STATUS")
+            sd.send_data()
+            txt_tx_ok = sent_text_log == ["STATUS"] and "[TX] STATUS" in sd.terminal_view.toPlainText()
+            # Ввод HEX (с 0x, запятыми и пробелами)
+            sd.hex_send_chk.setChecked(True)
+            sd.send_input.setText("AA BB, 0x01 FF")
+            sd.send_data()
+            hex_tx_ok = sent_bytes_log == [b"\xaa\xbb\x01\xff"] and "[TX HEX] AA BB 01 FF" in sd.terminal_view.toPlainText()
+            # Некорректный HEX не должен отправляться
+            sd.send_input.setText("ZZ 1")
+            sd.send_data()
+            bad_hex_ok = len(sent_bytes_log) == 1 and "Некорректный HEX" in sd.terminal_view.toPlainText()
+            sd.close()
+            sd.deleteLater()
+            qapp.processEvents()
+            sd_ok = txt_rx_ok and hex_rx_ok and txt_tx_ok and hex_tx_ok and bad_hex_ok
+            rep.record(
+                sec8,
+                "SerialDock: HEX/Text вывод, ввод текста/HEX, фильтр битого HEX",
+                "PASS" if sd_ok else "FAIL",
+                f"rx_txt={txt_rx_ok}, rx_hex={hex_rx_ok}, tx_txt={txt_tx_ok}, tx_hex={hex_tx_ok}, bad_blocked={bad_hex_ok}",
+                time.monotonic() - t0,
+            )
+        except Exception as exc:
+            rep.record(sec8, "SerialDock: HEX/Text вывод и ввод", "FAIL", str(exc)[:220], time.monotonic() - t0)
+
     # ------------------------------------------------------------------
     # 9. GUI smoke-тест (offscreen) на реальных данных проекта
     # ------------------------------------------------------------------
@@ -1152,23 +1751,95 @@ def run_board_suite(
             config.settings = dict(orig_cfg_data)
             config.update({"language": "ru", "theme": "dark"})
 
+            from PySide6.QtWidgets import QMessageBox
+
             from gui.main_window import MainWindow
             from gui.widgets.dump_mcu_dialog import DumpMcuDialog
             from gui.widgets.flash_mcu_dialog import FlashMcuDialog
+            from gui.widgets.settings_dialog import SettingsDialog
 
             win = MainWindow(toolchain=tc, workspace_dir=ws_dir)
             with patch("gui.main_window.QFileDialog.getExistingDirectory", return_value=str(proj_dir)):
                 win.action_open_project()
 
+            # Подгружаем в GUI результаты статического анализа (функции, находки, Xrefs, сводку)
+            gui_db = AnalysisDB.from_dict(sa_db.to_dict())
+            if not gui_db.list_findings():
+                gui_db.add_finding(first_fn.address_hex, "LOW", "smoke_check", "Контрольная проверка списка находок аудита", layer="auto")
+            if not gui_db.list_resolved_symbols():
+                gui_db.set_function_name(first_fn.address_hex, "smoke_entry", layer="auto")
+            if not gui_db.xrefs:
+                gui_db.set_xrefs({first_fn.address_hex: [{"from": first_fn.address_hex, "type": "CALL", "kind": "CALL", "mnemonic": "rcall", "line": 1}]})
+            win.analysis_db = gui_db
+            win._refresh_analysis_views()
+            win.ai_dock.set_v1_status(True, 100.0, fw_sha)
+            win.ai_dock.set_v2_status(False, cpp_ver_pct, is_mock=(tc.simavr is None), inconclusive=(tc.simavr is None), reason="smoke")
+            win.ai_dock.set_notes(sa_summary or f"Сводка анализа {label}")
+            qapp.processEvents()
+
+            # Левые вкладки: 0=ASM (GNU), 1=Строки, 2=Hex/энтропия, 3=Граф
+            win.left_tabs.setCurrentIndex(0)
+            asm_has_txt = bool(win.asm_editor.toPlainText().strip())
             win.chk_overlay.setChecked(True)
             qapp.processEvents()
             win.chk_overlay.setChecked(False)
-            win.hex_entropy_widget.goto_address(first_addr)
+            win.asm_find_bar.open_bar(replace=False)
+            win.asm_find_bar.hide()
+
             win.left_tabs.setCurrentIndex(1)
+            strings_rows = win.strings_widget.tree.topLevelItemCount()
+            win.strings_widget.search_input.setText("__no_such_string_xyz__")
+            qapp.processEvents()
+            strings_filtered = win.strings_widget.tree.topLevelItemCount() == 0
+            win.strings_widget.search_input.clear()
+
             win.left_tabs.setCurrentIndex(2)
+            win.hex_entropy_widget.goto_address(first_addr)
+            qapp.processEvents()
+            hex_has_txt = bool(win.hex_entropy_widget.hex_view.toPlainText().strip())
+
             win.left_tabs.setCurrentIndex(3)
+            win.graph_widget.chk_hide_iso.setChecked(False)
+            win.graph_widget.cmb_mode.setCurrentIndex(0)
+            qapp.processEvents()
+            cg_items = len(win.graph_widget.scene.items())
+            win.graph_widget.show_function_cfg(first_fn.address_hex)
+            qapp.processEvents()
+
+            # Правые вкладки ai_dock: 0=Аудит, 1=AI-агент, 2=Символы, 3=Xrefs
+            win.ai_dock.tabs.setCurrentIndex(0)
+            bugs_cnt = win.ai_dock.bugs_list.count()
+            notes_ok = bool(win.ai_dock.ai_notes.toPlainText().strip())
+            v1_ok = "100" in win.ai_dock.v1_status.text() or "exact" in win.ai_dock.v1_status.text().lower() or "✓" in win.ai_dock.v1_status.text()
+
+            win.ai_dock.tabs.setCurrentIndex(1)
             win.ai_dock.tabs.setCurrentIndex(2)
+            sym_cnt = win.ai_dock.symbols_tree.topLevelItemCount()
+            win.ai_dock.sym_search_input.setText("__no_such_sym_xyz__")
+            qapp.processEvents()
+            sym_filtered = win.ai_dock.symbols_tree.topLevelItemCount() == 0
+            win.ai_dock.sym_search_input.clear()
+
             win.ai_dock.tabs.setCurrentIndex(3)
+            win.ai_dock.focus_xref_target(first_fn.address_hex)
+            win.ai_dock.xrefs_panel.clear_filter()
+            xrefs_cnt = win.ai_dock.xrefs_panel.tree.topLevelItemCount()
+
+            # Проверяем обработчики Rizin / rz-ghidra в MainWindow (если есть результат)
+            rz_gui_note = "skip"
+            rz_gui_ok = True
+            with patch.object(QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok), \
+                 patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Ok):
+                if rz_analysis_res.get("success"):
+                    win._on_worker_finished({"type": "rizin_import", "result": rz_analysis_res, "include_decompile": True})
+                    qapp.processEvents()
+                    rz_gui_note = "import=ok"
+                if rz_decomp_res.get("success") and (rz_decomp_res.get("code") or "").strip():
+                    win._on_worker_finished({"type": "rizin_decompile", "result": rz_decomp_res})
+                    qapp.processEvents()
+                    rz_gui_ok = "Rizin + rz-ghidra" in win.cpp_editor.toPlainText()
+                    rz_gui_note += f", pdg={'ok' if rz_gui_ok else 'fail'}"
+
             win.action_open_git_window()
             qapp.processEvents()
             win.git_window.hide()
@@ -1189,27 +1860,48 @@ def run_board_suite(
             fd_ok = fd.get_params()["mcu_type"] == mcu and (not blink_built or "✓" in fd.safety_label.text())
             fd.close()
 
-            win_ok = (
-                win.current_mcu == mcu
-                and win.current_f_cpu == f_cpu
-                and win.binary_inspector is not None
-                and win.left_tabs.count() == 4
-                and win.ai_dock.tabs.count() == 4
-                and win.git_window is not None
-                and dd_ok
-                and fd_ok
-            )
-            strings_rows = win.strings_widget.tree.topLevelItemCount()
+            st_dlg = SettingsDialog(win)
+            st_ok = st_dlg.isWindow()
+            st_dlg.close()
+
+            win_checks = {
+                "mcu": win.current_mcu == mcu,
+                "f_cpu": win.current_f_cpu == f_cpu,
+                "inspector": win.binary_inspector is not None,
+                "left_tabs": win.left_tabs.count() == 4,
+                "ai_tabs": win.ai_dock.tabs.count() == 4,
+                "asm": asm_has_txt,
+                "str_filter": strings_filtered,
+                "hex": hex_has_txt,
+                "graph": cg_items > 0,
+                "bugs": bugs_cnt >= 1,
+                "notes": notes_ok,
+                "v1": v1_ok,
+                "sym": sym_cnt >= 1,
+                "sym_filter": sym_filtered,
+                "xrefs": xrefs_cnt >= 1,
+                "rz_gui": rz_gui_ok,
+                "git": win.git_window is not None,
+                "dd": dd_ok,
+                "fd": fd_ok,
+                "settings": st_ok,
+            }
+            win_ok = all(win_checks.values())
+            failed_keys = [k for k, v in win_checks.items() if not v]
             win.close()
             win.deleteLater()
             dd.deleteLater()
             fd.deleteLater()
+            st_dlg.deleteLater()
             qapp.processEvents()
+            detail_gui = f"str={strings_rows}, sym={sym_cnt}, xrefs={xrefs_cnt}, bugs={bugs_cnt}, graph_items={cg_items}, rz_gui=({rz_gui_note})"
+            if failed_keys:
+                detail_gui += f" | FAILED={failed_keys}"
             rep.record(
                 sec9,
-                "MainWindow + Strings/Hex/Git + Dump/Flash диалоги + темы/язык",
+                "MainWindow: ASM/Строки/Hex/Граф + Аудит/Сводка/Символы/Xrefs + Rizin + диалоги",
                 "PASS" if win_ok else "FAIL",
-                f"strings_rows={strings_rows}",
+                detail_gui,
                 time.monotonic() - t0,
             )
         except Exception as exc:
@@ -1224,8 +1916,24 @@ def run_board_suite(
     sec10 = f"[{label}] 10. Запись Flash и откат оригинала"
     rep.section(sec10)
 
+    use_dash_d = is_bootloader_programmer(programmer)
     if not args.allow_flash:
         rep.record(sec10, "Прошивка и откат", "SKIP", "режим read-only (добавьте --allow-flash для теста записи)")
+    elif isp_read_protected:
+        rep.record(
+            sec10,
+            "Прошивка и откат (заблокировано защитой)",
+            "FAIL",
+            "МК защищён от чтения (lock-биты)! Запись заблокирована, чтобы не уничтожить невосстанавливаемую прошивку.",
+        )
+    elif (not use_dash_d) and (not args.allow_isp_erase):
+        rep.record(
+            sec10,
+            "Прошивка и откат (заблокировано для ISP/UPDI)",
+            "WARN",
+            f"программатор '{programmer}' выполняет chip erase (стирает бутлоадер и EEPROM при EESAVE=1). "
+            "Добавьте --allow-isp-erase только если уверены и имеете полный бэкап.",
+        )
     elif not blink_built:
         rep.record(sec10, "Прошивка и откат", "FAIL", "Blink не скомпилирован — нечего безопасно записывать")
     else:
@@ -1259,7 +1967,7 @@ def run_board_suite(
                     programmer=programmer,
                     baudrate=baudrate,
                     verify=True,
-                    disable_auto_erase=bool(preset.get("disable_auto_erase", True)),
+                    disable_auto_erase=use_dash_d,
                     bootloader_size=bl_size,
                     allow_bootloader_overwrite=False,
                     resolved_port=resolved_port,
@@ -1299,14 +2007,14 @@ def run_board_suite(
                     t0 = time.monotonic()
                     rest_res = hw.flash_firmware(
                         port=port,
-                        firmware_path=orig_app_hex,
+                        firmware_path=orig_app_hex if use_dash_d else saved_fw,
                         mcu_type=mcu,
                         programmer=programmer,
                         baudrate=baudrate,
                         verify=True,
-                        disable_auto_erase=bool(preset.get("disable_auto_erase", True)),
+                        disable_auto_erase=use_dash_d,
                         bootloader_size=bl_size,
-                        allow_bootloader_overwrite=False,
+                        allow_bootloader_overwrite=(not use_dash_d),
                         resolved_port=resolved_port,
                     )
                     dt = time.monotonic() - t0
@@ -1357,13 +2065,17 @@ def run_board_suite(
                             rep.record(sec10, "Сверка восстановленной прошивки", "WARN", str(rr.get("error", ""))[:200], time.monotonic() - t0)
                     else:
                         rep.record(sec10, "Откат исходной прошивки", "FAIL", str(rest_res.get("error", ""))[:260], dt)
+                        conf_arg = f' -C "{hw.avrdude_conf}"' if hw.avrdude_conf else ""
+                        baud_arg = "" if is_usb_programmer(programmer) else f" -b {baudrate}"
+                        dash_d_arg = " -D" if use_dash_d else ""
+                        restore_file = orig_app_hex if use_dash_d else saved_fw
                         print(_c(
                             f"\n  !!! ВНИМАНИЕ: НЕ УДАЛОСЬ АВТОМАТИЧЕСКИ ВОССТАНОВИТЬ ПРОШИВКУ {label} !!!\n"
                             f"  Ваш оригинал (Read-Only): {saved_fw}\n"
-                            f"  Образ для ручного отката: {orig_app_hex}\n"
+                            f"  Образ для ручного отката: {restore_file}\n"
                             f"  Команда avrdude:\n"
-                            f'    "{hw.avrdude_path}" -p {prof["avrdude_part"]} -c {programmer} '
-                            f'-P {resolved_port} -b {baudrate} -D -U "flash:w:{orig_app_hex}:i"\n',
+                            f'    "{hw.avrdude_path}"{conf_arg} -p {prof["avrdude_part"]} -c {programmer} '
+                            f'-P {resolved_port}{baud_arg}{dash_d_arg} -U "flash:w:{restore_file}:i"\n',
                             "31;1",
                         ))
 
@@ -1533,33 +2245,125 @@ def _run_with_mock_hardware(rep: TestReporter, targets: list[dict[str, Any]], wo
         ih.write_hex_file(str(out_hex))
         return {"success": True, "hex_path": str(out_hex)}
 
+    def fake_check_syntax(_self: Any, cpp_code: str, **_kw: Any) -> dict[str, Any]:
+        if "undeclared_var_xyz" in cpp_code:
+            return {
+                "success": False,
+                "error": "error: 'undeclared_var_xyz' was not declared",
+                "diagnostics": [{"line": 2, "col": 5, "severity": "error", "message": "undeclared"}],
+            }
+        return {"success": True, "diagnostics": []}
+
+    # Mock Rizin 0.9.1 + rz-ghidra для проверки секции 4c и GUI-колбэков в --mock
+    mock_rz_root = work_root / "_mock_rizin"
+    mock_sleigh = mock_rz_root / "lib" / "rizin" / "plugins" / "rz_ghidra_sleigh"
+    mock_sleigh.mkdir(parents=True, exist_ok=True)
+    (mock_sleigh / "avr8.sla").write_bytes(b"")
+    (mock_rz_root / "lib" / "rizin" / "plugins" / "core_ghidra.so").write_bytes(b"")
+    mock_rz_exe = mock_rz_root / ("rizin.cmd" if sys.platform == "win32" else "rizin")
+    mock_rz_exe.write_text("# mock rizin\n", encoding="utf-8")
+    if sys.platform != "win32":
+        mock_rz_exe.chmod(0o755)
+    orig_rizin_arg = args.rizin
+    if not orig_rizin_arg:
+        args.rizin = str(mock_rz_exe)
+
+    def fake_rizin_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        a = [str(x) for x in cmd[1:]]
+        if "-v" in a:
+            return subprocess.CompletedProcess(cmd, 0, "rizin 0.9.1 (mock) @ x86-64\n", "")
+        c_str = a[a.index("-c") + 1] if "-c" in a and a.index("-c") + 1 < len(a) else ""
+        if c_str.strip() == "Lc":
+            return subprocess.CompletedProcess(cmd, 0, "ghidra: Ghidra decompiler (mock)\n", "")
+        arch = a[a.index("-a") + 1] if "-a" in a and a.index("-a") + 1 < len(a) else "avr"
+        out_lines: list[str] = []
+        err_lines: list[str] = []
+        seek = 0
+        for part in [x.strip() for x in c_str.split(";") if x.strip()]:
+            if part.startswith("echo "):
+                out_lines.append(part[5:].strip())
+            elif part.startswith("s "):
+                seek = int(part[2:].strip(), 0)
+            elif part == "aflj":
+                out_lines.append(json.dumps([
+                    {"offset": 0x0, "name": "fcn.00000000", "size": 4, "minbound": 0, "maxbound": 4, "callrefs": [{"from": 0, "to": 0x100, "type": "CALL"}]},
+                    {"offset": 0x100, "name": "fcn.00000100", "size": 10, "minbound": 0x100, "maxbound": 0x10A, "codexrefs": [{"from": 0, "to": 0x100, "type": "CALL"}]},
+                ]))
+            elif part == "axlj":
+                out_lines.append(json.dumps([{"from": 0x0, "to": 0x100, "type": "CALL"}]))
+            elif part.startswith("afvlj @ "):
+                out_lines.append("{}")
+            elif part.startswith(("pDj ", "pdj ")):
+                out_lines.append(json.dumps([
+                    {"offset": 0, "bytes": "7fd0", "disasm": "rcall 0x100", "type": "call", "jump": 0x100},
+                    {"offset": 0x100, "bytes": "8d5f", "disasm": "subi r24, 0xfd", "type": "sub"},
+                    {"offset": 0x102, "bytes": "0895", "disasm": "ret", "type": "ret"},
+                ]))
+            elif part.startswith("agf json"):
+                out_lines.append(json.dumps({"nodes": [
+                    {"id": 0, "offset": 0x100, "out_nodes": [1], "body": "  ; CALL XREF\nfcn.00000100();\nsubi r24, 0xfd\n"},
+                    {"id": 1, "offset": 0x102, "out_nodes": [], "body": "ret\n"},
+                ]}))
+            elif part == "pdg" or part.startswith("pdg @ "):
+                env = kw.get("env") or {}
+                addr = int(part.split("@", 1)[1].strip(), 0) if "@" in part else seek
+                if not env.get("SLEIGHHOME"):
+                    err_lines.append("Ghidra Decompiler Error: missing SLEIGHHOME")
+                elif arch == "avr" and addr < 0x100:
+                    err_lines.append("Ghidra Decompiler Error: No function in Scope")
+                else:
+                    out_lines.append("uint8_t fcn_00000100(uint8_t r24) {\n    return r24 + 3;\n}")
+        return subprocess.CompletedProcess(cmd, 0, "\n".join(out_lines) + "\n", "\n".join(err_lines) + ("\n" if err_lines else ""))
+
+    real_subproc_run = subprocess.run
+
+    def fake_dispatch_run(cmd: list[str], **kw: Any) -> Any:
+        exe = str(cmd[0]) if cmd else ""
+        exe_low = Path(exe).name.lower()
+        if Path(exe).name == mock_rz_exe.name or "_mock_rizin" in exe:
+            return fake_rizin_run(cmd, **kw)
+        if "avrdude" in exe_low or any("avrdude" in str(x).lower() for x in cmd[:1]):
+            return fake_hw_run(cmd, **kw)
+        return real_subproc_run(cmd, **kw)
+
     with patch.object(ToolchainFinder, "find_all_tools", return_value=fake_tc), \
          patch.object(HardwareManager, "list_serial_ports", return_value=[
              {"port": "COM99", "description": "USB-SERIAL CH340", "hwid": "USB", "is_arduino": True},
              {"port": "COM98", "description": "Arduino Mega 2560", "hwid": "USB", "is_arduino": True},
          ]), \
-         patch("core.hardware_manager.subprocess.run", side_effect=fake_hw_run), \
+         patch("subprocess.run", side_effect=fake_dispatch_run), \
          patch.object(AVRBackend, "round_trip_verify", fake_round_trip), \
          patch.object(AVRBackend, "verify_asm_file", fake_verify_asm), \
-         patch.object(CppCompiler, "compile_cpp", fake_compile):
-        tc, qapp = check_environment(rep, args.toolchain_dir)
-        all_ok = True
-        for t in targets:
-            ok = run_board_suite(
+         patch.object(CppCompiler, "compile_cpp", fake_compile), \
+         patch.object(CppCompiler, "check_syntax", fake_check_syntax):
+        try:
+            tc, qapp = check_environment(
                 rep,
-                label=t["label"],
-                board_kind=t["kind"],
-                port=t["port"],
-                preset_id=t["preset"],
-                explicit_baud=args.baud,
-                explicit_prog=args.programmer,
-                tc=tc,
-                work_root=work_root,
-                qapp=qapp,
-                args=args,
+                args.toolchain_dir,
+                custom_rizin_path=args.rizin,
+                require_rizin=args.require_rizin,
+                no_rizin=args.no_rizin,
+                run_audit=args.run_audit,
             )
-            all_ok = all_ok and ok
-        return 0 if (all_ok and rep.counts()["FAIL"] == 0) else 1
+            all_ok = True
+            for t in targets:
+                ok = run_board_suite(
+                    rep,
+                    label=t["label"],
+                    board_kind=t["kind"],
+                    port=t["port"],
+                    preset_id=t["preset"],
+                    explicit_baud=args.baud,
+                    explicit_prog=args.programmer,
+                    tc=tc,
+                    work_root=work_root,
+                    qapp=qapp,
+                    args=args,
+                )
+                all_ok = all_ok and ok
+            return 0 if (all_ok and rep.counts()["FAIL"] == 0) else 1
+        finally:
+            args.rizin = orig_rizin_arg
 
 
 # ---------------------------------------------------------------------------
@@ -1583,7 +2387,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--baud", type=int, help="Переопределить скорость baudrate (300..1000000)")
     p.add_argument("--programmer", help="Переопределить программатор avrdude (напр. usbasp, stk500v1)")
     p.add_argument("--toolchain-dir", help="Папка bin с avr-gcc / avrdude (если не найдены автоматически)")
+    p.add_argument("--rizin", help="Явный путь к rizin.exe / rizin (иначе автопоиск / настройки)")
+    p.add_argument("--require-rizin", action="store_true", help="Считать отсутствие Rizin / rz-ghidra ошибкой (FAIL)")
+    p.add_argument("--no-rizin", action="store_true", help="Пропустить проверки Rizin и rz-ghidra")
+    p.add_argument("--rizin-multiarch", action="store_true", help="Добавить smoke-декомпиляцию ARM Thumb и PowerPC BE")
+    p.add_argument("--double-read", action="store_true", help="Считать Flash дважды и сверить SHA-256 (стабильность кабеля)")
     p.add_argument("--allow-flash", action="store_true", help="Разрешить запись тестового Blink + автоматический откат оригинала")
+    p.add_argument("--allow-isp-erase", action="store_true", help="Разрешить --allow-flash через ISP/UPDI (chip erase стирает бутлоадер/EEPROM!)")
+    p.add_argument("--serial-ping", metavar="TEXT", help="Отправить текстовую строку в UART после открытия порта и показать ответ")
+    p.add_argument("--serial-ping-hex", metavar="HEX", help="Отправить HEX-байты в UART (напр. 'AA 55') и показать ответ")
+    p.add_argument("--serial-baud", type=int, default=115200, help="Скорость для --serial-ping (по умолчанию 115200)")
+    p.add_argument("--run-audit", action="store_true", help="Запустить внутренний аудит безопасности IDE (tests/test_full_audit.py)")
     p.add_argument("--no-eeprom", action="store_true", help="Пропустить чтение EEPROM")
     p.add_argument("--no-gui", action="store_true", help="Пропустить offscreen GUI smoke-тест")
     p.add_argument("--live-ai", action="store_true", help="Сделать 1 реальный read-only запрос к настроенному AI")
@@ -1647,7 +2461,14 @@ def main() -> int:
         if args.mock:
             exit_code = _run_with_mock_hardware(rep, targets, work_root, args)
         else:
-            tc, qapp = check_environment(rep, args.toolchain_dir)
+            tc, qapp = check_environment(
+                rep,
+                args.toolchain_dir,
+                custom_rizin_path=args.rizin,
+                require_rizin=args.require_rizin,
+                no_rizin=args.no_rizin,
+                run_audit=args.run_audit,
+            )
             all_ok = True
             for t in targets:
                 if t.get("pause"):

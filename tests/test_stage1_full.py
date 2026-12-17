@@ -89,6 +89,17 @@ class TestStage1Core(unittest.TestCase):
         self.assertFalse(res_ff["is_valid"])
         self.assertIn("0xFF", res_ff["reason"])
 
+        # Вариант Г: Залоченный AVR по ISP (паттерн 00 00 01 01 02 02 ... 7F 7F)
+        from intelhex import IntelHex
+        lock_pat_hex = proj_dir / "lock_pattern.hex"
+        ih_lp = IntelHex()
+        for a in range(256):
+            ih_lp[a] = (a // 2) & 0xFF
+        ih_lp.write_hex_file(str(lock_pat_hex))
+        res_lp = self.hw._validate_dump(lock_pat_hex)
+        self.assertFalse(res_lp["is_valid"])
+        self.assertTrue(res_lp.get("is_lock_pattern"))
+
     # 4. ТЕСТ: Эмуляция взаимодействия с avrdude с учетом путей Windows
     @patch("subprocess.run")
     def test_avrdude_hardware_handling(self, mock_subprocess):
