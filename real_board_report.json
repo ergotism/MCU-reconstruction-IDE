@@ -1,0 +1,927 @@
+{
+  "metadata": {
+    "started_at": "2026-12-17T03:27:33",
+    "python": "3.14.4",
+    "platform": "Windows-10-10.0.19045-SP0",
+    "repo_root": "D:\\prog\\MCU reconstruction IDE\\MCU-reconstruction-IDE",
+    "mode": "mock",
+    "targets": [
+      "Arduino Nano (MOCK) (COM99)",
+      "Arduino Mega 2560 (MOCK) (COM98)"
+    ],
+    "finished_at": "2026-12-17T03:27:41",
+    "elapsed_s": 7.77
+  },
+  "summary": {
+    "PASS": 103,
+    "FAIL": 0,
+    "WARN": 1,
+    "SKIP": 9
+  },
+  "checks": [
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "Версия Python",
+      "status": "PASS",
+      "detail": "3.14.4 (рек. >= 3.10)",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "Пакет intelhex",
+      "status": "PASS",
+      "detail": "установлен",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "Пакет serial",
+      "status": "PASS",
+      "detail": "установлен",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "Пакет pydantic",
+      "status": "PASS",
+      "detail": "установлен",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "Пакет PySide6",
+      "status": "PASS",
+      "detail": "установлен",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "Пакет litellm",
+      "status": "PASS",
+      "detail": "установлен",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "Пакет capstone",
+      "status": "WARN",
+      "detail": "НЕ установлен (опционально)",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "Git CLI",
+      "status": "PASS",
+      "detail": "git version 2.56.1.windows.2",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "avr-gcc",
+      "status": "PASS",
+      "detail": "C:\\Users\\User\\AppData\\Local\\Temp\\mcu_mock_verify_mnchz7oe\\_mock_bin\\avr-gcc",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "avr-g++",
+      "status": "PASS",
+      "detail": "C:\\Users\\User\\AppData\\Local\\Temp\\mcu_mock_verify_mnchz7oe\\_mock_bin\\avr-g++",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "avr-as",
+      "status": "PASS",
+      "detail": "C:\\Users\\User\\AppData\\Local\\Temp\\mcu_mock_verify_mnchz7oe\\_mock_bin\\avr-as",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "avr-objdump",
+      "status": "PASS",
+      "detail": "C:\\Users\\User\\AppData\\Local\\Temp\\mcu_mock_verify_mnchz7oe\\_mock_bin\\avr-objdump",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "avr-objcopy",
+      "status": "PASS",
+      "detail": "C:\\Users\\User\\AppData\\Local\\Temp\\mcu_mock_verify_mnchz7oe\\_mock_bin\\avr-objcopy",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "avrdude",
+      "status": "PASS",
+      "detail": "avrdude (mock) 7.3",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "avrdude.conf",
+      "status": "PASS",
+      "detail": "C:\\Users\\User\\AppData\\Local\\Temp\\mcu_mock_verify_mnchz7oe\\_mock_bin\\avrdude.conf",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "simavr",
+      "status": "SKIP",
+      "detail": "НЕ НАЙДЕН",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "Диапазон baudrate 300..1 000 000",
+      "status": "PASS",
+      "detail": "19 значений (300..1000000)",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "Профили MCU и пресеты Arduino",
+      "status": "PASS",
+      "detail": "9 AVR профилей, 19 пресетов плат",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "Rizin CLI",
+      "status": "PASS",
+      "detail": "rizin 0.9.1 (mock) @ x86-64 | C:\\Users\\User\\AppData\\Local\\Temp\\mcu_mock_verify_mnchz7oe\\_mock_rizin\\rizin.cmd",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "Плагин rz-ghidra + SLEIGHHOME",
+      "status": "PASS",
+      "detail": "has_ghidra=True, sleigh=C:\\Users\\User\\AppData\\Local\\Temp\\mcu_mock_verify_mnchz7oe\\_mock_rizin\\lib\\rizin\\plugins\\rz_ghidra_sleigh (*avr*: 1)",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "Пути с пробелами и защита от ':' (avrdude -U)",
+      "status": "PASS",
+      "detail": "spaces_ok=True, colon_blocked=True",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "Аудит безопасности IDE (test_full_audit.py)",
+      "status": "PASS",
+      "detail": "PASS: 14 | WARN: 0 | FAIL: 0 | VULN: 0 | SKIP: 0",
+      "duration_s": 3.948,
+      "extra": {}
+    },
+    {
+      "section": "0. Окружение и тулчейн",
+      "name": "COM-порты системы",
+      "status": "PASS",
+      "detail": "найдено 2: COM99 (USB-SERIAL CH340), COM98 (Arduino Mega 2560)",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 1. Связь с платой и дамп",
+      "name": "Конфигурация платы",
+      "status": "PASS",
+      "detail": "Arduino Nano (ATmega328P, Old Bootloader) | mcu=atmega328p, F_CPU=16 MHz, prog=arduino, baud=57600, bootloader=2048 B",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 1. Связь с платой и дамп",
+      "name": "Чтение Lock и Fuse-битов",
+      "status": "PASS",
+      "detail": "lock=0x0 (READOUT PROTECTION ACTIVE (Flash read/verify locked)); lfuse=0xFF, hfuse=0xFF, efuse=0xFF | прим.: бутлоадер вернул 0x00 (норма для Optiboot/Wiring)",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 1. Связь с платой и дамп",
+      "name": "Дамп Flash (dump_flash)",
+      "status": "PASS",
+      "detail": "110 Б (значимых !=0xFF: 110 Б, сегментов: 4, файл 337 Б)",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 1. Связь с платой и дамп",
+      "name": "Двойное чтение Flash (стабильность линии)",
+      "status": "PASS",
+      "detail": "SHA-256 совпал (72d665c805289ae4...)",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 1. Связь с платой и дамп",
+      "name": "Дамп EEPROM (dump_eeprom)",
+      "status": "PASS",
+      "detail": "занято 4 / 64 Б",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 2. Проект и Read-Only бэкап",
+      "name": "Сохранение оригинала в backup/",
+      "status": "PASS",
+      "detail": "original_raw_flash_dump.hex, SHA-256=72d665c805289ae4...",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 2. Проект и Read-Only бэкап",
+      "name": "OS Read-Only защита",
+      "status": "PASS",
+      "detail": "перезапись заблокирована ОС",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 2. Проект и Read-Only бэкап",
+      "name": "Запрет повторной перезаписи оригинала",
+      "status": "PASS",
+      "detail": "",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 2. Проект и Read-Only бэкап",
+      "name": "Сохранение EEPROM в backup/",
+      "status": "PASS",
+      "detail": "original_eeprom.hex, SHA-256=b64064829672541c...",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 2. Проект и Read-Only бэкап",
+      "name": "Переоткрытие проекта (project.json)",
+      "status": "PASS",
+      "detail": "board_id=nano_old, f_cpu=16000000",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 3. BinaryInspector (Strings / Hex / Энтропия)",
+      "name": "Чтение байт и Hex-дамп",
+      "status": "PASS",
+      "detail": "всего 110 Б, первые u16le=['0x940c', '0x34', '0x940c', '0x51']",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 3. BinaryInspector (Strings / Hex / Энтропия)",
+      "name": "Извлечение строк (ASCII/UTF-16)",
+      "status": "PASS",
+      "detail": "найдено 1 | примеры: 'MOCK_FW_V1.0'",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 3. BinaryInspector (Strings / Hex / Энтропия)",
+      "name": "Карта энтропии Шеннона",
+      "status": "PASS",
+      "detail": "блоков=4 (по 256 Б), avg=1.923, max=2.084, пусто=0.0%",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 4. Дизассемблирование и Bit-Exact Round-Trip",
+      "name": "Round-Trip (disasm -> as -> ld -> verify)",
+      "status": "PASS",
+      "detail": "совпадение=100.0000% (exact=True), ASM=6 строк, функций=1, векторов=1",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 4. Дизассемблирование и Bit-Exact Round-Trip",
+      "name": "Пересборка ASM после правки комментария",
+      "status": "PASS",
+      "detail": "100% bit-exact сохранён",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 4. Дизассемблирование и Bit-Exact Round-Trip",
+      "name": "AnalysisDB (слои, overlay, promote, undo/redo, JSON)",
+      "status": "PASS",
+      "detail": "функций в БД: 1",
+      "duration_s": 0.004,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 4. Дизассемблирование и Bit-Exact Round-Trip",
+      "name": "4b. Статический автоанализ (без AI) + C-скелет + сводка",
+      "status": "PASS",
+      "detail": "SFR=0 (масок=0), ф-ций=0, сиг=0, прото=0, switch=0, struct=0, PROGMEM=0, Xrefs=0, находок=0, скелет=552 Б",
+      "duration_s": 0.003,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 4. Дизассемблирование и Bit-Exact Round-Trip",
+      "name": "Верификатор: детект 1-байтового отличия + поиск/экспорт ASM",
+      "status": "PASS",
+      "detail": "match=99.8864%, sym_line=None",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 4. Дизассемблирование и Bit-Exact Round-Trip",
+      "name": "Аудит уязвимостей и багов (реальный дамп + ISR-тест)",
+      "status": "PASS",
+      "detail": "на плате=0, контрольный тест=2 (isr_nesting, isr_race)",
+      "duration_s": 0.002,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 4c. Rizin и rz-ghidra (декомпиляция и анализ)",
+      "name": "RizinBackend.disassemble (реальный дамп)",
+      "status": "PASS",
+      "detail": "инструкций=1, функций=2",
+      "duration_s": 0.003,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 4c. Rizin и rz-ghidra (декомпиляция и анализ)",
+      "name": "RizinBackend.analyze_firmware (aflj/axlj/afvlj/pdg)",
+      "status": "PASS",
+      "detail": "funcs=8, vars=2, xrefs=4, pdg=1",
+      "duration_s": 0.003,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 4c. Rizin и rz-ghidra (декомпиляция и анализ)",
+      "name": "rz-ghidra decompile_function @ 0x0100",
+      "status": "PASS",
+      "detail": "57 симв. | uint8_t fcn_00000100(uint8_t r24) {",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 4c. Rizin и rz-ghidra (декомпиляция и анализ)",
+      "name": "rz-ghidra: диагностика адреса в таблице векторов (0x0008)",
+      "status": "PASS",
+      "detail": "Ghidra Decompiler Error: No function in Scope — адрес попадает в таблицу векторов прерываний (0x0000–0x00FF), где Sleigh резервирует системные метки. Выберите а",
+      "duration_s": 0.002,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 4c. Rizin и rz-ghidra (декомпиляция и анализ)",
+      "name": "Rizin CFG (agf json @ 0x0100)",
+      "status": "PASS",
+      "detail": "nodes=2, edges=1",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 4c. Rizin и rz-ghidra (декомпиляция и анализ)",
+      "name": "Импорт Rizin в AnalysisDB (imported) + user-guard + Undo",
+      "status": "PASS",
+      "detail": "reg=2, xrefs=1, pdg=1, bundle=146 Б, cg_nodes=1, undo=True",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 4c. Rizin и rz-ghidra (декомпиляция и анализ)",
+      "name": "Мультиархитектура: ARM Thumb (stm32f103c8)",
+      "status": "PASS",
+      "detail": "OK (+ 3)",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 4c. Rizin и rz-ghidra (декомпиляция и анализ)",
+      "name": "Мультиархитектура: PowerPC BE (mpc5554_ecu, -E big)",
+      "status": "PASS",
+      "detail": "OK (+ 3)",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 4d. Графы (Call Graph / CFG) и импорт/Diff",
+      "name": "Call Graph + окрестность + CFG из ASM + DOT",
+      "status": "PASS",
+      "detail": "cg=1 узл./0 рёб., sub=1, cfg_asm=0 узл./0 рёб.",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 4d. Графы (Call Graph / CFG) и импорт/Diff",
+      "name": "Импорт символов (.sym) + ATDF/SVD + Firmware Diff",
+      "status": "PASS",
+      "detail": "sym(sym)=2, atdf=ATmega328P, svd=STM32_SMOKE, diff_sim=99.090%",
+      "duration_s": 0.003,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 5. Компиляция C++ и защита бутлоадера",
+      "name": "Защита check_cpp_safety (опасные директивы)",
+      "status": "PASS",
+      "detail": "заблокировано 3/3",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 5. Компиляция C++ и защита бутлоадера",
+      "name": "Компиляция C++ Blink (-mmcu=atmega328p -DF_CPU=16000000UL)",
+      "status": "PASS",
+      "detail": "собрано 64 Б (reconstructed.hex)",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 5. Компиляция C++ и защита бутлоадера",
+      "name": "Проверка бутлоадера на Blink (должна пройти)",
+      "status": "PASS",
+      "detail": "used=64 / app_limit=30720",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 5. Компиляция C++ и защита бутлоадера",
+      "name": "Блокировка перезаписи бутлоадера",
+      "status": "PASS",
+      "detail": "запись отклонена до запуска avrdude",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 5. Компиляция C++ и защита бутлоадера",
+      "name": "Верификация синтаксиса C++ (check_syntax OK/ERR)",
+      "status": "PASS",
+      "detail": "ok=True, bad_detected=True (строка 2), outline=1",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 5. Компиляция C++ и защита бутлоадера",
+      "name": "Верификация C++ образа против дампа (BinaryVerifier)",
+      "status": "PASS",
+      "detail": "совпадение=44.32% (ожидаемо <100% для тестового Blink), exact=False",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 5. Компиляция C++ и защита бутлоадера",
+      "name": "Верификатор I/O (UART+GPIO сравнение + mock-guard)",
+      "status": "PASS",
+      "detail": "eq=100.0%, diff=0.0%, mock_inconclusive=True",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 5. Компиляция C++ и защита бутлоадера",
+      "name": "Поведенческий верификатор (живой simavr)",
+      "status": "SKIP",
+      "detail": "simavr не установлен",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 6. Внутренний AI-агент и AIOrchestrator",
+      "name": "FirmwareAgent (list_strings, read_bytes, память, review/apply)",
+      "status": "PASS",
+      "detail": "tool_calls=4, proposed=1, history=4",
+      "duration_s": 0.013,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 6. Внутренний AI-агент и AIOrchestrator",
+      "name": "AIOrchestrator AVR guidelines",
+      "status": "PASS",
+      "detail": "<avr/io.h> активен для AVR",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 6. Внутренний AI-агент и AIOrchestrator",
+      "name": "Живой AI-запрос",
+      "status": "SKIP",
+      "detail": "включается флагом --live-ai",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 7. Git-трекинг проекта",
+      "name": "Git init / backup guard / commit / diff / restore",
+      "status": "PASS",
+      "detail": "коммитов=2, backup_исключён=True, откат=True",
+      "duration_s": 1.184,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 8. Serial-терминал (UART)",
+      "name": "Открытие/закрытие COM-порта",
+      "status": "SKIP",
+      "detail": "режим --mock",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 8. Serial-терминал (UART)",
+      "name": "SerialDock: HEX/Text вывод, ввод текста/HEX, фильтр битого HEX",
+      "status": "PASS",
+      "detail": "rx_txt=True, rx_hex=True, tx_txt=True, tx_hex=True, bad_blocked=True",
+      "duration_s": 0.034,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 9. GUI (offscreen) на реальном проекте",
+      "name": "MainWindow: ASM/Строки/Hex/Граф + Аудит/Сводка/Символы/Xrefs + Rizin + диалоги",
+      "status": "PASS",
+      "detail": "str=1, sym=1, xrefs=1, bugs=1, graph_items=3, rz_gui=(import=ok, pdg=ok)",
+      "duration_s": 0.538,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Nano (MOCK)] 10. Запись Flash и откат оригинала",
+      "name": "Прошивка и откат",
+      "status": "SKIP",
+      "detail": "режим read-only (добавьте --allow-flash для теста записи)",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 1. Связь с платой и дамп",
+      "name": "Конфигурация платы",
+      "status": "PASS",
+      "detail": "Arduino Mega 2560 | mcu=atmega2560, F_CPU=16 MHz, prog=wiring, baud=115200, bootloader=8192 B",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 1. Связь с платой и дамп",
+      "name": "Чтение Lock и Fuse-битов",
+      "status": "PASS",
+      "detail": "lock=0x0 (READOUT PROTECTION ACTIVE (Flash read/verify locked)); lfuse=0xFF, hfuse=0xFF, efuse=0xFF | прим.: бутлоадер вернул 0x00 (норма для Optiboot/Wiring)",
+      "duration_s": 0.002,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 1. Связь с платой и дамп",
+      "name": "Дамп Flash (dump_flash)",
+      "status": "PASS",
+      "detail": "110 Б (значимых !=0xFF: 110 Б, сегментов: 4, файл 371 Б)",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 1. Связь с платой и дамп",
+      "name": "Двойное чтение Flash (стабильность линии)",
+      "status": "PASS",
+      "detail": "SHA-256 совпал (4c92af4c94bbadb9...)",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 1. Связь с платой и дамп",
+      "name": "Дамп EEPROM (dump_eeprom)",
+      "status": "PASS",
+      "detail": "занято 4 / 64 Б",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 2. Проект и Read-Only бэкап",
+      "name": "Сохранение оригинала в backup/",
+      "status": "PASS",
+      "detail": "original_raw_flash_dump.hex, SHA-256=4c92af4c94bbadb9...",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 2. Проект и Read-Only бэкап",
+      "name": "OS Read-Only защита",
+      "status": "PASS",
+      "detail": "перезапись заблокирована ОС",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 2. Проект и Read-Only бэкап",
+      "name": "Запрет повторной перезаписи оригинала",
+      "status": "PASS",
+      "detail": "",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 2. Проект и Read-Only бэкап",
+      "name": "Сохранение EEPROM в backup/",
+      "status": "PASS",
+      "detail": "original_eeprom.hex, SHA-256=b64064829672541c...",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 2. Проект и Read-Only бэкап",
+      "name": "Переоткрытие проекта (project.json)",
+      "status": "PASS",
+      "detail": "board_id=mega_2560, f_cpu=16000000",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 3. BinaryInspector (Strings / Hex / Энтропия)",
+      "name": "Чтение байт и Hex-дамп",
+      "status": "PASS",
+      "detail": "всего 110 Б, первые u16le=['0x940c', '0x34', '0x940c', '0x51']",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 3. BinaryInspector (Strings / Hex / Энтропия)",
+      "name": "Извлечение строк (ASCII/UTF-16)",
+      "status": "PASS",
+      "detail": "найдено 1 | примеры: 'MOCK_FW_V1.0'",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 3. BinaryInspector (Strings / Hex / Энтропия)",
+      "name": "Карта энтропии Шеннона",
+      "status": "PASS",
+      "detail": "блоков=4 (по 256 Б), avg=1.923, max=2.084, пусто=0.0%",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 4. Дизассемблирование и Bit-Exact Round-Trip",
+      "name": "Round-Trip (disasm -> as -> ld -> verify)",
+      "status": "PASS",
+      "detail": "совпадение=100.0000% (exact=True), ASM=6 строк, функций=1, векторов=1",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 4. Дизассемблирование и Bit-Exact Round-Trip",
+      "name": "Пересборка ASM после правки комментария",
+      "status": "PASS",
+      "detail": "100% bit-exact сохранён",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 4. Дизассемблирование и Bit-Exact Round-Trip",
+      "name": "AnalysisDB (слои, overlay, promote, undo/redo, JSON)",
+      "status": "PASS",
+      "detail": "функций в БД: 1",
+      "duration_s": 0.002,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 4. Дизассемблирование и Bit-Exact Round-Trip",
+      "name": "4b. Статический автоанализ (без AI) + C-скелет + сводка",
+      "status": "PASS",
+      "detail": "SFR=0 (масок=0), ф-ций=0, сиг=0, прото=0, switch=0, struct=0, PROGMEM=0, Xrefs=0, находок=0, скелет=541 Б",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 4. Дизассемблирование и Bit-Exact Round-Trip",
+      "name": "Верификатор: детект 1-байтового отличия + поиск/экспорт ASM",
+      "status": "PASS",
+      "detail": "match=99.8864%, sym_line=None",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 4. Дизассемблирование и Bit-Exact Round-Trip",
+      "name": "Аудит уязвимостей и багов (реальный дамп + ISR-тест)",
+      "status": "PASS",
+      "detail": "на плате=0, контрольный тест=2 (isr_nesting, isr_race)",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 4c. Rizin и rz-ghidra (декомпиляция и анализ)",
+      "name": "RizinBackend.disassemble (реальный дамп)",
+      "status": "PASS",
+      "detail": "инструкций=1, функций=2",
+      "duration_s": 0.002,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 4c. Rizin и rz-ghidra (декомпиляция и анализ)",
+      "name": "RizinBackend.analyze_firmware (aflj/axlj/afvlj/pdg)",
+      "status": "PASS",
+      "detail": "funcs=8, vars=2, xrefs=4, pdg=1",
+      "duration_s": 0.003,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 4c. Rizin и rz-ghidra (декомпиляция и анализ)",
+      "name": "rz-ghidra decompile_function @ 0x0100",
+      "status": "PASS",
+      "detail": "57 симв. | uint8_t fcn_00000100(uint8_t r24) {",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 4c. Rizin и rz-ghidra (декомпиляция и анализ)",
+      "name": "rz-ghidra: диагностика адреса в таблице векторов (0x0008)",
+      "status": "PASS",
+      "detail": "Ghidra Decompiler Error: No function in Scope — адрес попадает в таблицу векторов прерываний (0x0000–0x00FF), где Sleigh резервирует системные метки. Выберите а",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 4c. Rizin и rz-ghidra (декомпиляция и анализ)",
+      "name": "Rizin CFG (agf json @ 0x0100)",
+      "status": "PASS",
+      "detail": "nodes=2, edges=1",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 4c. Rizin и rz-ghidra (декомпиляция и анализ)",
+      "name": "Импорт Rizin в AnalysisDB (imported) + user-guard + Undo",
+      "status": "PASS",
+      "detail": "reg=2, xrefs=1, pdg=1, bundle=146 Б, cg_nodes=1, undo=True",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 4c. Rizin и rz-ghidra (декомпиляция и анализ)",
+      "name": "Мультиархитектура: ARM Thumb (stm32f103c8)",
+      "status": "PASS",
+      "detail": "OK (+ 3)",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 4c. Rizin и rz-ghidra (декомпиляция и анализ)",
+      "name": "Мультиархитектура: PowerPC BE (mpc5554_ecu, -E big)",
+      "status": "PASS",
+      "detail": "OK (+ 3)",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 4d. Графы (Call Graph / CFG) и импорт/Diff",
+      "name": "Call Graph + окрестность + CFG из ASM + DOT",
+      "status": "PASS",
+      "detail": "cg=1 узл./0 рёб., sub=1, cfg_asm=0 узл./0 рёб.",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 4d. Графы (Call Graph / CFG) и импорт/Diff",
+      "name": "Импорт символов (.sym) + ATDF/SVD + Firmware Diff",
+      "status": "PASS",
+      "detail": "sym(sym)=2, atdf=ATmega328P, svd=STM32_SMOKE, diff_sim=99.090%",
+      "duration_s": 0.001,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 5. Компиляция C++ и защита бутлоадера",
+      "name": "Защита check_cpp_safety (опасные директивы)",
+      "status": "PASS",
+      "detail": "заблокировано 3/3",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 5. Компиляция C++ и защита бутлоадера",
+      "name": "Компиляция C++ Blink (-mmcu=atmega2560 -DF_CPU=16000000UL)",
+      "status": "PASS",
+      "detail": "собрано 64 Б (reconstructed.hex)",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 5. Компиляция C++ и защита бутлоадера",
+      "name": "Проверка бутлоадера на Blink (должна пройти)",
+      "status": "PASS",
+      "detail": "used=64 / app_limit=253952",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 5. Компиляция C++ и защита бутлоадера",
+      "name": "Блокировка перезаписи бутлоадера",
+      "status": "PASS",
+      "detail": "запись отклонена до запуска avrdude",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 5. Компиляция C++ и защита бутлоадера",
+      "name": "Верификация синтаксиса C++ (check_syntax OK/ERR)",
+      "status": "PASS",
+      "detail": "ok=True, bad_detected=True (строка 2), outline=1",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 5. Компиляция C++ и защита бутлоадера",
+      "name": "Верификация C++ образа против дампа (BinaryVerifier)",
+      "status": "PASS",
+      "detail": "совпадение=44.32% (ожидаемо <100% для тестового Blink), exact=False",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 5. Компиляция C++ и защита бутлоадера",
+      "name": "Верификатор I/O (UART+GPIO сравнение + mock-guard)",
+      "status": "PASS",
+      "detail": "eq=100.0%, diff=0.0%, mock_inconclusive=True",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 5. Компиляция C++ и защита бутлоадера",
+      "name": "Поведенческий верификатор (живой simavr)",
+      "status": "SKIP",
+      "detail": "simavr не установлен",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 6. Внутренний AI-агент и AIOrchestrator",
+      "name": "FirmwareAgent (list_strings, read_bytes, память, review/apply)",
+      "status": "PASS",
+      "detail": "tool_calls=4, proposed=1, history=4",
+      "duration_s": 0.007,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 6. Внутренний AI-агент и AIOrchestrator",
+      "name": "AIOrchestrator AVR guidelines",
+      "status": "PASS",
+      "detail": "<avr/io.h> активен для AVR",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 6. Внутренний AI-агент и AIOrchestrator",
+      "name": "Живой AI-запрос",
+      "status": "SKIP",
+      "detail": "включается флагом --live-ai",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 7. Git-трекинг проекта",
+      "name": "Git init / backup guard / commit / diff / restore",
+      "status": "PASS",
+      "detail": "коммитов=2, backup_исключён=True, откат=True",
+      "duration_s": 1.07,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 8. Serial-терминал (UART)",
+      "name": "Открытие/закрытие COM-порта",
+      "status": "SKIP",
+      "detail": "режим --mock",
+      "duration_s": 0.0,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 8. Serial-терминал (UART)",
+      "name": "SerialDock: HEX/Text вывод, ввод текста/HEX, фильтр битого HEX",
+      "status": "PASS",
+      "detail": "rx_txt=True, rx_hex=True, tx_txt=True, tx_hex=True, bad_blocked=True",
+      "duration_s": 0.004,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 9. GUI (offscreen) на реальном проекте",
+      "name": "MainWindow: ASM/Строки/Hex/Граф + Аудит/Сводка/Символы/Xrefs + Rizin + диалоги",
+      "status": "PASS",
+      "detail": "str=1, sym=1, xrefs=1, bugs=1, graph_items=3, rz_gui=(import=ok, pdg=ok)",
+      "duration_s": 0.497,
+      "extra": {}
+    },
+    {
+      "section": "[Arduino Mega 2560 (MOCK)] 10. Запись Flash и откат оригинала",
+      "name": "Прошивка и откат",
+      "status": "SKIP",
+      "detail": "режим read-only (добавьте --allow-flash для теста записи)",
+      "duration_s": 0.0,
+      "extra": {}
+    }
+  ]
+}

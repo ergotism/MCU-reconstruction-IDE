@@ -1,0 +1,150 @@
+==============================================================================
+MCU RECONSTRUCTION IDE — ОТЧЁТ ПРОВЕРКИ НА РЕАЛЬНЫХ ПЛАТАХ ARDUINO
+Начало:    2026-12-17T03:27:33
+Окончание: 2026-12-17T03:27:41 (7.77 с)
+Система:   Windows-10-10.0.19045-SP0 | Python 3.14.4
+Режим:     mock
+==============================================================================
+
+## 0. Окружение и тулчейн
+  [PASS] Версия Python — 3.14.4 (рек. >= 3.10)
+  [PASS] Пакет intelhex — установлен
+  [PASS] Пакет serial — установлен
+  [PASS] Пакет pydantic — установлен
+  [PASS] Пакет PySide6 — установлен
+  [PASS] Пакет litellm — установлен
+  [WARN] Пакет capstone — НЕ установлен (опционально)
+  [PASS] Git CLI — git version 2.56.1.windows.2
+  [PASS] avr-gcc — C:\Users\User\AppData\Local\Temp\mcu_mock_verify_mnchz7oe\_mock_bin\avr-gcc
+  [PASS] avr-g++ — C:\Users\User\AppData\Local\Temp\mcu_mock_verify_mnchz7oe\_mock_bin\avr-g++
+  [PASS] avr-as — C:\Users\User\AppData\Local\Temp\mcu_mock_verify_mnchz7oe\_mock_bin\avr-as
+  [PASS] avr-objdump — C:\Users\User\AppData\Local\Temp\mcu_mock_verify_mnchz7oe\_mock_bin\avr-objdump
+  [PASS] avr-objcopy — C:\Users\User\AppData\Local\Temp\mcu_mock_verify_mnchz7oe\_mock_bin\avr-objcopy
+  [PASS] avrdude — avrdude (mock) 7.3
+  [PASS] avrdude.conf — C:\Users\User\AppData\Local\Temp\mcu_mock_verify_mnchz7oe\_mock_bin\avrdude.conf
+  [SKIP] simavr — НЕ НАЙДЕН
+  [PASS] Диапазон baudrate 300..1 000 000 — 19 значений (300..1000000)
+  [PASS] Профили MCU и пресеты Arduino — 9 AVR профилей, 19 пресетов плат
+  [PASS] Rizin CLI — rizin 0.9.1 (mock) @ x86-64 | C:\Users\User\AppData\Local\Temp\mcu_mock_verify_mnchz7oe\_mock_rizin\rizin.cmd
+  [PASS] Плагин rz-ghidra + SLEIGHHOME — has_ghidra=True, sleigh=C:\Users\User\AppData\Local\Temp\mcu_mock_verify_mnchz7oe\_mock_rizin\lib\rizin\plugins\rz_ghidra_sleigh (*avr*: 1)
+  [PASS] Пути с пробелами и защита от ':' (avrdude -U) — spaces_ok=True, colon_blocked=True
+  [PASS] Аудит безопасности IDE (test_full_audit.py) (3.95s) — PASS: 14 | WARN: 0 | FAIL: 0 | VULN: 0 | SKIP: 0
+  [PASS] COM-порты системы — найдено 2: COM99 (USB-SERIAL CH340), COM98 (Arduino Mega 2560)
+## [Arduino Nano (MOCK)] 1. Связь с платой и дамп
+  [PASS] Конфигурация платы — Arduino Nano (ATmega328P, Old Bootloader) | mcu=atmega328p, F_CPU=16 MHz, prog=arduino, baud=57600, bootloader=2048 B
+  [PASS] Чтение Lock и Fuse-битов — lock=0x0 (READOUT PROTECTION ACTIVE (Flash read/verify locked)); lfuse=0xFF, hfuse=0xFF, efuse=0xFF | прим.: бутлоадер вернул 0x00 (норма для Optiboot/Wiring)
+  [PASS] Дамп Flash (dump_flash) — 110 Б (значимых !=0xFF: 110 Б, сегментов: 4, файл 337 Б)
+  [PASS] Двойное чтение Flash (стабильность линии) — SHA-256 совпал (72d665c805289ae4...)
+  [PASS] Дамп EEPROM (dump_eeprom) — занято 4 / 64 Б
+## [Arduino Nano (MOCK)] 2. Проект и Read-Only бэкап
+  [PASS] Сохранение оригинала в backup/ — original_raw_flash_dump.hex, SHA-256=72d665c805289ae4...
+  [PASS] OS Read-Only защита — перезапись заблокирована ОС
+  [PASS] Запрет повторной перезаписи оригинала
+  [PASS] Сохранение EEPROM в backup/ — original_eeprom.hex, SHA-256=b64064829672541c...
+  [PASS] Переоткрытие проекта (project.json) — board_id=nano_old, f_cpu=16000000
+## [Arduino Nano (MOCK)] 3. BinaryInspector (Strings / Hex / Энтропия)
+  [PASS] Чтение байт и Hex-дамп — всего 110 Б, первые u16le=['0x940c', '0x34', '0x940c', '0x51']
+  [PASS] Извлечение строк (ASCII/UTF-16) — найдено 1 | примеры: 'MOCK_FW_V1.0'
+  [PASS] Карта энтропии Шеннона — блоков=4 (по 256 Б), avg=1.923, max=2.084, пусто=0.0%
+## [Arduino Nano (MOCK)] 4. Дизассемблирование и Bit-Exact Round-Trip
+  [PASS] Round-Trip (disasm -> as -> ld -> verify) — совпадение=100.0000% (exact=True), ASM=6 строк, функций=1, векторов=1
+  [PASS] Пересборка ASM после правки комментария — 100% bit-exact сохранён
+  [PASS] AnalysisDB (слои, overlay, promote, undo/redo, JSON) — функций в БД: 1
+  [PASS] 4b. Статический автоанализ (без AI) + C-скелет + сводка — SFR=0 (масок=0), ф-ций=0, сиг=0, прото=0, switch=0, struct=0, PROGMEM=0, Xrefs=0, находок=0, скелет=552 Б
+  [PASS] Верификатор: детект 1-байтового отличия + поиск/экспорт ASM — match=99.8864%, sym_line=None
+  [PASS] Аудит уязвимостей и багов (реальный дамп + ISR-тест) — на плате=0, контрольный тест=2 (isr_nesting, isr_race)
+## [Arduino Nano (MOCK)] 4c. Rizin и rz-ghidra (декомпиляция и анализ)
+  [PASS] RizinBackend.disassemble (реальный дамп) — инструкций=1, функций=2
+  [PASS] RizinBackend.analyze_firmware (aflj/axlj/afvlj/pdg) — funcs=8, vars=2, xrefs=4, pdg=1
+  [PASS] rz-ghidra decompile_function @ 0x0100 — 57 симв. | uint8_t fcn_00000100(uint8_t r24) {
+  [PASS] rz-ghidra: диагностика адреса в таблице векторов (0x0008) — Ghidra Decompiler Error: No function in Scope — адрес попадает в таблицу векторов прерываний (0x0000–0x00FF), где Sleigh резервирует системные метки. Выберите а
+  [PASS] Rizin CFG (agf json @ 0x0100) — nodes=2, edges=1
+  [PASS] Импорт Rizin в AnalysisDB (imported) + user-guard + Undo — reg=2, xrefs=1, pdg=1, bundle=146 Б, cg_nodes=1, undo=True
+  [PASS] Мультиархитектура: ARM Thumb (stm32f103c8) — OK (+ 3)
+  [PASS] Мультиархитектура: PowerPC BE (mpc5554_ecu, -E big) — OK (+ 3)
+## [Arduino Nano (MOCK)] 4d. Графы (Call Graph / CFG) и импорт/Diff
+  [PASS] Call Graph + окрестность + CFG из ASM + DOT — cg=1 узл./0 рёб., sub=1, cfg_asm=0 узл./0 рёб.
+  [PASS] Импорт символов (.sym) + ATDF/SVD + Firmware Diff — sym(sym)=2, atdf=ATmega328P, svd=STM32_SMOKE, diff_sim=99.090%
+## [Arduino Nano (MOCK)] 5. Компиляция C++ и защита бутлоадера
+  [PASS] Защита check_cpp_safety (опасные директивы) — заблокировано 3/3
+  [PASS] Компиляция C++ Blink (-mmcu=atmega328p -DF_CPU=16000000UL) — собрано 64 Б (reconstructed.hex)
+  [PASS] Проверка бутлоадера на Blink (должна пройти) — used=64 / app_limit=30720
+  [PASS] Блокировка перезаписи бутлоадера — запись отклонена до запуска avrdude
+  [PASS] Верификация синтаксиса C++ (check_syntax OK/ERR) — ok=True, bad_detected=True (строка 2), outline=1
+  [PASS] Верификация C++ образа против дампа (BinaryVerifier) — совпадение=44.32% (ожидаемо <100% для тестового Blink), exact=False
+  [PASS] Верификатор I/O (UART+GPIO сравнение + mock-guard) — eq=100.0%, diff=0.0%, mock_inconclusive=True
+  [SKIP] Поведенческий верификатор (живой simavr) — simavr не установлен
+## [Arduino Nano (MOCK)] 6. Внутренний AI-агент и AIOrchestrator
+  [PASS] FirmwareAgent (list_strings, read_bytes, память, review/apply) — tool_calls=4, proposed=1, history=4
+  [PASS] AIOrchestrator AVR guidelines — <avr/io.h> активен для AVR
+  [SKIP] Живой AI-запрос — включается флагом --live-ai
+## [Arduino Nano (MOCK)] 7. Git-трекинг проекта
+  [PASS] Git init / backup guard / commit / diff / restore (1.18s) — коммитов=2, backup_исключён=True, откат=True
+## [Arduino Nano (MOCK)] 8. Serial-терминал (UART)
+  [SKIP] Открытие/закрытие COM-порта — режим --mock
+  [PASS] SerialDock: HEX/Text вывод, ввод текста/HEX, фильтр битого HEX — rx_txt=True, rx_hex=True, tx_txt=True, tx_hex=True, bad_blocked=True
+## [Arduino Nano (MOCK)] 9. GUI (offscreen) на реальном проекте
+  [PASS] MainWindow: ASM/Строки/Hex/Граф + Аудит/Сводка/Символы/Xrefs + Rizin + диалоги (0.54s) — str=1, sym=1, xrefs=1, bugs=1, graph_items=3, rz_gui=(import=ok, pdg=ok)
+## [Arduino Nano (MOCK)] 10. Запись Flash и откат оригинала
+  [SKIP] Прошивка и откат — режим read-only (добавьте --allow-flash для теста записи)
+## [Arduino Mega 2560 (MOCK)] 1. Связь с платой и дамп
+  [PASS] Конфигурация платы — Arduino Mega 2560 | mcu=atmega2560, F_CPU=16 MHz, prog=wiring, baud=115200, bootloader=8192 B
+  [PASS] Чтение Lock и Fuse-битов — lock=0x0 (READOUT PROTECTION ACTIVE (Flash read/verify locked)); lfuse=0xFF, hfuse=0xFF, efuse=0xFF | прим.: бутлоадер вернул 0x00 (норма для Optiboot/Wiring)
+  [PASS] Дамп Flash (dump_flash) — 110 Б (значимых !=0xFF: 110 Б, сегментов: 4, файл 371 Б)
+  [PASS] Двойное чтение Flash (стабильность линии) — SHA-256 совпал (4c92af4c94bbadb9...)
+  [PASS] Дамп EEPROM (dump_eeprom) — занято 4 / 64 Б
+## [Arduino Mega 2560 (MOCK)] 2. Проект и Read-Only бэкап
+  [PASS] Сохранение оригинала в backup/ — original_raw_flash_dump.hex, SHA-256=4c92af4c94bbadb9...
+  [PASS] OS Read-Only защита — перезапись заблокирована ОС
+  [PASS] Запрет повторной перезаписи оригинала
+  [PASS] Сохранение EEPROM в backup/ — original_eeprom.hex, SHA-256=b64064829672541c...
+  [PASS] Переоткрытие проекта (project.json) — board_id=mega_2560, f_cpu=16000000
+## [Arduino Mega 2560 (MOCK)] 3. BinaryInspector (Strings / Hex / Энтропия)
+  [PASS] Чтение байт и Hex-дамп — всего 110 Б, первые u16le=['0x940c', '0x34', '0x940c', '0x51']
+  [PASS] Извлечение строк (ASCII/UTF-16) — найдено 1 | примеры: 'MOCK_FW_V1.0'
+  [PASS] Карта энтропии Шеннона — блоков=4 (по 256 Б), avg=1.923, max=2.084, пусто=0.0%
+## [Arduino Mega 2560 (MOCK)] 4. Дизассемблирование и Bit-Exact Round-Trip
+  [PASS] Round-Trip (disasm -> as -> ld -> verify) — совпадение=100.0000% (exact=True), ASM=6 строк, функций=1, векторов=1
+  [PASS] Пересборка ASM после правки комментария — 100% bit-exact сохранён
+  [PASS] AnalysisDB (слои, overlay, promote, undo/redo, JSON) — функций в БД: 1
+  [PASS] 4b. Статический автоанализ (без AI) + C-скелет + сводка — SFR=0 (масок=0), ф-ций=0, сиг=0, прото=0, switch=0, struct=0, PROGMEM=0, Xrefs=0, находок=0, скелет=541 Б
+  [PASS] Верификатор: детект 1-байтового отличия + поиск/экспорт ASM — match=99.8864%, sym_line=None
+  [PASS] Аудит уязвимостей и багов (реальный дамп + ISR-тест) — на плате=0, контрольный тест=2 (isr_nesting, isr_race)
+## [Arduino Mega 2560 (MOCK)] 4c. Rizin и rz-ghidra (декомпиляция и анализ)
+  [PASS] RizinBackend.disassemble (реальный дамп) — инструкций=1, функций=2
+  [PASS] RizinBackend.analyze_firmware (aflj/axlj/afvlj/pdg) — funcs=8, vars=2, xrefs=4, pdg=1
+  [PASS] rz-ghidra decompile_function @ 0x0100 — 57 симв. | uint8_t fcn_00000100(uint8_t r24) {
+  [PASS] rz-ghidra: диагностика адреса в таблице векторов (0x0008) — Ghidra Decompiler Error: No function in Scope — адрес попадает в таблицу векторов прерываний (0x0000–0x00FF), где Sleigh резервирует системные метки. Выберите а
+  [PASS] Rizin CFG (agf json @ 0x0100) — nodes=2, edges=1
+  [PASS] Импорт Rizin в AnalysisDB (imported) + user-guard + Undo — reg=2, xrefs=1, pdg=1, bundle=146 Б, cg_nodes=1, undo=True
+  [PASS] Мультиархитектура: ARM Thumb (stm32f103c8) — OK (+ 3)
+  [PASS] Мультиархитектура: PowerPC BE (mpc5554_ecu, -E big) — OK (+ 3)
+## [Arduino Mega 2560 (MOCK)] 4d. Графы (Call Graph / CFG) и импорт/Diff
+  [PASS] Call Graph + окрестность + CFG из ASM + DOT — cg=1 узл./0 рёб., sub=1, cfg_asm=0 узл./0 рёб.
+  [PASS] Импорт символов (.sym) + ATDF/SVD + Firmware Diff — sym(sym)=2, atdf=ATmega328P, svd=STM32_SMOKE, diff_sim=99.090%
+## [Arduino Mega 2560 (MOCK)] 5. Компиляция C++ и защита бутлоадера
+  [PASS] Защита check_cpp_safety (опасные директивы) — заблокировано 3/3
+  [PASS] Компиляция C++ Blink (-mmcu=atmega2560 -DF_CPU=16000000UL) — собрано 64 Б (reconstructed.hex)
+  [PASS] Проверка бутлоадера на Blink (должна пройти) — used=64 / app_limit=253952
+  [PASS] Блокировка перезаписи бутлоадера — запись отклонена до запуска avrdude
+  [PASS] Верификация синтаксиса C++ (check_syntax OK/ERR) — ok=True, bad_detected=True (строка 2), outline=1
+  [PASS] Верификация C++ образа против дампа (BinaryVerifier) — совпадение=44.32% (ожидаемо <100% для тестового Blink), exact=False
+  [PASS] Верификатор I/O (UART+GPIO сравнение + mock-guard) — eq=100.0%, diff=0.0%, mock_inconclusive=True
+  [SKIP] Поведенческий верификатор (живой simavr) — simavr не установлен
+## [Arduino Mega 2560 (MOCK)] 6. Внутренний AI-агент и AIOrchestrator
+  [PASS] FirmwareAgent (list_strings, read_bytes, память, review/apply) — tool_calls=4, proposed=1, history=4
+  [PASS] AIOrchestrator AVR guidelines — <avr/io.h> активен для AVR
+  [SKIP] Живой AI-запрос — включается флагом --live-ai
+## [Arduino Mega 2560 (MOCK)] 7. Git-трекинг проекта
+  [PASS] Git init / backup guard / commit / diff / restore (1.07s) — коммитов=2, backup_исключён=True, откат=True
+## [Arduino Mega 2560 (MOCK)] 8. Serial-терминал (UART)
+  [SKIP] Открытие/закрытие COM-порта — режим --mock
+  [PASS] SerialDock: HEX/Text вывод, ввод текста/HEX, фильтр битого HEX — rx_txt=True, rx_hex=True, tx_txt=True, tx_hex=True, bad_blocked=True
+## [Arduino Mega 2560 (MOCK)] 9. GUI (offscreen) на реальном проекте
+  [PASS] MainWindow: ASM/Строки/Hex/Граф + Аудит/Сводка/Символы/Xrefs + Rizin + диалоги (0.50s) — str=1, sym=1, xrefs=1, bugs=1, graph_items=3, rz_gui=(import=ok, pdg=ok)
+## [Arduino Mega 2560 (MOCK)] 10. Запись Flash и откат оригинала
+  [SKIP] Прошивка и откат — режим read-only (добавьте --allow-flash для теста записи)
+
+==============================================================================
+ИТОГ: PASS=103 | WARN=1 | FAIL=0 | SKIP=9
+==============================================================================
