@@ -7,12 +7,12 @@ its body may return, the return-site. Interrupt-enable state is not inferred.
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, Set
 
 from core.analysis.analysis_db import AnalysisDB
-from core.analysis.avr_hardware_defs import HardwareDefs
+from core.analysis.avr_hardware_defs import HardwareDefs, get_hardware_defs
 from core.analysis.dataflow import (
     analyze_function_dataflow,
     avr_insn_rw,
@@ -153,6 +153,10 @@ class AsmReachabilityReport:
     function_names: Dict[int, str] = field(default_factory=dict)
     resolved_branches: Dict[int, str] = field(default_factory=dict)
     nonreturning_calls: Dict[int, int] = field(default_factory=dict)
+    mnemonic_counts: Dict[str, int] = field(default_factory=dict)
+    peripheral_access_counts: Dict[str, int] = field(default_factory=dict)
+    sram_access_counts: Dict[int, int] = field(default_factory=dict)
+    indirect_memory_accesses: int = 0
     unresolved_transfers: Dict[int, str] = field(default_factory=dict)
     truncated: bool = False
 
@@ -181,13 +185,14 @@ def analyze_asm_reachability(
     """
     report = AsmReachabilityReport()
     db = AnalysisDB(mcu_type=mcu_type, architecture="avr")
+    hardware_defs = get_hardware_defs(mcu_type) or HardwareDefs(mcu_type=mcu_type)
     ctx = AnalysisContext(
         raw_asm=raw_asm or "",
         db=db,
         mcu_type=mcu_type,
         architecture="avr",
         f_cpu=int(f_cpu),
-        hw_defs=HardwareDefs(mcu_type=mcu_type),
+        hw_defs=hardware_defs,
     )
     if raw_asm and raw_asm.strip():
         _parse_asm_into_context(ctx)
@@ -428,4 +433,44 @@ def analyze_asm_reachability(
         address: proof for address, proof in branch_proofs.items()
         if address in report.reachable_addresses
     }
+
+    mnemonic_counts: Counter[str] = Counter()
+    peripheral_counts: Counter[str] = Counter()
+    sram_counts: Counter[int] = Counter()
+    indirect_memory_accesses = 0
+    for address in report.reachable_addresses:
+        item = by_address[address]
+        mnemonic = item.mnemonic.lower()
+        mnemonic_counts[mnemonic] += 1
+        ops = item.operands
+        if mnemonic in {"in", "out", "sbi", "cbi", "sbis", "sbic"} and ops:
+            io_addr = parse_imm(ops[0])
+            if io_addr is not None:
+                info = ctx.hw_defs.lookup_io(io_addr)
+                if info is not None:
+                    if mnemonic in {"in", "sbis", "sbic"}:
+                        access = "read"
+                    elif mnemonic in {"sbi", "cbi"}:
+                        access = "read-modify-write"
+                    else:
+                        access = "write"
+                    peripheral_counts[f"{info.name}:{access}"] += 1
+                else:
+                    peripheral_counts[f"IO[0x{io_addr:02X}]:{mnemonic}"] += 1
+        elif mnemonic in {"lds", "sts"} and len(ops) == 2:
+            data_addr = parse_imm(ops[1] if mnemonic == "lds" else ops[0])
+            if data_addr is not None:
+                info = ctx.hw_defs.lookup_mem(data_addr)
+                if info is not None:
+                    access = "read" if mnemonic == "lds" else "write"
+                    peripheral_counts[f"{info.name}:{access}"] += 1
+                elif ctx.hw_defs.is_sram(data_addr):
+                    sram_counts[data_addr] += 1
+        elif mnemonic in {"ld", "st", "ldd", "std"}:
+            indirect_memory_accesses += 1
+
+    report.mnemonic_counts = dict(sorted(mnemonic_counts.items()))
+    report.peripheral_access_counts = dict(sorted(peripheral_counts.items()))
+    report.sram_access_counts = dict(sorted(sram_counts.items()))
+    report.indirect_memory_accesses = indirect_memory_accesses
     return report

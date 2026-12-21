@@ -1756,6 +1756,31 @@ class MainWindow(QMainWindow):
                 f_cpu=self.current_f_cpu,
             )
             lines.append(f"{root_name} @ 0x{root_addr:04X}: {len(report.reachable_addresses)} инструкций")
+            if report.mnemonic_counts:
+                profile_text = ", ".join(
+                    f"{mnemonic}×{count}"
+                    for mnemonic, count in sorted(
+                        report.mnemonic_counts.items(), key=lambda pair: (-pair[1], pair[0])
+                    )
+                )
+                lines.append(f"  Инвентаризация мнемоник: {profile_text}")
+            if report.peripheral_access_counts:
+                lines.append("  Прямые обращения к регистрам периферии:")
+                lines.extend(
+                    f"    {name}: {count}"
+                    for name, count in sorted(report.peripheral_access_counts.items())
+                )
+            if report.sram_access_counts:
+                sram_text = ", ".join(
+                    f"0x{addr:04X}×{count}"
+                    for addr, count in sorted(report.sram_access_counts.items())
+                )
+                lines.append(f"  Прямые обращения к SRAM: {sram_text}")
+            if report.indirect_memory_accesses:
+                lines.append(
+                    f"  Непрямые обращения через указатели: {report.indirect_memory_accesses} "
+                    "(адреса пока не разрешены этим отчётом)"
+                )
             if report.truncated:
                 lines.append("  ВНИМАНИЕ: анализ остановлен по лимиту; результат неполный.")
             entries = sorted(report.function_names.items())
