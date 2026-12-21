@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 from core.ai.ai_orchestrator import AIOrchestrator
 from core.ai.firmware_agent import FirmwareAgent, apply_proposed_changes
 from core.analysis.analysis_db import AnalysisDB, normalize_address
+from core.analysis.asm_reachability import analyze_asm_reachability
 from core.analysis.avr_hardware_defs import get_hardware_defs
 from core.analysis.binary_inspector import BinaryInspector
 from core.analysis.c_skeleton import generate_c_skeleton, is_analysis_skeleton_source
@@ -489,6 +490,9 @@ class MainWindow(QMainWindow):
         self.tools_menu = menu.addMenu(tr("menu_tools"))
         self.act_m_disasm = self.tools_menu.addAction(tr("btn_disasm_verify"), self.action_disasm_verify)
         self.act_m_static = self.tools_menu.addAction(tr("btn_static_analyze"), self.action_static_analyze)
+        self.act_m_reachability = self.tools_menu.addAction(
+            "Область достижимости ASM…", self.action_analyze_reachability
+        )
         self.act_m_reasm = self.tools_menu.addAction(tr("btn_reasm_verify"), self.action_reasm_verify)
         self.act_m_ai = self.tools_menu.addAction(tr("btn_ai_reconstruct"), self.action_ai_reconstruct)
         self.act_m_compile = self.tools_menu.addAction(tr("btn_compile_cpp"), self.action_compile_cpp)
@@ -1692,6 +1696,82 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Символ {symbol_key} подтверждён в слой user.")
 
     # --- Статический автоанализ (без AI, всегда запускается по кнопке) ---
+
+    def action_analyze_reachability(self) -> None:
+        """Show conservative reachable ASM regions from reset and named ISR roots."""
+        raw_asm = self._get_raw_asm()
+        if not raw_asm.strip():
+            QMessageBox.information(self, "Область достижимости", "Сначала загрузите или дизассемблируйте прошивку.")
+            return
+        profile = get_mcu_profile(self.current_mcu) or {}
+        if str(profile.get("architecture", "")).lower() != "avr":
+            QMessageBox.information(
+                self,
+                "Область достижимости",
+                "Этот проход пока поддерживает только AVR ASM.",
+            )
+            return
+
+        def resolved_name(address: str, fn) -> str:
+            resolved = self.analysis_db.resolve_function_name(address)
+            return str(resolved.get("name") or fn.original_name)
+
+        reset_candidates = []
+        interrupt_roots = []
+        for address, fn in self.analysis_db.functions.items():
+            name = resolved_name(address, fn)
+            normalized = name.lower()
+            try:
+                addr = int(address, 16)
+            except (TypeError, ValueError):
+                continue
+            if normalized in {"reset_handler", "__init", "main", "setup"}:
+                priority = {"reset_handler": 0, "__init": 1, "main": 2, "setup": 3}[normalized]
+                reset_candidates.append((priority, addr, name))
+            if name.startswith(("ISR_", "__vector_")):
+                interrupt_roots.append((addr, name))
+
+        if not reset_candidates:
+            QMessageBox.warning(
+                self,
+                "Область достижимости",
+                "В базе анализа не найден корень reset_handler, __init, main или setup. "
+                "Сначала запустите автоанализ либо задайте точку входа в символах.",
+            )
+            return
+
+        _priority, reset_addr, reset_name = min(reset_candidates)
+        roots = [(reset_addr, reset_name)] + sorted(set(interrupt_roots))
+        lines = [
+            "Консервативный отчёт по ASM. Это область возможного выполнения, не доказательство эквивалентности.",
+            "Условные ветви без доказанного значения проходят по обоим направлениям.",
+            "ISR показаны как отдельные корни; это не доказывает, что прерывание включено на reset-пути.",
+            "",
+        ]
+        for root_addr, root_name in roots:
+            report = analyze_asm_reachability(
+                raw_asm,
+                [root_addr],
+                mcu_type=self.current_mcu,
+                f_cpu=self.current_f_cpu,
+            )
+            lines.append(f"{root_name} @ 0x{root_addr:04X}: {len(report.reachable_addresses)} инструкций")
+            if report.truncated:
+                lines.append("  ВНИМАНИЕ: анализ остановлен по лимиту; результат неполный.")
+            entries = sorted(report.function_names.items())
+            if entries:
+                lines.append("  Точки входа функций/блоков:")
+                lines.extend(f"    0x{addr:04X}  {name}" for addr, name in entries)
+            if report.unresolved_transfers:
+                unresolved = ", ".join(
+                    f"0x{addr:04X} ({mnemonic})"
+                    for addr, mnemonic in sorted(report.unresolved_transfers.items())
+                )
+                lines.append(f"  Неразрешённые переходы: {unresolved}")
+            lines.append("")
+
+        QMessageBox.information(self, "Область достижимости ASM", "\n".join(lines))
+        self.statusBar().showMessage("Область достижимости ASM рассчитана; переходы по векторам анализируются отдельно.")
 
     def action_static_analyze(self) -> None:
         raw_asm = self._get_raw_asm()
