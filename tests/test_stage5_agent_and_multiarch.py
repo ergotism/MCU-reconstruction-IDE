@@ -364,6 +364,10 @@ def test_mcu_profiles_and_hardware_guard(tmp_path: Path):
         assert key in MCU_PROFILES
     assert get_mcu_profile("mpc5554_ecu")["endianness"] == "big"
     assert get_mcu_profile("stm32f103c8")["default_base_addr"] == 0x0800_0000
+    # ATmega328P/PB use AVR8's standard 16-bit program-space language, not the
+    # extended-PC atmega256 language variant intended for larger AVRs.
+    assert get_mcu_profile("atmega328p")["ghidra_lang"] == "avr8:LE:16:default"
+    assert get_mcu_profile("atmega328pb")["ghidra_lang"] == "avr8:LE:16:default"
     assert set(get_mcu_architectures()) >= {"avr", "arm", "riscv", "tricore", "ppc"}
     assert len(list_mcu_profiles("ecu")) == 0  # фильтр по architecture, не category
     assert len(list_mcu_profiles("arm")) >= 2
