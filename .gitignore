@@ -20,6 +20,8 @@ dist/
 
 # Рабочие проекты, прошивки и артефакты тестов
 workspace/
+tests/
+real_board_runs/
 test_report.txt
 *.log
 .pytest_cache/

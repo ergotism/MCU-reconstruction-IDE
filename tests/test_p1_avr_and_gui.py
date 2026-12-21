@@ -280,7 +280,7 @@ def test_avr_backend_multi_segment_hex_and_reasm(tmp_path: Path):
 def test_gui_themes_highlighters_and_live_i18n(tmp_path: Path):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtGui import QColor, QTextDocument
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QMessageBox
 
     from core.config_manager import config
     from gui.highlighters import CppHighlighter
@@ -384,7 +384,8 @@ def test_gui_themes_highlighters_and_live_i18n(tmp_path: Path):
         ih.puts(0x0000, bytes([0x00, 0x00, 0x08, 0x95]))
         tmp_dump = tmp_path / "raw_dump.hex"
         ih.write_hex_file(str(tmp_dump))
-        with patch("gui.main_window.QMessageBox.information") as mock_dump_info:
+        with patch("gui.main_window.QMessageBox.information") as mock_dump_info, \
+             patch("gui.main_window.QMessageBox.question", return_value=QMessageBox.StandardButton.No):
             win._on_worker_finished({
                 "type": "dump_mcu",
                 "result": {

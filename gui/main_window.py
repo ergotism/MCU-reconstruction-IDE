@@ -375,6 +375,7 @@ class MainWindow(QMainWindow):
         self.agent_history: list[dict[str, str]] = []
         self.worker: PipelineWorker | None = None
         self._pipeline_actions: list = []
+        self._pending_disasm_after_dump = False
 
         self.toolchain = toolchain or self._discover_toolchain()
         self.backend: BaseBackend
@@ -1215,6 +1216,9 @@ class MainWindow(QMainWindow):
             self.worker.deleteLater()
             self.worker = None
         self._set_pipeline_enabled(True)
+        if self._pending_disasm_after_dump:
+            self._pending_disasm_after_dump = False
+            self.action_disasm_verify()
 
     def apply_theme(self):
         theme_name = normalize_theme_name(str(config.get("theme", "dark")))
@@ -2521,8 +2525,16 @@ class MainWindow(QMainWindow):
                             lines.append(f"⚠ EEPROM: {eeprom_res['error']}")
                     for w in touch_warnings + list(dump_res.get("warnings") or []):
                         lines.append(f"⚠ {w}")
-                    self.statusBar().showMessage(f"Дамп считан и заблокирован: {saved_path.name}")
+                    self.statusBar().showMessage(f"Дамп считан и защищён от перезаписи: {saved_path.name}")
                     QMessageBox.information(self, "Dump OK", "\n\n".join(lines))
+                    answer = QMessageBox.question(
+                        self,
+                        "Следующий шаг",
+                        tr("dump_disasm_prompt"),
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.Yes,
+                    )
+                    self._pending_disasm_after_dump = answer == QMessageBox.StandardButton.Yes
                 else:
                     err = str(dump_res.get("error", "Не удалось считать Flash."))
                     if isinstance(sec_res, dict) and sec_res.get("success"):
