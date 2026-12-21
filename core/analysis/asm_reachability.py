@@ -73,11 +73,15 @@ def analyze_asm_reachability(
         return report
 
     ordered = sorted(by_address)
-    next_address = {
-        address: ordered[index + 1]
-        for index, address in enumerate(ordered[:-1])
-    }
-    address_to_index = {address: index for index, address in enumerate(ordered)}
+    # Only allow linear fall-through between adjacent AVR instructions. A bare
+    # "next item in sorted disassembly" edge could otherwise jump across a gap
+    # into unrelated code or data.
+    next_address = {}
+    for index, address in enumerate(ordered[:-1]):
+        candidate = ordered[index + 1]
+        distance = candidate - address
+        if distance in (2, 4):  # AVR instruction width: one or two words
+            next_address[address] = candidate
     labels = {
         label: int(address, 16)
         for label, address in ctx.label_to_addr.items()
@@ -144,9 +148,9 @@ def analyze_asm_reachability(
         if mnemonic in _SKIP_MNEMS:
             if fallthrough is not None:
                 pending.append(fallthrough)
-                next_index = address_to_index[fallthrough] + 1
-                if next_index < len(ordered):
-                    pending.append(ordered[next_index])
+                skipped_instruction_end = next_address.get(fallthrough)
+                if skipped_instruction_end is not None:
+                    pending.append(skipped_instruction_end)
             continue
         if fallthrough is not None:
             pending.append(fallthrough)
