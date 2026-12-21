@@ -31,9 +31,12 @@ _INDIRECT_CALL_MNEMS = frozenset({"icall", "eicall"})
 
 
 def _known_branch_taken(insn: ParsedInsn, insns, dataflow) -> bool | None:
-    """Resolve selected branch conditions after an adjacent constant flag-setter."""
+    """Resolve common AVR branches after an adjacent, constant flag setter."""
     branch = insn.mnemonic.lower()
-    supported = {"breq", "brne", "brcs", "brcc", "brlo", "brsh"}
+    supported = {
+        "breq", "brne", "brcs", "brcc", "brlo", "brsh",
+        "brmi", "brpl", "brvs", "brvc", "brlt", "brge",
+    }
     if branch not in supported or dataflow is None or dataflow.simplified:
         return None
     index = next((i for i, item in enumerate(insns) if item.addr == insn.addr), None)
@@ -44,7 +47,20 @@ def _known_branch_taken(insn: ParsedInsn, insns, dataflow) -> bool | None:
         return None  # the immediately previous one-word instruction must set SREG
     before = dataflow.regs_before[index - 1]
     setter = previous.mnemonic.lower()
-    zero = carry = None
+    flags: Dict[str, bool] = {}
+
+    def subtract_flags(left: int, right: int) -> Dict[str, bool]:
+        result = (left - right) & 0xFF
+        d7, r7, q7 = (left >> 7) & 1, (right >> 7) & 1, (result >> 7) & 1
+        negative = bool(q7)
+        overflow = bool((d7 and not r7 and not q7) or (not d7 and r7 and q7))
+        return {
+            "Z": result == 0,
+            "C": left < right,
+            "N": negative,
+            "V": overflow,
+            "S": negative ^ overflow,
+        }
 
     if setter in {"adiw", "sbiw"} and len(previous.operands) == 2:
         low = parse_reg(previous.operands[0])
@@ -53,33 +69,78 @@ def _known_branch_taken(insn: ParsedInsn, insns, dataflow) -> bool | None:
             return None
         if before[low] < 0 or before[low + 1] < 0:
             return None
-        pair = before[low] | (before[low + 1] << 8)
-        result = (pair + amount) & 0xFFFF if setter == "adiw" else (pair - amount) & 0xFFFF
-        zero = result == 0
-    elif setter == "cp" and len(previous.operands) == 2:
+        old = before[low] | (before[low + 1] << 8)
+        result = (old + amount) & 0xFFFF if setter == "adiw" else (old - amount) & 0xFFFF
+        old15, new15 = (old >> 15) & 1, (result >> 15) & 1
+        negative = bool(new15)
+        if setter == "adiw":
+            overflow = bool(not old15 and new15)
+            carry = bool(old15 and not new15)
+        else:
+            overflow = bool(old15 and not new15)
+            carry = bool(new15 and not old15)
+        flags = {"Z": result == 0, "C": carry, "N": negative, "V": overflow, "S": negative ^ overflow}
+    elif setter in {"cp", "sub"} and len(previous.operands) == 2:
         left, right = (parse_reg(op) for op in previous.operands)
         if left is None or right is None or before[left] < 0 or before[right] < 0:
             return None
-        difference = before[left] - before[right]
-        zero, carry = (difference & 0xFF) == 0, difference < 0
-    elif setter == "cpi" and len(previous.operands) == 2:
+        flags = subtract_flags(before[left], before[right])
+    elif setter in {"cpi", "subi"} and len(previous.operands) == 2:
         left, immediate = parse_reg(previous.operands[0]), parse_imm(previous.operands[1])
         if left is None or immediate is None or before[left] < 0:
             return None
-        difference = before[left] - (immediate & 0xFF)
-        zero, carry = (difference & 0xFF) == 0, difference < 0
+        flags = subtract_flags(before[left], immediate & 0xFF)
+    elif setter in {"and", "or", "eor"} and len(previous.operands) == 2:
+        left, right = (parse_reg(op) for op in previous.operands)
+        if left is None or right is None or before[left] < 0 or before[right] < 0:
+            return None
+        a, b = before[left], before[right]
+        result = (a & b) if setter == "and" else (a | b) if setter == "or" else (a ^ b)
+        negative = bool(result & 0x80)
+        flags = {"Z": (result & 0xFF) == 0, "N": negative, "V": False, "S": negative, "C": False}
+    elif setter in {"andi", "ori"} and len(previous.operands) == 2:
+        left, immediate = parse_reg(previous.operands[0]), parse_imm(previous.operands[1])
+        if left is None or immediate is None or before[left] < 0:
+            return None
+        a, b = before[left], immediate & 0xFF
+        result = (a & b) if setter == "andi" else (a | b)
+        negative = bool(result & 0x80)
+        flags = {"Z": (result & 0xFF) == 0, "N": negative, "V": False, "S": negative, "C": False}
+    elif setter in {"inc", "dec"} and len(previous.operands) == 1:
+        reg = parse_reg(previous.operands[0])
+        if reg is None or before[reg] < 0:
+            return None
+        result = (before[reg] + 1) & 0xFF if setter == "inc" else (before[reg] - 1) & 0xFF
+        negative = bool(result & 0x80)
+        overflow = result == (0x80 if setter == "inc" else 0x7F)
+        flags = {"Z": result == 0, "N": negative, "V": overflow, "S": negative ^ overflow}
+    elif setter == "com" and len(previous.operands) == 1:
+        reg = parse_reg(previous.operands[0])
+        if reg is None or before[reg] < 0:
+            return None
+        result = (~before[reg]) & 0xFF
+        negative = bool(result & 0x80)
+        flags = {"Z": result == 0, "N": negative, "V": False, "S": negative, "C": True}
+    elif setter == "neg" and len(previous.operands) == 1:
+        reg = parse_reg(previous.operands[0])
+        if reg is None or before[reg] < 0:
+            return None
+        result = (-before[reg]) & 0xFF
+        negative = bool(result & 0x80)
+        overflow = result == 0x80
+        flags = {"Z": result == 0, "N": negative, "V": overflow, "S": negative ^ overflow, "C": result != 0}
     else:
         return None
 
-    if branch == "breq" and zero is not None:
-        return zero
-    if branch == "brne" and zero is not None:
-        return not zero
-    if branch in {"brcs", "brlo"} and carry is not None:
-        return carry
-    if branch in {"brcc", "brsh"} and carry is not None:
-        return not carry
-    return None
+    flag_for_branch = {
+        "breq": "Z", "brne": "Z", "brcs": "C", "brlo": "C",
+        "brcc": "C", "brsh": "C", "brmi": "N", "brpl": "N",
+        "brvs": "V", "brvc": "V", "brlt": "S", "brge": "S",
+    }[branch]
+    if flag_for_branch not in flags:
+        return None
+    value = flags[flag_for_branch]
+    return not value if branch in {"brne", "brcc", "brsh", "brpl", "brvc", "brge"} else value
 
 
 @dataclass
@@ -203,19 +264,15 @@ def analyze_asm_reachability(
         if not caller_callees_preserve(fn_addr, frozenset({28, 29})):
             return None
         branch_insn = by_address[address]
-        if branch_insn.mnemonic.lower() not in {"breq", "brne"}:
-            index = next((i for i, item in enumerate(insns) if item.addr == address), None)
-            if index is not None and index > 0:
-                setter = insns[index - 1]
-                dependencies = set()
-                if setter.mnemonic.lower() == "cp":
-                    dependencies.update(r for op in setter.operands if (r := parse_reg(op)) is not None)
-                elif setter.mnemonic.lower() == "cpi":
-                    reg = parse_reg(setter.operands[0]) if setter.operands else None
-                    if reg is not None:
-                        dependencies.add(reg)
-                if dependencies and not caller_callees_preserve(fn_addr, frozenset(dependencies)):
-                    return None
+        index = next((i for i, item in enumerate(insns) if item.addr == address), None)
+        if index is not None and index > 0:
+            setter = insns[index - 1]
+            dependencies = {
+                reg for operand in setter.operands
+                if (reg := parse_reg(operand)) is not None
+            }
+            if dependencies and not caller_callees_preserve(fn_addr, frozenset(dependencies)):
+                return None
         return _known_branch_taken(branch_insn, insns, df)
 
     # A direct callee's return-site is reachable only if its body may return.
