@@ -24,7 +24,6 @@ def main():
     splash.set_progress(15, "Загрузка конфигурации...")
 
     from core.config_manager import config
-
     splash.set_progress(45, "Проверка AVR toolchain...")
     from core.toolchain_finder import check_avr_toolchain
     toolchain = check_avr_toolchain(

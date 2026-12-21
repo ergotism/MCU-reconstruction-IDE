@@ -32,11 +32,19 @@ def _resolve_signature_parts(db: AnalysisDB, addr_hex: str, cname: str) -> tuple
     """Возвращает `(ret_type, params_str, is_auto_or_custom)` для генерации объявления."""
     if cname == "main":
         return "int", "void", True
-    pr = db.resolve_function_prototype(addr_hex)
-    if pr:
-        raw_p = str(pr.get("prototype") or "").strip()
-        m = _PROTO_RE.match(raw_p)
-        if m:
+    # Не даём неразбираемой импортированной сигнатуре декомпилятора (например,
+    # `fcn.000000e0()`) скрыть пригодный прототип, выведенный офлайн-анализатором.
+    # Сохраняем приоритет слоёв и продолжаем поиск, пока не найдём корректную C-сигнатуру.
+    fn = db.functions.get(addr_hex)
+    if fn:
+        for layer in ("user", "imported", "ai", "auto"):
+            layer_value = fn.prototype_layers.get(layer)
+            raw_p = str(getattr(layer_value, "value", "") or "").strip()
+            if not raw_p:
+                continue
+            m = _PROTO_RE.match(raw_p)
+            if not m:
+                continue
             ret = " ".join(m.group("ret").split())
             params = " ".join(m.group("params").split()) or "void"
             if ret and "\n" not in raw_p:
