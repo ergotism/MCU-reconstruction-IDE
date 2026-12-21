@@ -403,7 +403,7 @@ def build_cfg_from_asm(
                     ek = "true" if (tgt is not None and start_to_bid.get(tgt) == sb) else "false"
                 gd.edges.append(GraphEdge(src=src, dst=f"bb_{sb}", kind=ek))
 
-    return layout_layered_graph(gd, node_w=240, node_h_base=36, h_gap=48, v_gap=56)
+    return layout_layered_graph(gd, node_w=240, node_h_base=36, h_gap=60, v_gap=80)
 
 
 _RZ_CFG_SKIP_LINE_RE = re.compile(r"^\s*(?:;|(?:fcn|sym|sub|loc)\.[A-Za-z0-9_]+\s*\()")
@@ -469,7 +469,7 @@ def build_cfg_from_rizin(agfj_entry: Dict[str, Any]) -> GraphData:
                 gd.edges.append(GraphEdge(src=nid, dst=addr_to_id[int(jmp)], kind="true" if fail is not None else "uncond"))
             if fail is not None and int(fail) in addr_to_id:
                 gd.edges.append(GraphEdge(src=nid, dst=addr_to_id[int(fail)], kind="false"))
-        return layout_layered_graph(gd, node_w=240, node_h_base=36, h_gap=48, v_gap=56)
+        return layout_layered_graph(gd, node_w=240, node_h_base=36, h_gap=60, v_gap=80)
 
     nodes = agfj_entry.get("nodes") or []
     if not isinstance(nodes, list) or not nodes:
@@ -539,7 +539,7 @@ def build_cfg_from_rizin(agfj_entry: Dict[str, Any]) -> GraphData:
             for o in outs:
                 gd.edges.append(GraphEdge(src=src, dst=id_to_nid[o], kind="uncond"))
 
-    return layout_layered_graph(gd, node_w=240, node_h_base=36, h_gap=48, v_gap=56)
+    return layout_layered_graph(gd, node_w=240, node_h_base=36, h_gap=60, v_gap=80)
 
 
 def layout_layered_graph(
@@ -548,8 +548,8 @@ def layout_layered_graph(
     node_w: float = 195.0,
     node_h_base: float = 52.0,
     line_h: float = 15.0,
-    h_gap: float = 42.0,
-    v_gap: float = 56.0,
+    h_gap: float = 60.0,
+    v_gap: float = 88.0,
 ) -> GraphData:
     """Выполняет детерминированную послойную раскладку (Sugiyama-подобную, с циклами)."""
     if not graph.nodes:

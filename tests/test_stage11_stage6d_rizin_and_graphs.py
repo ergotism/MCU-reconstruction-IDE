@@ -382,6 +382,9 @@ def test_call_graph_cfg_and_layout():
         row.sort(key=lambda n: n.x)
         for a, b in zip(row, row[1:]):
             assert a.x + a.width <= b.x
+    rows = sorted(by_y.items())
+    for (_y_a, row_a), (y_b, _row_b) in zip(rows, rows[1:]):
+        assert y_b >= max(n.y + n.height for n in row_a) + 88
 
     sub = filter_call_graph_neighborhood(cg, "0x0010", depth=1)
     assert set(sub.nodes.keys()) == {"0x0000", "0x0010", "0x0028", "0x0040"}
