@@ -2503,7 +2503,11 @@ class MainWindow(QMainWindow):
                         fuses = sec_res.get("fuses") or {}
                         if fuses:
                             fuse_str = ", ".join(f"{k}={v}" for k, v in fuses.items())
-                            lines.append(f"Fuse-биты: {fuse_str}")
+                            fuse_note = (
+                                " (не подтверждены: загрузчик мог вернуть заглушки)"
+                                if sec_res.get("fuses_unverified") else ""
+                            )
+                            lines.append(f"Fuse-биты{fuse_note}: {fuse_str}")
                         for w in sec_res.get("warnings") or []:
                             lines.append(f"⚠ {w}")
                     elif isinstance(sec_res, dict) and sec_res.get("error"):

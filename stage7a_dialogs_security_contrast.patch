@@ -1,0 +1,279 @@
+From 950684143964996260493d8e6a944f18f43ba161 Mon Sep 17 00:00:00 2001
+From: MCU IDE Dev <dev@local>
+Date: Mon, 21 Dec 2026 09:28:52 +0000
+Subject: [PATCH] Improve dialogs and clarify bootloader security status
+
+---
+ core/hardware_manager.py             | 20 ++++++++++-
+ core/i18n.py                         |  4 +--
+ gui/copyable_message_boxes.py        | 53 ++++++++++++++++++++++++++++
+ gui/main_window.py                   |  6 +++-
+ gui/theme_manager.py                 | 12 +++++++
+ gui/widgets/strings_widget.py        |  4 +--
+ main.py                              |  2 ++
+ tests/test_copyable_message_boxes.py | 34 ++++++++++++++++++
+ tests/test_p1_avr_and_gui.py         |  4 +++
+ 9 files changed, 133 insertions(+), 6 deletions(-)
+ create mode 100644 gui/copyable_message_boxes.py
+ create mode 100644 tests/test_copyable_message_boxes.py
+
+diff --git a/core/hardware_manager.py b/core/hardware_manager.py
+index 7556922..6827fdf 100644
+--- a/core/hardware_manager.py
++++ b/core/hardware_manager.py
+@@ -472,9 +472,22 @@ class HardwareManager:
+                             fuses[fname] = f"0x{int(tok, 16):02X}"
+ 
+                 if is_bootloader_programmer(programmer) and lock_val == 0 and not profile.get("is_updi"):
++                    # Serial bootloaders commonly return a placeholder 0x00 for lock/fuse
++                    # reads. Do not decode that placeholder as confirmed chip protection.
++                    security_info = dict(security_info)
++                    security_info.update({
++                        "description": (
++                            "НЕИЗВЕСТНО: загрузчик вернул 0x00; это не подтверждает "
++                            "аппаратную защиту. Для точного чтения нужен ISP-программатор."
++                        ),
++                        "is_read_protected": None,
++                        "is_write_protected": None,
++                        "readback_unverified": True,
++                    })
+                     warnings.append(
+                         f"Бутлоадер '{programmer}' (Optiboot/Caterina/Wiring) часто возвращает 0x00 вместо "
+-                        "реальных lock/fuse-битов. Для точной проверки защиты используйте ISP-программатор."
++                        "реальных lock/fuse-битов. Значение не считается подтверждённой защитой; "
++                        "для точной проверки используйте ISP-программатор."
+                     )
+ 
+                 out: dict[str, Any] = {
+@@ -484,6 +497,11 @@ class HardwareManager:
+                 }
+                 if include_fuses:
+                     out["fuses"] = fuses
++                    out["fuses_unverified"] = bool(
++                        is_bootloader_programmer(programmer)
++                        and lock_val == 0
++                        and not profile.get("is_updi")
++                    )
+                 if warnings:
+                     out["warnings"] = warnings
+                 return out
+diff --git a/core/i18n.py b/core/i18n.py
+index 5ce98ec..d6c697b 100644
+--- a/core/i18n.py
++++ b/core/i18n.py
+@@ -51,7 +51,7 @@ TRANSLATIONS = {
+         "status_dump_progress": "Чтение прошивки с микроконтроллера через avrdude...",
+ 
+         "msg_proj_created": "Проект успешно создан в папке:",
+-        "msg_backup_ok": "Оригинал прошивки заблокирован от перезаписи (Read-Only)!\nSHA-256:",
++        "msg_backup_ok": "Дамп Flash успешно считан. Оригинальный файл сохранён и защищён от случайной перезаписи (Read-Only).\nSHA-256:",
+         "msg_v1_ok": "Верификация #1 пройдена: 100.00% побитовое совпадение с оригиналом!",
+         "msg_v1_fail": "Верификация #1 не пройдена: обнаружены расхождения с оригиналом!",
+         "msg_v2_ok": "Верификация #2 пройдена: 100% поведенческая эквивалентность!",
+@@ -156,7 +156,7 @@ TRANSLATIONS = {
+         "status_dump_progress": "Dumping flash memory from MCU via avrdude...",
+ 
+         "msg_proj_created": "Project successfully created in:",
+-        "msg_backup_ok": "Original firmware locked (Read-Only)!\nSHA-256:",
++        "msg_backup_ok": "Flash dump read successfully. The original file is saved and protected from accidental overwrite (Read-Only).\nSHA-256:",
+         "msg_v1_ok": "Verification #1 PASSED: 100.00% bit-exact match with original!",
+         "msg_v1_fail": "Verification #1 FAILED: bit-level mismatches detected!",
+         "msg_v2_ok": "Verification #2 PASSED: 100% behavioral equivalence!",
+diff --git a/gui/copyable_message_boxes.py b/gui/copyable_message_boxes.py
+new file mode 100644
+index 0000000..35040e9
+--- /dev/null
++++ b/gui/copyable_message_boxes.py
+@@ -0,0 +1,53 @@
++"""Make all QMessageBox dialogs copyable without changing every call site."""
++
++from __future__ import annotations
++
++from PySide6.QtCore import QEvent, QObject, Qt
++from PySide6.QtWidgets import QApplication, QLabel, QMessageBox
++
++
++class CopyableMessageBoxFilter(QObject):
++    """Adds selectable text and a Copy button to every QMessageBox in the app."""
++
++    _PROPERTY = "mcu_copy_button_installed"
++
++    def eventFilter(self, watched, event):  # noqa: N802 - Qt API name
++        if isinstance(watched, QMessageBox) and event.type() == QEvent.Type.Show:
++            self._make_copyable(watched)
++        return False
++
++    def _make_copyable(self, box: QMessageBox) -> None:
++        for label in box.findChildren(QLabel):
++            label.setTextInteractionFlags(
++                label.textInteractionFlags()
++                | Qt.TextInteractionFlag.TextSelectableByMouse
++                | Qt.TextInteractionFlag.TextSelectableByKeyboard
++            )
++
++        if box.property(self._PROPERTY):
++            return
++        button = box.addButton("Копировать / Copy", QMessageBox.ButtonRole.ActionRole)
++        button.setToolTip("Скопировать текст сообщения и подробности в буфер обмена")
++        button.clicked.connect(lambda _checked=False, msg_box=box: self._copy_contents(msg_box))
++        box.setProperty(self._PROPERTY, True)
++
++    @staticmethod
++    def _copy_contents(box: QMessageBox) -> None:
++        parts = [part.strip() for part in (
++            box.windowTitle(),
++            box.text(),
++            box.informativeText(),
++            box.detailedText(),
++        ) if part and part.strip()]
++        QApplication.clipboard().setText("\n\n".join(parts))
++
++
++def install_copyable_message_boxes(app: QApplication) -> CopyableMessageBoxFilter:
++    """Install and retain the app-wide QMessageBox copyability filter."""
++    existing = getattr(app, "_copyable_message_box_filter", None)
++    if existing is not None:
++        return existing
++    event_filter = CopyableMessageBoxFilter(app)
++    app.installEventFilter(event_filter)
++    app._copyable_message_box_filter = event_filter
++    return event_filter
+diff --git a/gui/main_window.py b/gui/main_window.py
+index 85de880..721f5f6 100644
+--- a/gui/main_window.py
++++ b/gui/main_window.py
+@@ -2503,7 +2503,11 @@ class MainWindow(QMainWindow):
+                         fuses = sec_res.get("fuses") or {}
+                         if fuses:
+                             fuse_str = ", ".join(f"{k}={v}" for k, v in fuses.items())
+-                            lines.append(f"Fuse-биты: {fuse_str}")
++                            fuse_note = (
++                                " (не подтверждены: загрузчик мог вернуть заглушки)"
++                                if sec_res.get("fuses_unverified") else ""
++                            )
++                            lines.append(f"Fuse-биты{fuse_note}: {fuse_str}")
+                         for w in sec_res.get("warnings") or []:
+                             lines.append(f"⚠ {w}")
+                     elif isinstance(sec_res, dict) and sec_res.get("error"):
+diff --git a/gui/theme_manager.py b/gui/theme_manager.py
+index a76abbd..4635fcc 100644
+--- a/gui/theme_manager.py
++++ b/gui/theme_manager.py
+@@ -325,6 +325,18 @@ def _build_qss(p: Dict[str, str], font_family: str) -> str:
+         border-radius: 4px;
+         font-family: 'Cascadia Code', 'Consolas', 'DejaVu Sans Mono', monospace;
+     }}
++    QTreeWidget {{
++        alternate-background-color: {p['surface']};
++        selection-background-color: {p['accent_strong']};
++        selection-color: #FFFFFF;
++    }}
++    QTreeWidget::item {{
++        padding: 3px 4px;
++    }}
++    QLabel#stringsCountLabel, QLabel#stringsHintLabel {{
++        color: {p['text_muted']};
++        font-size: 11px;
++    }}
+     QHeaderView::section {{
+         background-color: {p['surface']};
+         color: {p['text']};
+diff --git a/gui/widgets/strings_widget.py b/gui/widgets/strings_widget.py
+index a9cf3bc..00a696d 100644
+--- a/gui/widgets/strings_widget.py
++++ b/gui/widgets/strings_widget.py
+@@ -81,7 +81,7 @@ class StringsWidget(QWidget):
+ 
+         bar2.addStretch()
+         self.count_label = QLabel("Строк: 0")
+-        self.count_label.setStyleSheet("color: #9e9e9e; font-size: 11px;")
++        self.count_label.setObjectName("stringsCountLabel")
+         bar2.addWidget(self.count_label)
+         layout.addLayout(bar2)
+ 
+@@ -106,7 +106,7 @@ class StringsWidget(QWidget):
+         layout.addWidget(self.tree, stretch=1)
+ 
+         hint = QLabel("Двойной клик по строке откроет её адрес во вкладке Hex & Энтропия.")
+-        hint.setStyleSheet("color: #888; font-size: 11px;")
++        hint.setObjectName("stringsHintLabel")
+         hint.setWordWrap(True)
+         hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+         layout.addWidget(hint)
+diff --git a/main.py b/main.py
+index de84d16..bdc3104 100644
+--- a/main.py
++++ b/main.py
+@@ -8,12 +8,14 @@ if str(ROOT_DIR) not in sys.path:
+     sys.path.insert(0, str(ROOT_DIR))
+ 
+ from PySide6.QtWidgets import QApplication
++from gui.copyable_message_boxes import install_copyable_message_boxes
+ from gui.icons import create_app_icon
+ from gui.splash_screen import AppSplashScreen
+ 
+ 
+ def main():
+     app = QApplication(sys.argv)
++    install_copyable_message_boxes(app)
+     app.setApplicationName("MCU Reconstruction IDE")
+     app.setWindowIcon(create_app_icon(128))
+ 
+diff --git a/tests/test_copyable_message_boxes.py b/tests/test_copyable_message_boxes.py
+new file mode 100644
+index 0000000..3a064ed
+--- /dev/null
++++ b/tests/test_copyable_message_boxes.py
+@@ -0,0 +1,34 @@
++from __future__ import annotations
++
++from PySide6.QtCore import Qt
++from PySide6.QtWidgets import QApplication, QLabel, QMessageBox
++
++from gui.copyable_message_boxes import install_copyable_message_boxes
++
++
++def test_message_box_text_can_be_selected_and_copied():
++    app = QApplication.instance() or QApplication([])
++    install_copyable_message_boxes(app)
++
++    box = QMessageBox()
++    box.setWindowTitle("Test title")
++    box.setText("Main message")
++    box.setInformativeText("Extra information")
++    box.setDetailedText("Detailed traceback")
++    box.show()
++    app.processEvents()
++
++    copy_button = next(button for button in box.buttons() if "Copy" in button.text())
++    assert all(
++        label.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByMouse
++        for label in box.findChildren(QLabel)
++        if label.text()
++    )
++
++    copy_button.click()
++    copied = app.clipboard().text()
++    assert "Test title" in copied
++    assert "Main message" in copied
++    assert "Extra information" in copied
++    assert "Detailed traceback" in copied
++    box.close()
+diff --git a/tests/test_p1_avr_and_gui.py b/tests/test_p1_avr_and_gui.py
+index a163a77..b04bf05 100644
+--- a/tests/test_p1_avr_and_gui.py
++++ b/tests/test_p1_avr_and_gui.py
+@@ -144,6 +144,10 @@ def test_hardware_manager_fuses_and_optiboot_warning(tmp_path: Path):
+ 
+     assert res["success"] is True
+     assert res["fuses"] == {"lfuse": "0xFF", "hfuse": "0xDE", "efuse": "0xFD"}
++    assert res["fuses_unverified"] is True
++    assert res["security_info"]["readback_unverified"] is True
++    assert res["security_info"]["is_read_protected"] is None
++    assert "НЕИЗВЕСТНО" in res["security_info"]["description"]
+     assert any("Optiboot" in w or "0x00" in w for w in res.get("warnings", []))
+ 
+ 
+-- 
+2.47.3
+

@@ -144,6 +144,10 @@ def test_hardware_manager_fuses_and_optiboot_warning(tmp_path: Path):
 
     assert res["success"] is True
     assert res["fuses"] == {"lfuse": "0xFF", "hfuse": "0xDE", "efuse": "0xFD"}
+    assert res["fuses_unverified"] is True
+    assert res["security_info"]["readback_unverified"] is True
+    assert res["security_info"]["is_read_protected"] is None
+    assert "НЕИЗВЕСТНО" in res["security_info"]["description"]
     assert any("Optiboot" in w or "0x00" in w for w in res.get("warnings", []))
 
 

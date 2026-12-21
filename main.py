@@ -8,12 +8,14 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from PySide6.QtWidgets import QApplication
+from gui.copyable_message_boxes import install_copyable_message_boxes
 from gui.icons import create_app_icon
 from gui.splash_screen import AppSplashScreen
 
 
 def main():
     app = QApplication(sys.argv)
+    install_copyable_message_boxes(app)
     app.setApplicationName("MCU Reconstruction IDE")
     app.setWindowIcon(create_app_icon(128))
 

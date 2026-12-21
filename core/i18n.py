@@ -51,7 +51,7 @@ TRANSLATIONS = {
         "status_dump_progress": "Чтение прошивки с микроконтроллера через avrdude...",
 
         "msg_proj_created": "Проект успешно создан в папке:",
-        "msg_backup_ok": "Оригинал прошивки заблокирован от перезаписи (Read-Only)!\nSHA-256:",
+        "msg_backup_ok": "Дамп Flash успешно считан. Оригинальный файл сохранён и защищён от случайной перезаписи (Read-Only).\nSHA-256:",
         "msg_v1_ok": "Верификация #1 пройдена: 100.00% побитовое совпадение с оригиналом!",
         "msg_v1_fail": "Верификация #1 не пройдена: обнаружены расхождения с оригиналом!",
         "msg_v2_ok": "Верификация #2 пройдена: 100% поведенческая эквивалентность!",
@@ -156,7 +156,7 @@ TRANSLATIONS = {
         "status_dump_progress": "Dumping flash memory from MCU via avrdude...",
 
         "msg_proj_created": "Project successfully created in:",
-        "msg_backup_ok": "Original firmware locked (Read-Only)!\nSHA-256:",
+        "msg_backup_ok": "Flash dump read successfully. The original file is saved and protected from accidental overwrite (Read-Only).\nSHA-256:",
         "msg_v1_ok": "Verification #1 PASSED: 100.00% bit-exact match with original!",
         "msg_v1_fail": "Verification #1 FAILED: bit-level mismatches detected!",
         "msg_v2_ok": "Verification #2 PASSED: 100% behavioral equivalence!",

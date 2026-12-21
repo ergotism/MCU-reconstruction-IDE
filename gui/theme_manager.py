@@ -325,6 +325,18 @@ def _build_qss(p: Dict[str, str], font_family: str) -> str:
         border-radius: 4px;
         font-family: 'Cascadia Code', 'Consolas', 'DejaVu Sans Mono', monospace;
     }}
+    QTreeWidget {{
+        alternate-background-color: {p['surface']};
+        selection-background-color: {p['accent_strong']};
+        selection-color: #FFFFFF;
+    }}
+    QTreeWidget::item {{
+        padding: 3px 4px;
+    }}
+    QLabel#stringsCountLabel, QLabel#stringsHintLabel {{
+        color: {p['text_muted']};
+        font-size: 11px;
+    }}
     QHeaderView::section {{
         background-color: {p['surface']};
         color: {p['text']};
