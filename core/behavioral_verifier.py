@@ -1,6 +1,7 @@
 """
 Модуль поведенческой верификации прошивок (I/O Equivalence Testing).
-Сравнивает поведение оригинального дампа и восстановленного бинарника на одинаковых стимулах.
+Сравнивает наблюдаемое поведение оригинального и восстановленного бинарников.
+Не выдаёт совпадение пустых/неполных наблюдений за доказательство эквивалентности.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ DEFAULT_TEST_SUITE: List[StimulusSequence] = [
 
 
 class BehavioralVerifier:
-    """Верификатор функционального соответствия выходов оригинальной и восстановленной прошивок."""
+    """Верификатор функционального соответствия I/O оригинальной и восстановленной прошивок."""
 
     def __init__(self, emulator: Optional[EmulatorEngine] = None):
         self.emulator = emulator if emulator is not None else EmulatorEngine()
@@ -37,67 +38,91 @@ class BehavioralVerifier:
         orig_res: ExecutionResult,
         recon_res: ExecutionResult,
     ) -> Dict[str, Any]:
-        """Сравнивает два результата выполнения и выдаёт отчёт эквивалентности."""
-        if orig_res.is_mock or recon_res.is_mock:
-            return {
-                "equivalent": False,
-                "inconclusive": True,
-                "is_mock": True,
-                "match_percentage": 0.0,
-                "reason": orig_res.error_message or recon_res.error_message or "Эмулятор недоступен (mock).",
-                "uart_orig": orig_res.uart_output,
-                "uart_recon": recon_res.uart_output,
-            }
-
-        if not orig_res.success or not recon_res.success:
-            return {
-                "equivalent": False,
-                "inconclusive": False,
-                "is_mock": False,
-                "match_percentage": 0.0,
-                "reason": f"Execution failure: orig={orig_res.error_message}, recon={recon_res.error_message}",
-                "uart_orig": orig_res.uart_output,
-                "uart_recon": recon_res.uart_output,
-            }
-
-        # Если оба прогона оборвались по таймауту без какого-либо наблюдаемого I/O — нельзя
-        # заявлять 100% эквивалентность (иначе любые два бесконечных цикла «совпадут»).
-        no_observable_io = (
-            not orig_res.uart_output
-            and not recon_res.uart_output
-            and not orig_res.gpio_trace
-            and not recon_res.gpio_trace
-        )
-        if orig_res.timed_out and recon_res.timed_out and no_observable_io:
-            return {
-                "equivalent": False,
-                "inconclusive": True,
-                "is_mock": False,
-                "match_percentage": 0.0,
-                "reason": "Нет наблюдаемого I/O вывода до таймаута simavr (результат недостоверен).",
-                "uart_orig": b"",
-                "uart_recon": b"",
-            }
-
-        uart_match = orig_res.uart_output == recon_res.uart_output
-        gpio_match = orig_res.gpio_trace == recon_res.gpio_trace
-
-        score = (1.0 if uart_match else 0.0) + (1.0 if gpio_match else 0.0)
-        match_pct = (score / 2.0) * 100.0
-
-        return {
-            "equivalent": match_pct == 100.0,
+        """Сравнивает только наблюдаемые каналы и сообщает о неполном покрытии."""
+        base = {
+            "equivalent": False,
             "inconclusive": False,
-            "is_mock": False,
-            "match_percentage": match_pct,
-            "uart_match": uart_match,
-            "gpio_match": gpio_match,
-            "cycles_orig": orig_res.cycles_executed,
-            "cycles_recon": recon_res.cycles_executed,
+            "is_mock": bool(orig_res.is_mock or recon_res.is_mock),
+            "match_percentage": 0.0,
             "uart_orig": orig_res.uart_output,
             "uart_recon": recon_res.uart_output,
-            "reason": "" if match_pct == 100.0 else "Обнаружены расхождения в I/O выводе.",
+            "gpio_orig": list(orig_res.gpio_trace),
+            "gpio_recon": list(recon_res.gpio_trace),
+            "cycles_orig": orig_res.cycles_executed if orig_res.cycles_observed else None,
+            "cycles_recon": recon_res.cycles_executed if recon_res.cycles_observed else None,
         }
+        if base["is_mock"]:
+            base.update({
+                "inconclusive": True,
+                "reason": orig_res.error_message or recon_res.error_message or "Эмулятор недоступен (mock).",
+            })
+            return base
+
+        if not orig_res.success or not recon_res.success:
+            base["reason"] = (
+                f"Ошибка выполнения: original={orig_res.error_message or 'нет подробностей'}, "
+                f"reconstructed={recon_res.error_message or 'нет подробностей'}."
+            )
+            return base
+
+        uart_observed = bool(orig_res.uart_output or recon_res.uart_output)
+        gpio_observed = bool(orig_res.gpio_output_observed and recon_res.gpio_output_observed)
+        unsupported_inputs = sorted(set(orig_res.unsupported_inputs + recon_res.unsupported_inputs))
+        channels: list[bool] = []
+        uart_match: Optional[bool] = None
+        gpio_match: Optional[bool] = None
+
+        if uart_observed:
+            uart_match = orig_res.uart_output == recon_res.uart_output
+            channels.append(uart_match)
+        if gpio_observed:
+            gpio_match = orig_res.gpio_trace == recon_res.gpio_trace
+            channels.append(gpio_match)
+
+        if not channels:
+            base.update({
+                "inconclusive": True,
+                "uart_match": None,
+                "gpio_match": None,
+                "observed_match_percentage": None,
+                "channels_observed": [],
+                "unsupported_inputs": unsupported_inputs,
+                "coverage_complete": False,
+                "reason": (
+                    "Нет наблюдаемого UART/GPIO-вывода. Совпадение двух пустых результатов "
+                    "не подтверждает эквивалентность."
+                ),
+            })
+            return base
+
+        matched_count = sum(1 for matched in channels if matched)
+        observed_match_pct = 100.0 * matched_count / len(channels)
+        # The public score is strict: unobserved UART/GPIO channels do not earn
+        # a pass. Keep the observed-only score separately for diagnostic value.
+        match_pct = 100.0 * matched_count / 2.0
+        observed_mismatch = any(not matched for matched in channels)
+        missing_coverage = bool(unsupported_inputs) or not gpio_observed
+        reasons: list[str] = []
+        if observed_mismatch:
+            reasons.append("Есть расхождения в наблюдаемых I/O-каналах.")
+        if unsupported_inputs:
+            reasons.extend(unsupported_inputs)
+        if not gpio_observed:
+            reasons.append("Трасса выходов GPIO не подключена в текущем адаптере simavr.")
+
+        base.update({
+            "equivalent": match_pct == 100.0 and not missing_coverage,
+            "inconclusive": (not observed_mismatch) and missing_coverage,
+            "match_percentage": match_pct,
+            "observed_match_percentage": observed_match_pct,
+            "uart_match": uart_match,
+            "gpio_match": gpio_match,
+            "channels_observed": (["UART"] if uart_observed else []) + (["GPIO"] if gpio_observed else []),
+            "unsupported_inputs": unsupported_inputs,
+            "coverage_complete": not missing_coverage,
+            "reason": " ".join(reasons),
+        })
+        return base
 
     def run_full_verification(
         self,
@@ -106,7 +131,7 @@ class BehavioralVerifier:
         stimuli: List[StimulusSequence],
         mcu_type: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Запускает серию тестовых стимулов и строит итоговый отчёт."""
+        """Запускает серию стимулов; неполное наблюдение не считается успешным тестом."""
         if not stimuli:
             return {
                 "all_passed": False,
@@ -127,7 +152,6 @@ class BehavioralVerifier:
         for stim in stimuli:
             r_orig = self.emulator.run_execution(orig_bin, stim, mcu_type=mcu_type)
             r_recon = self.emulator.run_execution(recon_bin, stim, mcu_type=mcu_type)
-
             cmp_res = self.compare_executions(r_orig, r_recon)
             cmp_res["stimulus_name"] = stim.name
             results.append(cmp_res)
@@ -139,8 +163,7 @@ class BehavioralVerifier:
                 if not first_reason and cmp_res.get("reason"):
                     first_reason = str(cmp_res["reason"])
 
-        avg_pct = sum(r["match_percentage"] for r in results) / len(results)
-
+        avg_pct = sum(float(r["match_percentage"]) for r in results) / len(results)
         return {
             "all_passed": all_passed,
             "is_mock": any_mock,
@@ -161,23 +184,17 @@ class BehavioralVerifier:
         """Контрактный метод для GUI и тестов этапа 4."""
         raw_suite = DEFAULT_TEST_SUITE if test_suite is None else test_suite
         stimuli = [self.emulator._coerce_stimulus(item) for item in raw_suite]
-
-        full = self.run_full_verification(
-            original_hex,
-            reconstructed_hex,
-            stimuli,
-            mcu_type=mcu_type,
-        )
-
+        full = self.run_full_verification(original_hex, reconstructed_hex, stimuli, mcu_type=mcu_type)
         diff_report = [d for d in full["details"] if not d.get("equivalent")]
         is_mock = bool(full.get("is_mock"))
+        inconclusive = bool(full.get("inconclusive"))
         return {
-            "success": not is_mock and bool(full["test_count"] > 0),
+            "success": not is_mock and not inconclusive and bool(full["test_count"] > 0),
             "is_io_match": bool(full["all_passed"]),
             "match_percent": float(full["average_match_percentage"]),
             "engine": "simavr" if self.emulator.is_available() else "unavailable",
             "is_mock": is_mock,
-            "inconclusive": bool(full.get("inconclusive")),
+            "inconclusive": inconclusive,
             "diff_report": diff_report,
             "details": full["details"],
             "reason": str(full.get("reason", "")),

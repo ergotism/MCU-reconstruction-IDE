@@ -92,13 +92,15 @@ class TestStage4BehavioralAndSerial(unittest.TestCase):
         self.assertTrue(report["is_mock"])
         self.assertEqual(report["match_percent"], 0.0)
 
-    # 3. ТЕСТ: Поведенческая верификация с simavr (мокированный subprocess)
+    # 3. ТЕСТ: CLI-обёртка пока не подаёт UART RX и не трассирует GPIO;
+    # одинаковый stdout поэтому не должен считаться доказательством эквивалентности.
     @patch("core.emulator.emulator_engine.subprocess.run")
-    def test_behavioral_verifier_matching_with_simavr(self, mock_run):
+    def test_simavr_partial_uart_output_is_inconclusive(self, mock_run):
         def fake_sim(cmd, **kwargs):
+            assert "input" not in kwargs
             proc = MagicMock()
             proc.returncode = 0
-            proc.stdout = b"RESP:" + (kwargs.get("input") or b"")
+            proc.stdout = b"RESP:OK\r\n"
             proc.stderr = b""
             return proc
 
@@ -116,11 +118,14 @@ class TestStage4BehavioralAndSerial(unittest.TestCase):
             mcu_type="atmega328p",
         )
 
-        self.assertTrue(report["success"])
+        self.assertFalse(report["success"])
         self.assertFalse(report["is_mock"])
-        self.assertTrue(report["is_io_match"])
-        self.assertEqual(report["match_percent"], 100.0)
-        self.assertEqual(len(report["diff_report"]), 0)
+        self.assertFalse(report["is_io_match"])
+        self.assertTrue(report["inconclusive"])
+        self.assertEqual(report["match_percent"], 50.0)  # наблюдался только UART TX
+        self.assertIn("GPIO", report["reason"])
+        self.assertIn("UART RX", report["reason"])
+        self.assertEqual(len(report["diff_report"]), 2)
 
 
 if __name__ == "__main__":

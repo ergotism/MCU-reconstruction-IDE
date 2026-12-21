@@ -402,6 +402,37 @@ class TestHardwareEmulatorAndSerial(unittest.TestCase):
         empty_rep = ver.run_full_verification(fw1, fw2, [])
         self.assertFalse(empty_rep["all_passed"])
 
+    def test_equal_empty_simavr_outputs_are_not_equivalent(self):
+        ver = BehavioralVerifier(EmulatorEngine(toolchain=ToolchainPaths()))
+        empty = ExecutionResult(success=True, engine="simavr", is_mock=False)
+        report = ver.compare_executions(empty, empty)
+        self.assertFalse(report["equivalent"])
+        self.assertTrue(report["inconclusive"])
+        self.assertEqual(report["match_percentage"], 0.0)
+        self.assertIn("пустых результатов", report["reason"])
+
+    def test_full_io_observation_can_still_pass_contract(self):
+        ver = BehavioralVerifier(EmulatorEngine(toolchain=ToolchainPaths()))
+        orig = ExecutionResult(
+            success=True,
+            uart_output=b"OK\\r\\n",
+            gpio_trace=[(10, 1, 1)],
+            gpio_output_observed=True,
+            engine="simavr",
+        )
+        recon = ExecutionResult(
+            success=True,
+            uart_output=b"OK\\r\\n",
+            gpio_trace=[(10, 1, 1)],
+            gpio_output_observed=True,
+            engine="simavr",
+        )
+        report = ver.compare_executions(orig, recon)
+        self.assertTrue(report["equivalent"])
+        self.assertFalse(report["inconclusive"])
+        self.assertTrue(report["coverage_complete"])
+        self.assertEqual(report["match_percentage"], 100.0)
+
     def test_avr_round_trip_verify_contract_mocked(self):
         fake_tool = self.tmp / "avr-tool"
         fake_tool.write_bytes(b"")
