@@ -558,3 +558,17 @@ def test_gui_xrefs_graph_and_mainwindow(tmp_path: Path):
     finally:
         config.config_path = orig_path
         config.settings = orig_settings
+
+
+def test_unreliable_is_entry_flag_does_not_promote_generic_function():
+    db = AnalysisDB(mcu_type="atmega328p", architecture="avr")
+    db.functions["0x0000"] = FunctionRecord(
+        address=0, address_hex="0x0000", original_name="reset_handler", is_entry=True
+    )
+    db.functions["0x0100"] = FunctionRecord(
+        address=0x0100, address_hex="0x0100", original_name="sub_0100", is_entry=True
+    )
+
+    graph = build_call_graph(db)
+    assert graph.nodes["0x0000"].role == "entry"
+    assert graph.nodes["0x0100"].role == "normal"

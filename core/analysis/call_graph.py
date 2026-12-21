@@ -102,12 +102,16 @@ def _dot_esc(s: str) -> str:
     return str(s).replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
 
 
-def _classify_func_role(name: str, tags: Sequence[str], is_entry: bool) -> str:
-    if name.startswith(("ISR_", "__vector_")):
-        return "isr"
-    if is_entry or name in ("reset_handler", "main", "setup", "loop", "entry0"):
-        return "entry"
+def _classify_func_role(name: str, tags: Sequence[str], _is_entry: bool) -> str:
     tset = set(tags or ())
+    if name.startswith(("ISR_", "__vector_")) or "isr" in tset:
+        return "isr"
+    # Импортированный флаг `is_entry` ненадёжен в некоторых AnalysisDB:
+    # в предоставленной базе stage6a он выставлен у 86 из 88 функций.
+    # До исправления метаданных используем явные имена корней и тег `entry`,
+    # чтобы не помечать все обычные функции как точки входа.
+    if name in ("reset_handler", "main", "setup", "loop", "entry0") or "entry" in tset:
+        return "entry"
     if "user_code" in tset:
         return "user"
     if "library" in tset or "base_sketch" in tset:
