@@ -151,6 +151,8 @@ class AsmReachabilityReport:
     reachable_addresses: Set[int] = field(default_factory=set)
     reachable_function_entries: Set[int] = field(default_factory=set)
     function_names: Dict[int, str] = field(default_factory=dict)
+    resolved_branches: Dict[int, str] = field(default_factory=dict)
+    nonreturning_calls: Dict[int, int] = field(default_factory=dict)
     unresolved_transfers: Dict[int, str] = field(default_factory=dict)
     truncated: bool = False
 
@@ -256,6 +258,8 @@ def analyze_asm_reachability(
                     return False
         return True
 
+    branch_proofs: Dict[int, str] = {}
+
     def known_branch(address: int) -> bool | None:
         entry = fn_by_address.get(address)
         if entry is None:
@@ -273,7 +277,14 @@ def analyze_asm_reachability(
             }
             if dependencies and not caller_callees_preserve(fn_addr, frozenset(dependencies)):
                 return None
-        return _known_branch_taken(branch_insn, insns, df)
+        decision = _known_branch_taken(branch_insn, insns, df)
+        if decision is not None and index is not None and index > 0:
+            setter = insns[index - 1]
+            branch_proofs[address] = (
+                f"{branch_insn.mnemonic.upper()} {'taken' if decision else 'not taken'}; "
+                f"preceded by {setter.mnemonic.upper()} {setter.ops_raw} at 0x{setter.addr:04X}"
+            )
+        return decision
 
     # A direct callee's return-site is reachable only if its body may return.
     # Nested calls are optimistically assumed to return, which is conservative.
@@ -366,8 +377,11 @@ def analyze_asm_reachability(
             target = resolve_branch_target(insn, labels)
             if target in by_address:
                 pending.append(target)
-                if may_return(target) and fallthrough is not None:
-                    pending.append(fallthrough)
+                if may_return(target):
+                    if fallthrough is not None:
+                        pending.append(fallthrough)
+                else:
+                    report.nonreturning_calls[address] = target
             else:
                 report.unresolved_transfers[address] = mnemonic
                 # Unknown target: do not assume it is non-returning.
@@ -409,5 +423,9 @@ def analyze_asm_reachability(
         int(fn_addr, 16): ctx.func_name_by_addr.get(fn_addr, fn_addr)
         for fn_addr in ctx.func_insns
         if int(fn_addr, 16) in report.reachable_function_entries
+    }
+    report.resolved_branches = {
+        address: proof for address, proof in branch_proofs.items()
+        if address in report.reachable_addresses
     }
     return report

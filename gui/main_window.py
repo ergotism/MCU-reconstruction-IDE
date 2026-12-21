@@ -1762,6 +1762,18 @@ class MainWindow(QMainWindow):
             if entries:
                 lines.append("  Точки входа функций/блоков:")
                 lines.extend(f"    0x{addr:04X}  {name}" for addr, name in entries)
+            if report.resolved_branches:
+                lines.append("  Условия, разрешённые анализом констант:")
+                lines.extend(
+                    f"    0x{addr:04X}: {proof}"
+                    for addr, proof in sorted(report.resolved_branches.items())
+                )
+            if report.nonreturning_calls:
+                lines.append("  Вызовы без достижимого возврата:")
+                lines.extend(
+                    f"    0x{addr:04X} -> 0x{target:04X}"
+                    for addr, target in sorted(report.nonreturning_calls.items())
+                )
             if report.unresolved_transfers:
                 unresolved = ", ".join(
                     f"0x{addr:04X} ({mnemonic})"
