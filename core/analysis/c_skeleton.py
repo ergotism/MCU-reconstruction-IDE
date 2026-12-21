@@ -198,9 +198,15 @@ def generate_c_skeleton(
             body_lines.extend(["}", ""])
             lines.extend(body_lines)
 
-    if not regular_funcs and not isr_funcs:
+    has_main = any(
+        _safe_c_ident(eff, f"sub_{fn.address:04x}") == "main"
+        for fn, eff, _layer in regular_funcs
+    )
+    if not has_main:
         lines.extend([
+            "// Техническая точка входа для сборки скелета; это НЕ реконструированная логика.",
             "int main(void) {",
+            "    // TODO: определить запуск/инициализацию по исходной прошивке или ASM.",
             "    for (;;) {}",
             "}",
             "",
