@@ -1788,6 +1788,12 @@ class MainWindow(QMainWindow):
                     f"    {name}: {count}"
                     for name, count in sorted(report.resolved_indirect_access_counts.items())
                 )
+            if report.inferred_pointer_ranges:
+                lines.append("  Диапазоны адресов, выведенные из простого цикла указателя:")
+                lines.extend(
+                    f"    0x{address:04X}: {description}"
+                    for address, description in sorted(report.inferred_pointer_ranges.items())
+                )
             if report.unresolved_indirect_access_details:
                 lines.append("  Неразрешённые косвенные обращения (инструкция и причина):")
                 lines.extend(

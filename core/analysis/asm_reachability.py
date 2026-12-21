@@ -60,6 +60,65 @@ def parse_flash_byte_map(raw_asm: str) -> Dict[int, int]:
     return result
 
 
+def _infer_x_postincrement_loop_range(
+    store: ParsedInsn, insns: list[ParsedInsn], label_to_addr: Dict[str, int]
+) -> tuple[int, int] | None:
+    """Recognize the narrow AVR idiom `st X+` followed by CPI/CPC/BREQ loop exit.
+
+    Returns [start, stop) only if straight-line setup assigns a constant X and
+    loop comparison uses that exact constant as the exclusive end pointer.
+    """
+    if store.mnemonic.lower() != "st" or len(store.operands) != 2 or store.operands[0].lower() != "x+":
+        return None
+    store_index = next((i for i, ins in enumerate(insns) if ins.addr == store.addr), None)
+    if store_index is None:
+        return None
+    for branch_index in range(store_index + 1, min(len(insns), store_index + 7)):
+        branch = insns[branch_index]
+        if branch.mnemonic.lower() not in {"brne", "breq"}:
+            continue
+        target = resolve_branch_target(branch, label_to_addr)
+        if target is None or target > store.addr:
+            continue
+        loop_start = next((i for i, ins in enumerate(insns) if ins.addr == target), None)
+        if loop_start is None or loop_start > store_index:
+            continue
+        body = insns[store_index + 1:branch_index]
+        if len(body) < 2 or body[-2].mnemonic.lower() != "cpi" or body[-1].mnemonic.lower() != "cpc":
+            continue
+        low_reg = parse_reg(body[-2].operands[0]) if len(body[-2].operands) == 2 else None
+        high_reg = parse_reg(body[-1].operands[0]) if len(body[-1].operands) == 2 else None
+        end_low = parse_imm(body[-2].operands[1]) if len(body[-2].operands) == 2 else None
+        end_high_reg = parse_reg(body[-1].operands[1]) if len(body[-1].operands) == 2 else None
+        if low_reg != 26 or high_reg != 27 or end_low is None or end_high_reg is None:
+            continue
+        # The branch must immediately follow the compare, and comparison order is bytewise X.
+        if body[-1].addr + 2 != branch.addr:
+            continue
+        setup = [ins for ins in insns[:loop_start] if ins.addr < target]
+        constants: Dict[int, int] = {}
+        for ins in setup:
+            if ins.mnemonic.lower() == "ldi" and len(ins.operands) == 2:
+                reg, imm = parse_reg(ins.operands[0]), parse_imm(ins.operands[1])
+                if reg is not None and imm is not None:
+                    constants[reg] = imm & 0xFF
+        if 26 not in constants or 27 not in constants or end_high_reg not in constants:
+            continue
+        start = constants[26] | (constants[27] << 8)
+        stop = end_low | (constants[end_high_reg] << 8)
+        length = stop - start
+        if not (0 < length <= 256 and branch.mnemonic.lower() == "brne"):
+            continue
+        # Do not infer through another X write or a non-compare body operation.
+        if any(ins.mnemonic.lower() in {"ldi", "mov", "movw", "adiw", "sbiw", "ld", "ldd"} and
+               (any(parse_reg(op) in {26, 27} for op in ins.operands[:1]) or
+                ins.mnemonic.lower() == "movw" and parse_reg(ins.operands[0]) == 26)
+               for ins in body):
+            continue
+        return start, stop
+    return None
+
+
 def _known_branch_taken(insn: ParsedInsn, insns, dataflow) -> bool | None:
     """Resolve common AVR branches after an adjacent, constant flag setter."""
     branch = insn.mnemonic.lower()
@@ -190,6 +249,7 @@ class AsmReachabilityReport:
     indirect_memory_accesses: int = 0
     unresolved_indirect_memory_accesses: int = 0
     unresolved_indirect_access_details: Dict[int, str] = field(default_factory=dict)
+    inferred_pointer_ranges: Dict[int, str] = field(default_factory=dict)
     unresolved_transfers: Dict[int, str] = field(default_factory=dict)
     truncated: bool = False
 
@@ -474,6 +534,7 @@ def analyze_asm_reachability(
     indirect_memory_accesses = 0
     unresolved_indirect_memory_accesses = 0
     unresolved_indirect_details: Dict[int, str] = {}
+    inferred_pointer_ranges: Dict[int, str] = {}
     resolved_indirect_counts: Counter[str] = Counter()
     for address in report.reachable_addresses:
         item = by_address[address]
@@ -527,6 +588,12 @@ def analyze_asm_reachability(
                             if base is not None:
                                 effective_address = (base + displacement) & 0xFFFF
             if effective_address is None:
+                loop_range = _infer_x_postincrement_loop_range(item, fn_by_address[address][1], labels) if mnemonic == "st" else None
+                if loop_range is not None:
+                    start, stop = loop_range
+                    if all(ctx.hw_defs.is_sram(addr) for addr in range(start, stop)):
+                        inferred_pointer_ranges[address] = f"SRAM[0x{start:04X}..0x{stop - 1:04X}]:write ({stop - start} bytes)"
+                        continue
                 unresolved_indirect_memory_accesses += 1
                 pointer = parse_ptr_operand(pointer_operand)
                 displaced = parse_disp_operand(pointer_operand)
@@ -557,4 +624,5 @@ def analyze_asm_reachability(
     report.indirect_memory_accesses = indirect_memory_accesses
     report.unresolved_indirect_memory_accesses = unresolved_indirect_memory_accesses
     report.unresolved_indirect_access_details = dict(sorted(unresolved_indirect_details.items()))
+    report.inferred_pointer_ranges = dict(sorted(inferred_pointer_ranges.items()))
     return report
