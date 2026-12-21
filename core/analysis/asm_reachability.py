@@ -123,6 +123,26 @@ def _infer_x_postincrement_loop_range(
     return None
 
 
+def _fallthrough_analysis_groups(func_insns, next_address: Dict[int, int]):
+    """Join adjacent parser function slices when execution can fall through their label boundary."""
+    ordered = sorted(
+        ((int(address, 16), address, insns) for address, insns in func_insns.items() if insns),
+        key=lambda item: item[0],
+    )
+    groups = []
+    stopping = {"ret", "reti", "jmp", "rjmp", "ijmp", "eijmp"}
+    for item in ordered:
+        if groups:
+            previous = groups[-1][-1][2][-1]
+            current_first = item[2][0]
+            if (next_address.get(previous.addr) == current_first.addr
+                    and previous.mnemonic.lower() not in stopping):
+                groups[-1].append(item)
+                continue
+        groups.append([item])
+    return groups
+
+
 def _known_branch_taken(insn: ParsedInsn, insns, dataflow) -> bool | None:
     """Resolve common AVR branches after an adjacent, constant flag setter."""
     branch = insn.mnemonic.lower()
@@ -318,10 +338,13 @@ def analyze_asm_reachability(
     }
     flash_bytes = parse_flash_byte_map(raw_asm)
     fn_by_address: Dict[int, tuple[str, list[ParsedInsn], object]] = {}
-    for fn_addr, insns in ctx.func_insns.items():
+    for group in _fallthrough_analysis_groups(ctx.func_insns, next_address):
+        fn_addr = group[0][1]
+        insns = [insn for _addr, _name, part in group for insn in part]
         df = analyze_function_dataflow(fn_addr, insns, labels, flash_bytes=flash_bytes)
-        for insn in insns:
-            fn_by_address[int(insn.addr)] = (fn_addr, insns, df)
+        for _start, name, part in group:
+            for insn in part:
+                fn_by_address[int(insn.addr)] = (name, insns, df)
 
     fn_by_int = {int(address, 16): (address, insns) for address, insns in ctx.func_insns.items()}
     preserve_cache: Dict[tuple[int, frozenset[int]], bool] = {}
