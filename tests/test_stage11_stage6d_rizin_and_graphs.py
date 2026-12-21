@@ -468,6 +468,14 @@ def test_gui_xrefs_graph_and_mainwindow(tmp_path: Path):
     assert gw.cmb_mode.currentData() == "cfg"
     assert gw._current_graph.kind == "cfg"
     assert len(gw._current_graph.nodes) >= 3
+    assert gw.btn_zoom_in is not None
+    before_zoom = abs(gw.view.transform().m11())
+    gw.btn_zoom_in.click()
+    assert abs(gw.view.transform().m11()) > before_zoom
+    for _ in range(80):
+        gw.view.apply_zoom(1.2)
+    assert abs(gw.view.transform().m11()) <= 30.0
+    assert gw._edge_pen(gw._current_graph.edges[0], highlighted=False).widthF() >= 2.0
     dot_path = tmp_path / "g.dot"
     png_path = tmp_path / "g.png"
     with patch("PySide6.QtWidgets.QFileDialog.getSaveFileName", return_value=(str(dot_path), "")):
