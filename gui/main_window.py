@@ -1788,6 +1788,12 @@ class MainWindow(QMainWindow):
                     f"    {name}: {count}"
                     for name, count in sorted(report.resolved_indirect_access_counts.items())
                 )
+            if report.unresolved_indirect_access_details:
+                lines.append("  Неразрешённые косвенные обращения (инструкция и причина):")
+                lines.extend(
+                    f"    0x{address:04X}: {detail}"
+                    for address, detail in sorted(report.unresolved_indirect_access_details.items())
+                )
             if report.truncated:
                 lines.append("  ВНИМАНИЕ: анализ остановлен по лимиту; результат неполный.")
             entries = sorted(report.function_names.items())

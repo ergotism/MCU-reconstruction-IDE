@@ -189,6 +189,7 @@ class AsmReachabilityReport:
     resolved_indirect_access_counts: Dict[str, int] = field(default_factory=dict)
     indirect_memory_accesses: int = 0
     unresolved_indirect_memory_accesses: int = 0
+    unresolved_indirect_access_details: Dict[int, str] = field(default_factory=dict)
     unresolved_transfers: Dict[int, str] = field(default_factory=dict)
     truncated: bool = False
 
@@ -472,6 +473,7 @@ def analyze_asm_reachability(
     sram_counts: Counter[int] = Counter()
     indirect_memory_accesses = 0
     unresolved_indirect_memory_accesses = 0
+    unresolved_indirect_details: Dict[int, str] = {}
     resolved_indirect_counts: Counter[str] = Counter()
     for address in report.reachable_addresses:
         item = by_address[address]
@@ -526,6 +528,13 @@ def analyze_asm_reachability(
                                 effective_address = (base + displacement) & 0xFFFF
             if effective_address is None:
                 unresolved_indirect_memory_accesses += 1
+                pointer = parse_ptr_operand(pointer_operand)
+                displaced = parse_disp_operand(pointer_operand)
+                pair_low = pointer[0] if pointer is not None else displaced[0] if displaced is not None else None
+                pair_name = {26: "X", 28: "Y", 30: "Z"}.get(pair_low, "unknown")
+                unresolved_indirect_details[address] = (
+                    f"{mnemonic} {', '.join(ops)}: {pair_name} base is not a known constant here"
+                )
             else:
                 access = "read" if mnemonic in {"ld", "ldd"} else "write"
                 info = ctx.hw_defs.lookup_mem(effective_address)
@@ -536,6 +545,10 @@ def analyze_asm_reachability(
                     resolved_indirect_counts[f"SRAM[0x{effective_address:04X}]:{access}"] += 1
                 else:
                     unresolved_indirect_memory_accesses += 1
+                    unresolved_indirect_details[address] = (
+                        f"{mnemonic} {', '.join(ops)}: computed address 0x{effective_address:04X} "
+                        "is outside the known peripheral/SRAM map"
+                    )
 
     report.mnemonic_counts = dict(sorted(mnemonic_counts.items()))
     report.peripheral_access_counts = dict(sorted(peripheral_counts.items()))
@@ -543,4 +556,5 @@ def analyze_asm_reachability(
     report.resolved_indirect_access_counts = dict(sorted(resolved_indirect_counts.items()))
     report.indirect_memory_accesses = indirect_memory_accesses
     report.unresolved_indirect_memory_accesses = unresolved_indirect_memory_accesses
+    report.unresolved_indirect_access_details = dict(sorted(unresolved_indirect_details.items()))
     return report
