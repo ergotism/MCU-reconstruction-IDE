@@ -1,8 +1,8 @@
 """Conservative instruction-level reachability for textual AVR assembly.
 
 This is an analysis aid, not a complete proof of runtime reachability. It uses
-intra-function constant data-flow for a narrow ADIW/SBIW-to-BREQ/BRNE pattern;
-other conditions remain conservative. Direct calls include the callee and, when
+intra-function constant data-flow for adjacent ADIW/SBIW/CP/CPI-to-branch
+patterns; other conditions remain conservative. Direct calls include the callee and, when
 its body may return, the return-site. Interrupt-enable state is not inferred.
 """
 from __future__ import annotations
@@ -30,30 +30,56 @@ _STOP_MNEMS = frozenset({"ret", "reti", "ijmp", "eijmp"})
 _INDIRECT_CALL_MNEMS = frozenset({"icall", "eicall"})
 
 
-def _known_zero_branch_taken(insn: ParsedInsn, insns, dataflow) -> bool | None:
-    """Resolve BREQ/BRNE after constant ADIW/SBIW; return None if unknown."""
-    if insn.mnemonic.lower() not in {"breq", "brne"} or dataflow is None or dataflow.simplified:
+def _known_branch_taken(insn: ParsedInsn, insns, dataflow) -> bool | None:
+    """Resolve selected branch conditions after an adjacent constant flag-setter."""
+    branch = insn.mnemonic.lower()
+    supported = {"breq", "brne", "brcs", "brcc", "brlo", "brsh"}
+    if branch not in supported or dataflow is None or dataflow.simplified:
         return None
     index = next((i for i, item in enumerate(insns) if item.addr == insn.addr), None)
     if index is None or index == 0 or index >= len(dataflow.regs_before):
         return None
     previous = insns[index - 1]
-    if previous.mnemonic.lower() not in {"adiw", "sbiw"} or len(previous.operands) != 2:
-        return None
-    # ADIW/SBIW are one-word AVR instructions; another instruction could modify SREG.
     if previous.addr + 2 != insn.addr:
-        return None
-    low = parse_reg(previous.operands[0])
-    amount = parse_imm(previous.operands[1])
-    if low is None or low % 2 or amount is None or low + 1 >= 32:
-        return None
+        return None  # the immediately previous one-word instruction must set SREG
     before = dataflow.regs_before[index - 1]
-    if before[low] < 0 or before[low + 1] < 0:
+    setter = previous.mnemonic.lower()
+    zero = carry = None
+
+    if setter in {"adiw", "sbiw"} and len(previous.operands) == 2:
+        low = parse_reg(previous.operands[0])
+        amount = parse_imm(previous.operands[1])
+        if low is None or low % 2 or amount is None or low + 1 >= 32:
+            return None
+        if before[low] < 0 or before[low + 1] < 0:
+            return None
+        pair = before[low] | (before[low + 1] << 8)
+        result = (pair + amount) & 0xFFFF if setter == "adiw" else (pair - amount) & 0xFFFF
+        zero = result == 0
+    elif setter == "cp" and len(previous.operands) == 2:
+        left, right = (parse_reg(op) for op in previous.operands)
+        if left is None or right is None or before[left] < 0 or before[right] < 0:
+            return None
+        difference = before[left] - before[right]
+        zero, carry = (difference & 0xFF) == 0, difference < 0
+    elif setter == "cpi" and len(previous.operands) == 2:
+        left, immediate = parse_reg(previous.operands[0]), parse_imm(previous.operands[1])
+        if left is None or immediate is None or before[left] < 0:
+            return None
+        difference = before[left] - (immediate & 0xFF)
+        zero, carry = (difference & 0xFF) == 0, difference < 0
+    else:
         return None
-    pair = before[low] | (before[low + 1] << 8)
-    result = (pair + amount) & 0xFFFF if previous.mnemonic.lower() == "adiw" else (pair - amount) & 0xFFFF
-    zero = result == 0
-    return zero if insn.mnemonic.lower() == "breq" else not zero
+
+    if branch == "breq" and zero is not None:
+        return zero
+    if branch == "brne" and zero is not None:
+        return not zero
+    if branch in {"brcs", "brlo"} and carry is not None:
+        return carry
+    if branch in {"brcc", "brsh"} and carry is not None:
+        return not carry
+    return None
 
 
 @dataclass
@@ -83,8 +109,8 @@ def analyze_asm_reachability(
     """Walk a conservative instruction CFG from one or more byte-address roots.
 
     Direct calls include the callee and include the return-site only if a
-    conservative body walk finds a possible RET. A narrow constant ADIW/SBIW
-    followed by BREQ/BRNE is resolved using intra-function data-flow; other
+    conservative body walk finds a possible RET. Adjacent constant ADIW/SBIW/CP/CPI
+    flag-setting instructions resolve supported BREQ/BRNE/BRCS/BRCC branches; other
     conditional branches take both paths. Indirect jumps are recorded and stop
     that path. Entry points are
     instruction addresses, not function names; pass the RESET handler address,
@@ -176,7 +202,21 @@ def analyze_asm_reachability(
         fn_addr, insns, df = entry
         if not caller_callees_preserve(fn_addr, frozenset({28, 29})):
             return None
-        return _known_zero_branch_taken(by_address[address], insns, df)
+        branch_insn = by_address[address]
+        if branch_insn.mnemonic.lower() not in {"breq", "brne"}:
+            index = next((i for i, item in enumerate(insns) if item.addr == address), None)
+            if index is not None and index > 0:
+                setter = insns[index - 1]
+                dependencies = set()
+                if setter.mnemonic.lower() == "cp":
+                    dependencies.update(r for op in setter.operands if (r := parse_reg(op)) is not None)
+                elif setter.mnemonic.lower() == "cpi":
+                    reg = parse_reg(setter.operands[0]) if setter.operands else None
+                    if reg is not None:
+                        dependencies.add(reg)
+                if dependencies and not caller_callees_preserve(fn_addr, frozenset(dependencies)):
+                    return None
+        return _known_branch_taken(branch_insn, insns, df)
 
     # A direct callee's return-site is reachable only if its body may return.
     # Nested calls are optimistically assumed to return, which is conservative.
