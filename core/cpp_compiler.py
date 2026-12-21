@@ -17,9 +17,45 @@ _FORBIDDEN_PP_RE = re.compile(r"^\s*#\s*(?:include_next|embed)\b", re.IGNORECASE
 _WINDOWS_DRIVE_RE = re.compile(r"^[a-zA-Z]:[\\/]")
 _INLINE_ASM_INC_RE = re.compile(r'(?:^|["\s;])\.(?:incbin|include)\b', re.IGNORECASE)
 _BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_RIZIN_DOTTED_SYMBOL_RE = re.compile(r"\b(fcn|sym|sub|loc|int)\.([0-9a-fA-F]{4,})\b")
+_UNDEFINED_TYPE_RE = re.compile(r"\bundefined([1248]?)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
 
 _COMPILE_TIMEOUT_SEC = 30
 _OBJCOPY_TIMEOUT_SEC = 30
+
+
+def normalize_cpp_identifiers(cpp_code: str) -> tuple[str, list[str]]:
+    """Repairs common non-C identifiers emitted from Rizin/Ghidra pseudocode.
+
+    This is a syntax-only compatibility pass: it does not infer function behavior.
+    """
+    source = str(cpp_code or "")
+    notes: list[str] = []
+
+    def replace_dotted_symbol(match: re.Match[str]) -> str:
+        prefix, address = match.groups()
+        notes.append(f"{match.group(0)} → {prefix}_{address}")
+        return f"{prefix}_{address}"
+
+    source = _RIZIN_DOTTED_SYMBOL_RE.sub(replace_dotted_symbol, source)
+
+    undefined_types: set[str] = set()
+
+    def replace_undefined_type(match: re.Match[str]) -> str:
+        suffix, variable = match.groups()
+        mapped = {"1": "uint8_t", "2": "uint16_t", "4": "uint32_t", "8": "uint64_t"}.get(suffix, "uint8_t")
+        undefined_types.add(suffix or "unknown")
+        return f"{mapped} {variable}"
+
+    source = _UNDEFINED_TYPE_RE.sub(replace_undefined_type, source)
+    if undefined_types:
+        if "#include <stdint.h>" not in source and "#include <cstdint>" not in source:
+            source = "#include <stdint.h>\n" + source
+        notes.append(
+            "AI pseudo-типы undefined заменены на ближайший беззнаковый тип фиксированной ширины "
+            "(проверьте ширину/знаковость параметров вручную)."
+        )
+    return source, notes
 
 
 def check_cpp_safety(cpp_code: str) -> str | None:
@@ -97,6 +133,7 @@ class CppCompiler:
         safety_err = check_cpp_safety(cpp_code)
         if safety_err:
             return {"success": False, "stage": "security_check", "error": safety_err}
+        cpp_code, normalization_notes = normalize_cpp_identifiers(cpp_code)
 
         if not self.check_tools():
             return {"success": False, "error": "avr-gcc / avr-g++ не найден в системе."}
@@ -158,6 +195,8 @@ class CppCompiler:
                     "success": False,
                     "stage": "compilation",
                     "error": res.stderr.strip(),
+                    "normalized_source": cpp_code,
+                    "normalization_notes": normalization_notes,
                 }
 
             objcopy = self.objcopy_path or find_tool("avr-objcopy", self.custom_bin_dir)
@@ -197,7 +236,12 @@ class CppCompiler:
             if res_copy.returncode != 0:
                 return {"success": False, "stage": "objcopy", "error": res_copy.stderr.strip()}
 
-        return {"success": True, "hex_path": output_hex}
+        return {
+            "success": True,
+            "hex_path": output_hex,
+            "normalized_source": cpp_code,
+            "normalization_notes": normalization_notes,
+        }
 
     def check_syntax(
         self,
@@ -209,6 +253,7 @@ class CppCompiler:
         safety_err = check_cpp_safety(cpp_code)
         if safety_err:
             return {"success": False, "stage": "security_check", "error": safety_err, "diagnostics": []}
+        cpp_code, normalization_notes = normalize_cpp_identifiers(cpp_code)
 
         if not self.check_tools():
             return {
@@ -273,4 +318,6 @@ class CppCompiler:
             "diagnostics": diag_lines,
             "warnings": sum(1 for d in diag_lines if d["severity"] == "warning"),
             "errors": sum(1 for d in diag_lines if "error" in d["severity"]),
+            "normalized_source": cpp_code,
+            "normalization_notes": normalization_notes,
         }
