@@ -14,6 +14,16 @@ from typing import List, Optional
 from core.analysis.analysis_db import AnalysisDB
 from core.mcu_profiles import get_mcu_profile
 
+# Machine-readable warning carried into saved/generated sources so the GUI can
+# distinguish a compilable analysis scaffold from reconstructed firmware.
+SKELETON_STATUS_MARKER = "// RECONSTRUCTION_STATUS: ANALYSIS_SKELETON_NONFUNCTIONAL"
+
+
+def is_analysis_skeleton_source(source: str) -> bool:
+    """Return True only for sources emitted by this non-functional skeleton generator."""
+    return SKELETON_STATUS_MARKER in str(source or "")
+
+
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PROTO_RE = re.compile(
     r"^(?:static\s+)?(?P<ret>[A-Za-z_][A-Za-z0-9_\s\*]*?[\s\*])"
@@ -74,6 +84,7 @@ def generate_c_skeleton(
         lines.append(f" * Плата: {board_id}")
     lines.extend([
         " * Используйте как отправную точку для ручной реконструкции логики.",
+        f" {SKELETON_STATUS_MARKER}",
         " */",
         "",
     ])

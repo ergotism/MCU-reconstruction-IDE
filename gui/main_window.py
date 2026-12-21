@@ -27,7 +27,7 @@ from core.ai.firmware_agent import FirmwareAgent, apply_proposed_changes
 from core.analysis.analysis_db import AnalysisDB, normalize_address
 from core.analysis.avr_hardware_defs import get_hardware_defs
 from core.analysis.binary_inspector import BinaryInspector
-from core.analysis.c_skeleton import generate_c_skeleton
+from core.analysis.c_skeleton import generate_c_skeleton, is_analysis_skeleton_source
 from core.analysis.code_tools import (
     extract_asm_label,
     extract_asm_line_address,
@@ -2305,6 +2305,20 @@ class MainWindow(QMainWindow):
         code = self.cpp_editor.toPlainText()
         if not code.strip():
             return
+
+        if is_analysis_skeleton_source(code):
+            answer = QMessageBox.warning(
+                self,
+                "Компиляция каркаса анализа",
+                "Этот файл — автоматически созданный каркас: тела функций содержат TODO, "
+                "а точка входа может быть технической заглушкой. Успешная компиляция даст HEX, "
+                "но не восстановленную прошивку и не подтверждение её поведения.\n\n"
+                "Продолжить только для проверки компилятора/каркаса?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
         if not self.current_project_dir:
             QMessageBox.warning(self, "Внимание", "Сначала создайте или откройте проект.")
             return
@@ -2460,9 +2474,14 @@ class MainWindow(QMainWindow):
 
         elif w_type == "compile_cpp":
             if res.get("success"):
-                self._auto_commit("Compile reconstructed C++ OK")
-                self.statusBar().showMessage("C++ успешно скомпилирован!")
-                QMessageBox.information(self, "Build OK", "Реконструированный C++ успешно собран в .HEX!")
+                self._auto_commit("Compile C++ to HEX")
+                self.statusBar().showMessage("C++ скомпилирован в HEX.")
+                QMessageBox.information(
+                    self,
+                    "Компиляция успешна",
+                    "C++ скомпилирован в .HEX. Это подтверждает успешную сборку, "
+                    "но само по себе не доказывает функциональную эквивалентность прошивке.",
+                )
             else:
                 self.statusBar().showMessage("Ошибка компиляции C++.")
                 QMessageBox.critical(self, "Build Error", f"Ошибка компиляции:\n{res.get('error')}")
