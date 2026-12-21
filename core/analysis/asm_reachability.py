@@ -81,23 +81,27 @@ def _infer_x_postincrement_loop_range(
         if target is None or target > store.addr:
             continue
         loop_start = next((i for i, ins in enumerate(insns) if ins.addr == target), None)
-        if loop_start is None or loop_start > store_index:
+        # Keep this recognizer deliberately narrow: the loop target must be the
+        # store itself, so no unmodelled instruction can alter X or the bound.
+        if loop_start is None or loop_start != store_index:
             continue
         body = insns[store_index + 1:branch_index]
-        if len(body) < 2 or body[-2].mnemonic.lower() != "cpi" or body[-1].mnemonic.lower() != "cpc":
+        if len(body) != 2 or body[0].mnemonic.lower() != "cpi" or body[1].mnemonic.lower() != "cpc":
             continue
         low_reg = parse_reg(body[-2].operands[0]) if len(body[-2].operands) == 2 else None
         high_reg = parse_reg(body[-1].operands[0]) if len(body[-1].operands) == 2 else None
         end_low = parse_imm(body[-2].operands[1]) if len(body[-2].operands) == 2 else None
         end_high_reg = parse_reg(body[-1].operands[1]) if len(body[-1].operands) == 2 else None
-        if low_reg != 26 or high_reg != 27 or end_low is None or end_high_reg is None:
+        if low_reg != 26 or high_reg != 27 or end_low is None or end_high_reg is None or end_high_reg in {26, 27}:
             continue
         # The branch must immediately follow the compare, and comparison order is bytewise X.
-        if body[-1].addr + 2 != branch.addr:
+        if body[-2].addr + 2 != body[-1].addr or body[-1].addr + 2 != branch.addr:
             continue
-        setup = [ins for ins in insns[:loop_start] if ins.addr < target]
         constants: Dict[int, int] = {}
-        for ins in setup:
+        for ins in insns[:loop_start]:
+            reads, writes, _ = avr_insn_rw(ins)
+            for reg in writes:
+                constants.pop(reg, None)
             if ins.mnemonic.lower() == "ldi" and len(ins.operands) == 2:
                 reg, imm = parse_reg(ins.operands[0]), parse_imm(ins.operands[1])
                 if reg is not None and imm is not None:
