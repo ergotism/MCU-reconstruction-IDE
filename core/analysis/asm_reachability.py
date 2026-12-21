@@ -1,8 +1,9 @@
 """Conservative instruction-level reachability for textual AVR assembly.
 
-This is an analysis aid, not a proof of runtime reachability: conditional branches
-are followed both ways, and direct calls include both callee and continuation.
-Value propagation and interrupt-enable state are intentionally not inferred.
+This is an analysis aid, not a complete proof of runtime reachability. It uses
+intra-function constant data-flow for a narrow ADIW/SBIW-to-BREQ/BRNE pattern;
+other conditions remain conservative. Direct calls include the callee and, when
+its body may return, the return-site. Interrupt-enable state is not inferred.
 """
 from __future__ import annotations
 
@@ -12,7 +13,14 @@ from typing import Dict, Iterable, Set
 
 from core.analysis.analysis_db import AnalysisDB
 from core.analysis.avr_hardware_defs import HardwareDefs
-from core.analysis.dataflow import is_cond_branch, resolve_branch_target
+from core.analysis.dataflow import (
+    analyze_function_dataflow,
+    avr_insn_rw,
+    is_cond_branch,
+    parse_imm,
+    parse_reg,
+    resolve_branch_target,
+)
 from core.analysis.static_analyzer import AnalysisContext, ParsedInsn, _parse_asm_into_context
 
 _CALL_MNEMS = frozenset({"call", "rcall"})
@@ -20,6 +28,32 @@ _UNCOND_MNEMS = frozenset({"jmp", "rjmp"})
 _SKIP_MNEMS = frozenset({"sbic", "sbis", "sbrc", "sbrs", "cpse"})
 _STOP_MNEMS = frozenset({"ret", "reti", "ijmp", "eijmp"})
 _INDIRECT_CALL_MNEMS = frozenset({"icall", "eicall"})
+
+
+def _known_zero_branch_taken(insn: ParsedInsn, insns, dataflow) -> bool | None:
+    """Resolve BREQ/BRNE after constant ADIW/SBIW; return None if unknown."""
+    if insn.mnemonic.lower() not in {"breq", "brne"} or dataflow is None or dataflow.simplified:
+        return None
+    index = next((i for i, item in enumerate(insns) if item.addr == insn.addr), None)
+    if index is None or index == 0 or index >= len(dataflow.regs_before):
+        return None
+    previous = insns[index - 1]
+    if previous.mnemonic.lower() not in {"adiw", "sbiw"} or len(previous.operands) != 2:
+        return None
+    # ADIW/SBIW are one-word AVR instructions; another instruction could modify SREG.
+    if previous.addr + 2 != insn.addr:
+        return None
+    low = parse_reg(previous.operands[0])
+    amount = parse_imm(previous.operands[1])
+    if low is None or low % 2 or amount is None or low + 1 >= 32:
+        return None
+    before = dataflow.regs_before[index - 1]
+    if before[low] < 0 or before[low + 1] < 0:
+        return None
+    pair = before[low] | (before[low + 1] << 8)
+    result = (pair + amount) & 0xFFFF if previous.mnemonic.lower() == "adiw" else (pair - amount) & 0xFFFF
+    zero = result == 0
+    return zero if insn.mnemonic.lower() == "breq" else not zero
 
 
 @dataclass
@@ -46,9 +80,11 @@ def analyze_asm_reachability(
 ) -> AsmReachabilityReport:
     """Walk a conservative instruction CFG from one or more byte-address roots.
 
-    Direct calls are treated as two possible edges (callee and return-site), so
-    this computes a safe over-approximation rather than call/return-sensitive
-    execution. Indirect jumps are recorded and stop that path. Entry points are
+    Direct calls include the callee and include the return-site only if a
+    conservative body walk finds a possible RET. A narrow constant ADIW/SBIW
+    followed by BREQ/BRNE is resolved using intra-function data-flow; other
+    conditional branches take both paths. Indirect jumps are recorded and stop
+    that path. Entry points are
     instruction addresses, not function names; pass the RESET handler address,
     not zero, when the vector table itself should not be traversed as code.
     """
@@ -87,6 +123,111 @@ def analyze_asm_reachability(
         for label, address in ctx.label_to_addr.items()
         if isinstance(address, str) and address.lower().startswith("0x")
     }
+    fn_by_address: Dict[int, tuple[str, list[ParsedInsn], object]] = {}
+    for fn_addr, insns in ctx.func_insns.items():
+        df = analyze_function_dataflow(fn_addr, insns, labels)
+        for insn in insns:
+            fn_by_address[int(insn.addr)] = (fn_addr, insns, df)
+
+    fn_by_int = {int(address, 16): (address, insns) for address, insns in ctx.func_insns.items()}
+    preserve_cache: Dict[tuple[int, frozenset[int]], bool] = {}
+
+    def preserves_through_callee(target: int, regs: frozenset[int], stack: frozenset[int] = frozenset()) -> bool:
+        key = (target, regs)
+        if key in preserve_cache:
+            return preserve_cache[key]
+        entry = fn_by_int.get(target)
+        if entry is None or target in stack:
+            return False
+        _name, callee_insns = entry
+        next_stack = stack | {target}
+        for item in callee_insns:
+            _reads, writes, _sinks = avr_insn_rw(item)
+            if writes & regs:
+                preserve_cache[key] = False
+                return False
+            if item.mnemonic.lower() in _INDIRECT_CALL_MNEMS:
+                preserve_cache[key] = False
+                return False
+            if item.mnemonic.lower() in _CALL_MNEMS:
+                nested = resolve_branch_target(item, labels)
+                if nested is None or not preserves_through_callee(nested, regs, next_stack):
+                    preserve_cache[key] = False
+                    return False
+        preserve_cache[key] = True
+        return True
+
+    def caller_callees_preserve(fn_addr: str, regs: frozenset[int]) -> bool:
+        for item in ctx.func_insns.get(fn_addr, []):
+            if item.mnemonic.lower() in _INDIRECT_CALL_MNEMS:
+                return False
+            if item.mnemonic.lower() in _CALL_MNEMS:
+                target = resolve_branch_target(item, labels)
+                if target is None or not preserves_through_callee(target, regs):
+                    return False
+        return True
+
+    def known_branch(address: int) -> bool | None:
+        entry = fn_by_address.get(address)
+        if entry is None:
+            return None
+        fn_addr, insns, df = entry
+        if not caller_callees_preserve(fn_addr, frozenset({28, 29})):
+            return None
+        return _known_zero_branch_taken(by_address[address], insns, df)
+
+    # A direct callee's return-site is reachable only if its body may return.
+    # Nested calls are optimistically assumed to return, which is conservative.
+    may_return_cache: Dict[int, bool] = {}
+
+    def may_return(start: int) -> bool:
+        if start in may_return_cache:
+            return may_return_cache[start]
+        seen: Set[int] = set()
+        queue = deque([start])
+        while queue:
+            pc = queue.popleft()
+            if pc in seen or pc not in by_address:
+                continue
+            seen.add(pc)
+            item = by_address[pc]
+            mnemonic = item.mnemonic.lower()
+            fallthrough = next_address.get(pc)
+            if mnemonic in {"ret", "reti"}:
+                may_return_cache[start] = True
+                return True
+            if mnemonic in {"ijmp", "eijmp"}:
+                continue
+            if mnemonic in _UNCOND_MNEMS:
+                target = resolve_branch_target(item, labels)
+                if target in by_address:
+                    queue.append(target)
+                continue
+            if mnemonic in _CALL_MNEMS or mnemonic in _INDIRECT_CALL_MNEMS:
+                # Do not recursively inspect nested callees here; if this
+                # function reaches its continuation, it may return.
+                if fallthrough is not None:
+                    queue.append(fallthrough)
+                continue
+            if is_cond_branch(mnemonic):
+                decision = known_branch(pc)
+                target = resolve_branch_target(item, labels)
+                if decision is not False and target in by_address:
+                    queue.append(target)
+                if decision is not True and fallthrough is not None:
+                    queue.append(fallthrough)
+                continue
+            if mnemonic in _SKIP_MNEMS:
+                if fallthrough is not None:
+                    queue.append(fallthrough)
+                    skip_end = next_address.get(fallthrough)
+                    if skip_end is not None:
+                        queue.append(skip_end)
+                continue
+            if fallthrough is not None:
+                queue.append(fallthrough)
+        may_return_cache[start] = False
+        return False
 
     roots: Set[int] = set()
     for entry in entry_addresses:
@@ -126,10 +267,13 @@ def analyze_asm_reachability(
             target = resolve_branch_target(insn, labels)
             if target in by_address:
                 pending.append(target)
+                if may_return(target) and fallthrough is not None:
+                    pending.append(fallthrough)
             else:
                 report.unresolved_transfers[address] = mnemonic
-            if fallthrough is not None:
-                pending.append(fallthrough)
+                # Unknown target: do not assume it is non-returning.
+                if fallthrough is not None:
+                    pending.append(fallthrough)
             continue
         if mnemonic in _INDIRECT_CALL_MNEMS:
             report.unresolved_transfers[address] = mnemonic
@@ -137,12 +281,14 @@ def analyze_asm_reachability(
                 pending.append(fallthrough)
             continue
         if is_cond_branch(mnemonic):
+            decision = known_branch(address)
             target = resolve_branch_target(insn, labels)
-            if target in by_address:
-                pending.append(target)
-            else:
-                report.unresolved_transfers[address] = mnemonic
-            if fallthrough is not None:
+            if decision is not False:
+                if target in by_address:
+                    pending.append(target)
+                else:
+                    report.unresolved_transfers[address] = mnemonic
+            if decision is not True and fallthrough is not None:
                 pending.append(fallthrough)
             continue
         if mnemonic in _SKIP_MNEMS:
