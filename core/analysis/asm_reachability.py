@@ -62,6 +62,8 @@ class AsmReachabilityReport:
 
     entry_addresses: Set[int] = field(default_factory=set)
     reachable_addresses: Set[int] = field(default_factory=set)
+    reachable_function_entries: Set[int] = field(default_factory=set)
+    function_names: Dict[int, str] = field(default_factory=dict)
     unresolved_transfers: Dict[int, str] = field(default_factory=dict)
     truncated: bool = False
 
@@ -301,4 +303,14 @@ def analyze_asm_reachability(
         if fallthrough is not None:
             pending.append(fallthrough)
 
+    report.reachable_function_entries = {
+        int(fn_addr, 16)
+        for fn_addr in ctx.func_insns
+        if int(fn_addr, 16) in report.reachable_addresses
+    }
+    report.function_names = {
+        int(fn_addr, 16): ctx.func_name_by_addr.get(fn_addr, fn_addr)
+        for fn_addr in ctx.func_insns
+        if int(fn_addr, 16) in report.reachable_function_entries
+    }
     return report
