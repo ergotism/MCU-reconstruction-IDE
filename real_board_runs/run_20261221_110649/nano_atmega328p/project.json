@@ -1,0 +1,15 @@
+{
+    "project_name": "verify_nano_110709",
+    "target_mcu": "atmega328p",
+    "board_id": "nano_new",
+    "f_cpu": 16000000,
+    "created_at": "2026-12-21T11:07:09.691952",
+    "original_firmware": "original_raw_flash_dump.hex",
+    "sha256": "e581f6abde1fa77714322b28c4cdd64ff4ffa5f9ac445acd258303067e3d2ee3",
+    "eeprom_dump": "original_eeprom.hex",
+    "eeprom_sha256": "2cbc13477f8bd7c30076d2ba041a8a0a0480b0d860d48451a28ea45cb2b689e1",
+    "verification_status": {
+        "asm_bit_exact": true,
+        "io_behavioral": false
+    }
+}
