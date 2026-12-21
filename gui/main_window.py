@@ -1778,8 +1778,15 @@ class MainWindow(QMainWindow):
                 lines.append(f"  Прямые обращения к SRAM: {sram_text}")
             if report.indirect_memory_accesses:
                 lines.append(
-                    f"  Непрямые обращения через указатели: {report.indirect_memory_accesses} "
-                    "(адреса пока не разрешены этим отчётом)"
+                    f"  Непрямые обращения через указатели: {report.indirect_memory_accesses}; "
+                    f"разрешено {report.indirect_memory_accesses - report.unresolved_indirect_memory_accesses}, "
+                    f"не разрешено {report.unresolved_indirect_memory_accesses}"
+                )
+            if report.resolved_indirect_access_counts:
+                lines.append("  Разрешённые обращения через указатели:")
+                lines.extend(
+                    f"    {name}: {count}"
+                    for name, count in sorted(report.resolved_indirect_access_counts.items())
                 )
             if report.truncated:
                 lines.append("  ВНИМАНИЕ: анализ остановлен по лимиту; результат неполный.")

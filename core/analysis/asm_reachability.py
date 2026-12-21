@@ -7,6 +7,7 @@ its body may return, the return-site. Interrupt-enable state is not inferred.
 """
 from __future__ import annotations
 
+import re
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, Set
@@ -16,8 +17,11 @@ from core.analysis.avr_hardware_defs import HardwareDefs, get_hardware_defs
 from core.analysis.dataflow import (
     analyze_function_dataflow,
     avr_insn_rw,
+    get_pair_const,
     is_cond_branch,
+    parse_disp_operand,
     parse_imm,
+    parse_ptr_operand,
     parse_reg,
     resolve_branch_target,
 )
@@ -28,6 +32,32 @@ _UNCOND_MNEMS = frozenset({"jmp", "rjmp"})
 _SKIP_MNEMS = frozenset({"sbic", "sbis", "sbrc", "sbrs", "cpse"})
 _STOP_MNEMS = frozenset({"ret", "reti", "ijmp", "eijmp"})
 _INDIRECT_CALL_MNEMS = frozenset({"icall", "eicall"})
+
+
+
+def parse_flash_byte_map(raw_asm: str) -> Dict[int, int]:
+    """Extract address-annotated bytes, including instructions and inline data."""
+    result: Dict[int, int] = {}
+    for line in (raw_asm or "").splitlines():
+        encoded = re.search(r";\s*0x([0-9a-fA-F]+):\s*((?:[0-9a-fA-F]{2}(?:\s+|$)){2,4})(?=\s*(?:;|$))", line)
+        if encoded:
+            address = int(encoded.group(1), 16)
+            for offset, token in enumerate(encoded.group(2).split()):
+                result[address + offset] = int(token, 16)
+            continue
+        data = re.search(r"^\s*\.(byte|word)\s+(.+?)\s*;\s*0x([0-9a-fA-F]+):", line, re.IGNORECASE)
+        if not data:
+            continue
+        address = int(data.group(3), 16)
+        width = 1 if data.group(1).lower() == "byte" else 2
+        for item in data.group(2).split(","):
+            value = parse_imm(item.strip())
+            if value is None:
+                continue
+            for offset in range(width):
+                result[address + offset] = (value >> (8 * offset)) & 0xFF
+            address += width
+    return result
 
 
 def _known_branch_taken(insn: ParsedInsn, insns, dataflow) -> bool | None:
@@ -156,7 +186,9 @@ class AsmReachabilityReport:
     mnemonic_counts: Dict[str, int] = field(default_factory=dict)
     peripheral_access_counts: Dict[str, int] = field(default_factory=dict)
     sram_access_counts: Dict[int, int] = field(default_factory=dict)
+    resolved_indirect_access_counts: Dict[str, int] = field(default_factory=dict)
     indirect_memory_accesses: int = 0
+    unresolved_indirect_memory_accesses: int = 0
     unresolved_transfers: Dict[int, str] = field(default_factory=dict)
     truncated: bool = False
 
@@ -219,9 +251,10 @@ def analyze_asm_reachability(
         for label, address in ctx.label_to_addr.items()
         if isinstance(address, str) and address.lower().startswith("0x")
     }
+    flash_bytes = parse_flash_byte_map(raw_asm)
     fn_by_address: Dict[int, tuple[str, list[ParsedInsn], object]] = {}
     for fn_addr, insns in ctx.func_insns.items():
-        df = analyze_function_dataflow(fn_addr, insns, labels)
+        df = analyze_function_dataflow(fn_addr, insns, labels, flash_bytes=flash_bytes)
         for insn in insns:
             fn_by_address[int(insn.addr)] = (fn_addr, insns, df)
 
@@ -438,6 +471,8 @@ def analyze_asm_reachability(
     peripheral_counts: Counter[str] = Counter()
     sram_counts: Counter[int] = Counter()
     indirect_memory_accesses = 0
+    unresolved_indirect_memory_accesses = 0
+    resolved_indirect_counts: Counter[str] = Counter()
     for address in report.reachable_addresses:
         item = by_address[address]
         mnemonic = item.mnemonic.lower()
@@ -466,11 +501,46 @@ def analyze_asm_reachability(
                     peripheral_counts[f"{info.name}:{access}"] += 1
                 elif ctx.hw_defs.is_sram(data_addr):
                     sram_counts[data_addr] += 1
-        elif mnemonic in {"ld", "st", "ldd", "std"}:
+        elif mnemonic in {"ld", "st", "ldd", "std"} and len(ops) == 2:
             indirect_memory_accesses += 1
+            pointer_operand = ops[1] if mnemonic in {"ld", "ldd"} else ops[0]
+            location = fn_by_address.get(address)
+            effective_address = None
+            if location is not None:
+                _fn_addr, fn_insns, df = location
+                index = next((i for i, candidate in enumerate(fn_insns) if candidate.addr == address), None)
+                if index is not None and index < len(df.regs_before):
+                    regs = df.regs_before[index]
+                    pointer = parse_ptr_operand(pointer_operand)
+                    if pointer is not None:
+                        low, mode = pointer
+                        base = get_pair_const(regs, low)
+                        if base is not None:
+                            effective_address = (base - 1) & 0xFFFF if mode == "-" else base
+                    else:
+                        displaced = parse_disp_operand(pointer_operand)
+                        if displaced is not None:
+                            low, displacement = displaced
+                            base = get_pair_const(regs, low)
+                            if base is not None:
+                                effective_address = (base + displacement) & 0xFFFF
+            if effective_address is None:
+                unresolved_indirect_memory_accesses += 1
+            else:
+                access = "read" if mnemonic in {"ld", "ldd"} else "write"
+                info = ctx.hw_defs.lookup_mem(effective_address)
+                if info is not None:
+                    resolved_indirect_counts[f"{info.name}:{access}"] += 1
+                elif ctx.hw_defs.is_sram(effective_address):
+                    sram_counts[effective_address] += 1
+                    resolved_indirect_counts[f"SRAM[0x{effective_address:04X}]:{access}"] += 1
+                else:
+                    unresolved_indirect_memory_accesses += 1
 
     report.mnemonic_counts = dict(sorted(mnemonic_counts.items()))
     report.peripheral_access_counts = dict(sorted(peripheral_counts.items()))
     report.sram_access_counts = dict(sorted(sram_counts.items()))
+    report.resolved_indirect_access_counts = dict(sorted(resolved_indirect_counts.items()))
     report.indirect_memory_accesses = indirect_memory_accesses
+    report.unresolved_indirect_memory_accesses = unresolved_indirect_memory_accesses
     return report

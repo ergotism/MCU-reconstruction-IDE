@@ -404,6 +404,7 @@ def _transfer_insn(
     carry: int,
     pair_base: Dict[int, int],
     pending_subi: Dict[int, int],
+    flash_bytes: Optional[Dict[int, int]] = None,
 ) -> Tuple[int, Dict[int, int], Dict[int, int]]:
     """Выполняет один шаг распространения констант для AVR-инструкции (мутирует `regs`)."""
     m = ins.mnemonic
@@ -688,10 +689,11 @@ def _transfer_insn(
         ps.clear()
     elif m in ("ld", "lpm", "elpm") and len(ops) == 2:
         rd = parse_reg(ops[0])
-        if rd is not None:
-            regs[rd] = TOP
-            _inv_pair(rd)
         pt = parse_ptr_operand(ops[1])
+        old_ptr = get_pair_const(regs, 30) if m == "lpm" else None
+        if rd is not None:
+            regs[rd] = flash_bytes[old_ptr] if m == "lpm" and flash_bytes is not None and old_ptr in flash_bytes else TOP
+            _inv_pair(rd)
         if pt is not None and pt[1] in ("+", "-"):
             lo, mode = pt
             cur16 = get_pair_const(regs, lo)
@@ -704,7 +706,8 @@ def _transfer_insn(
                 regs[lo + 1] = TOP
             pb.pop(lo, None)
     elif m in ("lpm", "elpm") and not ops:
-        regs[0] = TOP
+        flash_addr = get_pair_const(regs, 30) if m == "lpm" else None
+        regs[0] = flash_bytes.get(flash_addr, TOP) if flash_bytes is not None and flash_addr is not None else TOP
         _inv_pair(0)
     elif m == "st" and len(ops) == 2:
         pt = parse_ptr_operand(ops[0])
@@ -844,6 +847,8 @@ def analyze_function_dataflow(
     func_addr: str,
     insns: Sequence[Any],
     label_to_addr: Dict[str, int],
+    *,
+    flash_bytes: Optional[Dict[int, int]] = None,
 ) -> FunctionDataFlow:
     """Выполняет forward constant propagation и backward liveness для одной AVR-функции."""
     n = len(insns)
@@ -882,7 +887,7 @@ def analyze_function_dataflow(
                     if r not in seen_written and r not in saved_regs and r not in (0, 1):
                         live_in.add(r)
             seen_written.update(writes)
-            carry, pb, ps = _transfer_insn(ins, regs, carry, pb, ps)
+            carry, pb, ps = _transfer_insn(ins, regs, carry, pb, ps, flash_bytes)
         return FunctionDataFlow(
             func_addr=func_addr,
             blocks=[BasicBlock(0, 0, n)],
@@ -927,7 +932,7 @@ def analyze_function_dataflow(
         cur_pb = dict(in_pb[bid] or {})
         cur_ps: Dict[int, int] = {}
         for i in range(blk.start, blk.end):
-            cur_c, cur_pb, cur_ps = _transfer_insn(insns[i], cur_r, cur_c, cur_pb, cur_ps)
+            cur_c, cur_pb, cur_ps = _transfer_insn(insns[i], cur_r, cur_c, cur_pb, cur_ps, flash_bytes)
 
         for sbid in blk.succs:
             changed = False
@@ -972,7 +977,7 @@ def analyze_function_dataflow(
         for i in range(blk.start, blk.end):
             regs_before[i] = tuple(cur_r)
             pb_before[i] = dict(cur_pb)
-            cur_c, cur_pb, cur_ps = _transfer_insn(insns[i], cur_r, cur_c, cur_pb, cur_ps)
+            cur_c, cur_pb, cur_ps = _transfer_insn(insns[i], cur_r, cur_c, cur_pb, cur_ps, flash_bytes)
 
     # --- 2) Backward liveness (битовые маски r0..r31) ---
     blk_use = [0] * nb
