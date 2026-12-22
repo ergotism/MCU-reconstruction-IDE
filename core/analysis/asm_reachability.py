@@ -599,10 +599,14 @@ def analyze_asm_reachability(
         item = by_address[address]
         size_bytes = 4 if item.mnemonic.lower() in two_word_mnemonics else 2
         encoded = [flash_bytes.get(byte_address) for byte_address in range(address, address + size_bytes)]
+        reads, writes, sinks = avr_insn_rw(item)
         report.instruction_records.append({
             "address": f"0x{address:04X}",
             "mnemonic": item.mnemonic.lower(),
             "operands": list(item.operands),
+            "register_reads": [f"r{reg}" for reg in sorted(reads)],
+            "register_writes": [f"r{reg}" for reg in sorted(writes)],
+            "external_sinks": [f"r{reg}" for reg in sorted(sinks)],
             "size_bytes": size_bytes,
             "bytes": encoded if all(value is not None for value in encoded) else None,
             "function": item.func_name,
