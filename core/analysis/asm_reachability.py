@@ -361,6 +361,7 @@ class AsmReachabilityReport:
     control_flow_edges: List[Tuple[int, int, str]] = field(default_factory=list)
     function_names: Dict[int, str] = field(default_factory=dict)
     instruction_records: List[Dict[str, Any]] = field(default_factory=list)
+    basic_blocks: List[Dict[str, Any]] = field(default_factory=list)
     resolved_branches: Dict[int, str] = field(default_factory=dict)
     nonreturning_calls: Dict[int, int] = field(default_factory=dict)
     mnemonic_counts: Dict[str, int] = field(default_factory=dict)
@@ -389,6 +390,7 @@ class AsmReachabilityReport:
             "truncated": self.truncated,
             "entries": [f"0x{address:04X}" for address in sorted(self.entry_addresses)],
             "instructions": self.instruction_records,
+            "basic_blocks": self.basic_blocks,
             "edges": [
                 {"from": f"0x{source:04X}", "to": f"0x{target:04X}", "kind": kind}
                 for source, target, kind in self.control_flow_edges
@@ -457,6 +459,65 @@ def evaluate_translation_gate(
         unresolved_memory={address: sorted(set(details)) for address, details in sorted(unresolved_memory.items())},
         truncated=report.truncated,
     )
+
+
+def _derive_basic_blocks(
+    records: List[Dict[str, Any]], edges: List[Tuple[int, int, str]], entries: Set[int], function_entries: Set[int]
+) -> List[Dict[str, Any]]:
+    """Partition reachable instruction records at every CFG leader/terminator."""
+    if not records:
+        return []
+    by_address = {int(record["address"], 16): record for record in records}
+    outgoing: Dict[int, List[Tuple[int, str]]] = {}
+    for source, target, kind in edges:
+        outgoing.setdefault(source, []).append((target, kind))
+    leaders = set(entries) | set(function_entries)
+    leaders.update(target for _source, target, kind in edges if kind != "fallthrough")
+    terminators = _STOP_MNEMS | _UNCOND_MNEMS | _CALL_MNEMS | _INDIRECT_CALL_MNEMS | _SKIP_MNEMS
+    for address, record in by_address.items():
+        flows = outgoing.get(address, [])
+        if record["mnemonic"] in terminators or is_cond_branch(record["mnemonic"]) or any(kind != "fallthrough" for _target, kind in flows):
+            following = address + int(record["size_bytes"])
+            if following in by_address:
+                leaders.add(following)
+    blocks: List[List[int]] = []
+    current: List[int] = []
+    for address in sorted(by_address):
+        previous = current[-1] if current else None
+        can_continue = (
+            previous is not None
+            and address not in leaders
+            and previous + int(by_address[previous]["size_bytes"]) == address
+            and outgoing.get(previous) == [(address, "fallthrough")]
+        )
+        if not can_continue:
+            if current:
+                blocks.append(current)
+            current = [address]
+        else:
+            current.append(address)
+    if current:
+        blocks.append(current)
+    block_id_by_address = {address: f"B_{block[0]:04X}" for block in blocks for address in block}
+    result = []
+    for block in blocks:
+        start = block[0]
+        last = block[-1]
+        successors = sorted({
+            (block_id_by_address[target], kind)
+            for target, kind in outgoing.get(last, [])
+            if target in block_id_by_address
+        })
+        for address in block:
+            by_address[address]["basic_block"] = f"B_{start:04X}"
+        result.append({
+            "id": f"B_{start:04X}",
+            "start": f"0x{start:04X}",
+            "end": f"0x{last:04X}",
+            "instructions": [f"0x{address:04X}" for address in block],
+            "successors": [{"block": block_id, "kind": kind} for block_id, kind in successors],
+        })
+    return result
 
 
 def analyze_asm_reachability(
@@ -916,6 +977,12 @@ def analyze_asm_reachability(
 
     for record in report.instruction_records:
         record["memory_effects"] = memory_effects_by_address.get(int(record["address"], 16), [])
+    report.basic_blocks = _derive_basic_blocks(
+        report.instruction_records,
+        report.control_flow_edges,
+        report.entry_addresses,
+        report.reachable_function_entries,
+    )
     report.mnemonic_counts = dict(sorted(mnemonic_counts.items()))
     requirements: Dict[str, Dict[str, int]] = {}
     for mnemonic, count in sorted(mnemonic_counts.items()):
