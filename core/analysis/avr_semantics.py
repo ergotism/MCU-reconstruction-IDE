@@ -18,6 +18,55 @@ class ALUResult:
     writes_destination: bool = True
 
 
+_BRANCH_FLAG = {
+    "breq": ("Z", True), "brne": ("Z", False),
+    "brcs": ("C", True), "brlo": ("C", True), "brcc": ("C", False), "brsh": ("C", False),
+    "brmi": ("N", True), "brpl": ("N", False), "brvs": ("V", True), "brvc": ("V", False),
+    "brlt": ("S", True), "brge": ("S", False),
+}
+
+
+def evaluate_branch_condition(mnemonic: str, sreg: Dict[str, int]) -> bool:
+    """Evaluate common AVR BRxx conditions from an SREG snapshot."""
+    op = (mnemonic or "").strip().lower()
+    if op not in _BRANCH_FLAG:
+        raise NotImplementedError(f"AVR branch condition not implemented for {mnemonic!r}")
+    flag, expected = _BRANCH_FLAG[op]
+    if flag not in sreg or sreg[flag] not in (0, 1):
+        raise ValueError(f"SREG flag {flag} must be supplied as zero or one")
+    return bool(sreg[flag]) is expected
+
+
+def should_skip_next(
+    mnemonic: str,
+    *,
+    rd: int | None = None,
+    rr: int | None = None,
+    bit_index: int | None = None,
+    io_value: int | None = None,
+) -> bool:
+    """Evaluate CPSE/SBIC/SBIS/SBRC/SBRS; true means skip one whole instruction."""
+    op = (mnemonic or "").strip().lower()
+    if op == "cpse":
+        if rd is None or rr is None or not (0 <= rd <= 0xFF and 0 <= rr <= 0xFF):
+            raise ValueError("CPSE requires byte-valued rd and rr")
+        return rd == rr
+    if op in {"sbic", "sbis"}:
+        if io_value is None or not (0 <= io_value <= 0xFF):
+            raise ValueError(f"{op.upper()} requires an 8-bit io_value")
+        value = io_value
+    elif op in {"sbrc", "sbrs"}:
+        if rd is None or not (0 <= rd <= 0xFF):
+            raise ValueError(f"{op.upper()} requires an 8-bit rd")
+        value = rd
+    else:
+        raise NotImplementedError(f"AVR skip instruction not implemented for {mnemonic!r}")
+    if bit_index is None or not (0 <= bit_index <= 7):
+        raise ValueError("bit_index must be in [0, 7]")
+    is_set = bool(value & (1 << bit_index))
+    return is_set if op in {"sbis", "sbrs"} else not is_set
+
+
 def execute_alu(
     mnemonic: str,
     rd: int,
