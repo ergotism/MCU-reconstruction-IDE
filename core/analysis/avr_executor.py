@@ -176,6 +176,7 @@ class AVRExecutionState:
                 {"register": f"r{index}", "before": old, "after": new}
                 for index, (old, new) in enumerate(zip(before_registers, self.registers)) if old != new
             ],
+            "registers_after": list(self.registers),
             "sreg_before": before_sreg,
             "sreg_after": self.sreg,
             "sp_before": f"0x{before_sp:04X}",
