@@ -237,6 +237,16 @@ class PipelineWorker(QThread):
                 )
                 self.result_ready.emit({"type": "picsimlab_run", "result": res})
 
+            elif self.action_name == "picsimlab_io_inventory":
+                from core.emulator.picsimlab_controller import PICSimLabController
+                controller = PICSimLabController(
+                    host=self.kwargs.get("host", "127.0.0.1"),
+                    port=int(self.kwargs.get("port", 5000)),
+                    timeout=float(self.kwargs.get("timeout", 2.0)),
+                )
+                res = controller.get_io_inventory()
+                self.result_ready.emit({"type": "picsimlab_io_inventory", "result": res})
+
             elif self.action_name == "picsimlab_compare_io":
                 from core.emulator.picsimlab_controller import PICSimLabController
                 controller = PICSimLabController(
@@ -530,6 +540,7 @@ class MainWindow(QMainWindow):
         self.act_m_syntax = self.tools_menu.addAction(tr("btn_check_syntax"), self.action_check_cpp_syntax)
         self.act_m_verify_io = self.tools_menu.addAction(tr("btn_verify_io"), self.action_verify_io)
         self.act_m_picsimlab = self.tools_menu.addAction("Запустить HEX в PICSimLab…", self.action_run_picsimlab)
+        self.act_m_picsimlab_inventory = self.tools_menu.addAction("Показать I/O-объекты PICSimLab…", self.action_show_picsimlab_io)
         self.act_m_picsimlab_io = self.tools_menu.addAction("Сравнить I/O HEX через PICSimLab…", self.action_compare_io_picsimlab)
         self.tools_menu.addSeparator()
         self.act_m_import_sym = self.tools_menu.addAction(tr("btn_import_symbols"), self.action_import_symbols)
@@ -553,6 +564,7 @@ class MainWindow(QMainWindow):
             self.act_m_syntax,
             self.act_m_verify_io,
             self.act_m_picsimlab,
+            self.act_m_picsimlab_inventory,
             self.act_m_picsimlab_io,
         ])
 
@@ -2547,6 +2559,13 @@ class MainWindow(QMainWindow):
             f_cpu=self.current_f_cpu,
         )
 
+    def action_show_picsimlab_io(self):
+        """Fetch PICSimLab's declared board/part objects and physical pin listing."""
+        self._start_worker(
+            "picsimlab_io_inventory",
+            "Чтение списка объектов I/O из PICSimLab…",
+        )
+
     def action_compare_io_picsimlab(self):
         """Run the same declared I/O scenario against original and reconstructed HEX."""
         profile = get_mcu_profile(self.current_mcu) or {}
@@ -2573,7 +2592,7 @@ class MainWindow(QMainWindow):
         }, ensure_ascii=False, indent=2)
         current = scenario_path.read_text(encoding="utf-8") if scenario_path.is_file() else template
         guidance = (
-            "Задайте реальные объекты входов/выходов из PICSimLab (команда info / список объектов). "
+            "Сначала можно вызвать «Инструменты → Показать I/O-объекты PICSimLab…», затем вставить точные имена объектов. "
             "Формат: steps[] с set=[{object,value}], sync_events и непустым observe=[object]. "
             "Шаги применяются одинаково к исходному и реконструированному HEX. "
             "Не оставляйте placeholder part[NN].in[NN]/out[NN]."
@@ -3040,6 +3059,19 @@ class MainWindow(QMainWindow):
                     QMessageBox.information(self, "Декомпиляция", "rz-ghidra вернул пустой результат.")
             else:
                 QMessageBox.warning(self, "Rizin / rz-ghidra", str(res.get("error") or "Ошибка декомпиляции."))
+
+        elif w_type == "picsimlab_io_inventory":
+            inventory_text = (
+                "=== info: доступные board/part I/O-объекты ===\n"
+                + str(res.get("objects", ""))
+                + "\n=== pinsl: физические контакты и направления ===\n"
+                + str(res.get("pins", ""))
+            )
+            QInputDialog.getMultiLineText(
+                self, "PICSimLab I/O-объекты",
+                "Скопируйте точные имена объектов в сценарий I/O. IDE не выводит распиновку автоматически.",
+                inventory_text,
+            )
 
         elif w_type == "picsimlab_compare_io":
             matched = bool(res.get("matched_observations"))

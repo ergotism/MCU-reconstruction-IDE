@@ -74,6 +74,18 @@ def test_controller_surfaces_remote_command_error():
     thread.join(timeout=2)
 
 
+def test_io_inventory_returns_pic_sim_lab_reported_objects_and_pin_directions():
+    port, received, thread = fake_server([
+        "Board: Arduino Uno\nProcessor: atmega328p\npart[02].in[01] BUTTON=1",
+        'pin[19] D O 0 000 0.000 "PB5/D13"',
+    ])
+    inventory = PICSimLabController(port=port, timeout=1).get_io_inventory()
+    thread.join(timeout=2)
+    assert received == ["info", "pinsl"]
+    assert "part[02].in[01]" in inventory["objects"]
+    assert 'pin[19] D O' in inventory["pins"]
+
+
 def test_io_steps_set_explicit_inputs_sync_and_sample_outputs():
     port, received, thread = fake_server([
         "input set", "synchronized", "pin[19]= 1", "board.out[00] LED=0",

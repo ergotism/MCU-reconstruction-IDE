@@ -59,6 +59,13 @@ class PICSimLabController:
     def get_info(self) -> str:
         return self.request("info")
 
+    def get_pin_info(self) -> str:
+        return self.request("pinsl")
+
+    def get_io_inventory(self) -> dict[str, str]:
+        """Return PICSimLab's own object and physical-pin listings verbatim."""
+        return {"objects": self.get_info(), "pins": self.get_pin_info()}
+
     def load_hex(self, firmware_path: str | Path) -> str:
         path = Path(firmware_path).expanduser().resolve()
         if not path.is_file():
