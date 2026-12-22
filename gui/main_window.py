@@ -1776,6 +1776,12 @@ class MainWindow(QMainWindow):
                     for addr, count in sorted(report.sram_access_counts.items())
                 )
                 lines.append(f"  Прямые обращения к SRAM: {sram_text}")
+            if report.sram_access_map:
+                lines.append("  Карта SRAM (R/W; включает разрешённые указатели и выведенные диапазоны):")
+                lines.extend(
+                    f"    0x{addr:04X}: R={access.get('read', 0)}, W={access.get('write', 0)}"
+                    for addr, access in sorted(report.sram_access_map.items())
+                )
             if report.indirect_memory_accesses:
                 lines.append(
                     f"  Непрямые обращения через указатели: {report.indirect_memory_accesses}; "

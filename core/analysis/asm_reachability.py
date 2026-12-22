@@ -269,6 +269,7 @@ class AsmReachabilityReport:
     mnemonic_counts: Dict[str, int] = field(default_factory=dict)
     peripheral_access_counts: Dict[str, int] = field(default_factory=dict)
     sram_access_counts: Dict[int, int] = field(default_factory=dict)
+    sram_access_map: Dict[int, Dict[str, int]] = field(default_factory=dict)
     resolved_indirect_access_counts: Dict[str, int] = field(default_factory=dict)
     indirect_memory_accesses: int = 0
     unresolved_indirect_memory_accesses: int = 0
@@ -558,6 +559,12 @@ def analyze_asm_reachability(
     mnemonic_counts: Counter[str] = Counter()
     peripheral_counts: Counter[str] = Counter()
     sram_counts: Counter[int] = Counter()
+    sram_access_map: Dict[int, Counter[str]] = {}
+
+    def record_sram_access(address: int, access: str) -> None:
+        sram_counts[address] += 1
+        sram_access_map.setdefault(address, Counter())[access] += 1
+
     indirect_memory_accesses = 0
     unresolved_indirect_memory_accesses = 0
     unresolved_indirect_details: Dict[int, str] = {}
@@ -590,7 +597,7 @@ def analyze_asm_reachability(
                     access = "read" if mnemonic == "lds" else "write"
                     peripheral_counts[f"{info.name}:{access}"] += 1
                 elif ctx.hw_defs.is_sram(data_addr):
-                    sram_counts[data_addr] += 1
+                    record_sram_access(data_addr, "read" if mnemonic == "lds" else "write")
         elif mnemonic in {"ld", "st", "ldd", "std"} and len(ops) == 2:
             indirect_memory_accesses += 1
             pointer_operand = ops[1] if mnemonic in {"ld", "ldd"} else ops[0]
@@ -620,6 +627,8 @@ def analyze_asm_reachability(
                     start, stop = loop_range
                     if all(ctx.hw_defs.is_sram(addr) for addr in range(start, stop)):
                         inferred_pointer_ranges[address] = f"SRAM[0x{start:04X}..0x{stop - 1:04X}]:write ({stop - start} bytes)"
+                        for sram_address in range(start, stop):
+                            record_sram_access(sram_address, "write")
                         continue
                 unresolved_indirect_memory_accesses += 1
                 pointer = parse_ptr_operand(pointer_operand)
@@ -635,7 +644,7 @@ def analyze_asm_reachability(
                 if info is not None:
                     resolved_indirect_counts[f"{info.name}:{access}"] += 1
                 elif ctx.hw_defs.is_sram(effective_address):
-                    sram_counts[effective_address] += 1
+                    record_sram_access(effective_address, access)
                     resolved_indirect_counts[f"SRAM[0x{effective_address:04X}]:{access}"] += 1
                 else:
                     unresolved_indirect_memory_accesses += 1
@@ -647,6 +656,10 @@ def analyze_asm_reachability(
     report.mnemonic_counts = dict(sorted(mnemonic_counts.items()))
     report.peripheral_access_counts = dict(sorted(peripheral_counts.items()))
     report.sram_access_counts = dict(sorted(sram_counts.items()))
+    report.sram_access_map = {
+        address: dict(sorted(accesses.items()))
+        for address, accesses in sorted(sram_access_map.items())
+    }
     report.resolved_indirect_access_counts = dict(sorted(resolved_indirect_counts.items()))
     report.indirect_memory_accesses = indirect_memory_accesses
     report.unresolved_indirect_memory_accesses = unresolved_indirect_memory_accesses
