@@ -66,6 +66,41 @@ class PICSimLabController:
         """Return PICSimLab's own object and physical-pin listings verbatim."""
         return {"objects": self.get_info(), "pins": self.get_pin_info()}
 
+    @staticmethod
+    def io_options(inventory: Mapping[str, str]) -> dict[str, list[str]]:
+        """Extract only object IDs explicitly advertised by PICSimLab."""
+        inputs: list[str] = []
+        outputs: list[str] = []
+        object_re = re.compile(r"^\s*(board\.(in|out)\[\d{2}\]|part\[\d{2}\]\.(in|out)\[\d{2}\])")
+        for line in str(inventory.get("objects", "")).splitlines():
+            match = object_re.match(line)
+            if match:
+                obj = match.group(1)
+                direction = match.group(2) or match.group(3)
+                (inputs if direction == "in" else outputs).append(obj)
+
+        # PICSimLab's pinsl format explicitly labels direction (I/O) and pin
+        # class (D/A). We expose these exact physical pin IDs; we do not infer
+        # board wiring or Arduino pin aliases.
+        pin_re = re.compile(r"^\s*pin\[(\d+)\]\s+([A-Z])\s+([IO])\b")
+        for line in str(inventory.get("pins", "")).splitlines():
+            match = pin_re.match(line)
+            if not match:
+                continue
+            number, pin_class, direction = match.groups()
+            number = str(int(number))
+            if direction == "I":
+                inputs.append(f"pin[{number}]")
+                if pin_class == "A":
+                    inputs.append(f"apin[{number}]")
+            else:
+                outputs.append(f"pin[{number}]")
+                outputs.append(f"pinm[{number}]")
+        return {
+            "inputs": list(dict.fromkeys(inputs)),
+            "outputs": list(dict.fromkeys(outputs)),
+        }
+
     def load_hex(self, firmware_path: str | Path) -> str:
         path = Path(firmware_path).expanduser().resolve()
         if not path.is_file():

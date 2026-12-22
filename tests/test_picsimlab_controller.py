@@ -86,6 +86,24 @@ def test_io_inventory_returns_pic_sim_lab_reported_objects_and_pin_directions():
     assert 'pin[19] D O' in inventory["pins"]
 
 
+def test_io_options_come_only_from_pic_sim_lab_info_and_pin_direction():
+    options = PICSimLabController.io_options({
+        "objects": (
+            "Board: Example\nProcessor: atmega328p\n"
+            "  board.in[00] Button=1\n"
+            "  part[02].in[01] Switch=0\n"
+            "  part[00].out[08] LED=0\n"
+        ),
+        "pins": (
+            'pin[05] D I 1 200 0.000 "PD3"\n'
+            'pin[19] D O 0 000 0.000 "PB5"\n'
+            'pin[23] A I 0 000 2.700 "PC0"\n'
+        ),
+    })
+    assert options["inputs"] == ["board.in[00]", "part[02].in[01]", "pin[5]", "pin[23]", "apin[23]"]
+    assert options["outputs"] == ["part[00].out[08]", "pin[19]", "pinm[19]"]
+
+
 def test_io_steps_set_explicit_inputs_sync_and_sample_outputs():
     port, received, thread = fake_server([
         "input set", "synchronized", "pin[19]= 1", "board.out[00] LED=0",

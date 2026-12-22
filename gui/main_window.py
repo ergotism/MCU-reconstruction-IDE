@@ -67,6 +67,7 @@ from gui.widgets.dump_mcu_dialog import DumpMcuDialog
 from gui.widgets.firmware_diff_dialog import FirmwareDiffDialog
 from gui.widgets.flash_mcu_dialog import FlashMcuDialog
 from gui.widgets.git_window import GitWindow
+from gui.widgets.picsimlab_io_scenario_dialog import PICSimLabScenarioDialog
 from gui.widgets.graph_widget import GraphWidget
 from gui.widgets.help_dialog import HelpDialog
 from gui.widgets.hex_entropy_widget import HexEntropyWidget
@@ -541,7 +542,7 @@ class MainWindow(QMainWindow):
         self.act_m_verify_io = self.tools_menu.addAction(tr("btn_verify_io"), self.action_verify_io)
         self.act_m_picsimlab = self.tools_menu.addAction("Запустить HEX в PICSimLab…", self.action_run_picsimlab)
         self.act_m_picsimlab_inventory = self.tools_menu.addAction("Показать I/O-объекты PICSimLab…", self.action_show_picsimlab_io)
-        self.act_m_picsimlab_io = self.tools_menu.addAction("Сравнить I/O HEX через PICSimLab…", self.action_compare_io_picsimlab)
+        self.act_m_picsimlab_io = self.tools_menu.addAction("Сравнить поведение прошивок в PICSimLab…", self.action_compare_io_picsimlab)
         self.tools_menu.addSeparator()
         self.act_m_import_sym = self.tools_menu.addAction(tr("btn_import_symbols"), self.action_import_symbols)
         self.act_m_load_desc = self.tools_menu.addAction(tr("btn_load_device_desc"), self.action_load_device_desc)
@@ -2581,36 +2582,59 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "PICSimLab I/O", "Нужны исходный HEX проекта и собранный reconstructed.hex.")
             return
 
+        from core.emulator.picsimlab_controller import PICSimLabController, PICSimLabError
+        controller = PICSimLabController(timeout=1.0)
+        try:
+            inventory = controller.get_io_inventory()
+        except PICSimLabError as exc:
+            QMessageBox.warning(
+                self, "PICSimLab недоступен",
+                "Сначала запустите PICSimLab и убедитесь, что доступен локальный интерфейс управления.\n\n" + str(exc),
+            )
+            return
+        processor = ""
+        for line in inventory["objects"].splitlines():
+            if line.strip().lower().startswith("processor:"):
+                processor = line.split(":", 1)[1].strip().lower()
+                break
+        if processor and processor != self.current_mcu.lower():
+            QMessageBox.warning(
+                self, "MCU не совпадает",
+                f"PICSimLab сообщает {processor}, а в IDE выбран {self.current_mcu}. "
+                "Выберите правильную плату в PICSimLab; IDE не будет угадывать MCU.",
+            )
+            return
+        options = controller.io_options(inventory)
+        if not options["outputs"]:
+            QMessageBox.warning(self, "PICSimLab I/O", "PICSimLab не сообщил ни одного доступного выходного объекта.")
+            return
+
         scenario_path = self.current_project_dir / "verification" / "picsimlab_io_tests.json"
-        template = json.dumps({
-            "steps": [{
-                "name": "replace-with-test-case",
-                "set": [{"object": "part[NN].in[NN]", "value": 0}],
-                "sync_events": 1,
-                "observe": ["part[NN].out[NN]"],
-            }]
-        }, ensure_ascii=False, indent=2)
-        current = scenario_path.read_text(encoding="utf-8") if scenario_path.is_file() else template
-        guidance = (
-            "Сначала можно вызвать «Инструменты → Показать I/O-объекты PICSimLab…», затем вставить точные имена объектов. "
-            "Формат: steps[] с set=[{object,value}], sync_events и непустым observe=[object]. "
-            "Шаги применяются одинаково к исходному и реконструированному HEX. "
-            "Не оставляйте placeholder part[NN].in[NN]/out[NN]."
+        initial_steps = []
+        if scenario_path.is_file():
+            try:
+                saved = json.loads(scenario_path.read_text(encoding="utf-8"))
+                initial_steps = saved.get("steps", []) if isinstance(saved, dict) else []
+                if not isinstance(initial_steps, list):
+                    raise ValueError("Поле steps должно быть списком.")
+            except Exception as exc:
+                QMessageBox.warning(self, "Сценарий I/O", f"Не удалось прочитать сохранённый сценарий: {exc}")
+                return
+
+        dialog = PICSimLabScenarioDialog(
+            options["inputs"], options["outputs"], initial_steps=initial_steps, parent=self
         )
-        edited, accepted = QInputDialog.getMultiLineText(
-            self, "Сценарий I/O для PICSimLab", guidance, current
-        )
-        if not accepted:
+        if dialog.exec() != 1:
             return
         try:
-            payload = json.loads(edited)
-            steps = payload.get("steps") if isinstance(payload, dict) else None
-            if not isinstance(steps, list) or not steps:
-                raise ValueError("Поле steps должно быть непустым списком.")
+            steps = dialog.get_steps()
             scenario_path.parent.mkdir(parents=True, exist_ok=True)
-            scenario_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            scenario_path.write_text(
+                json.dumps({"steps": steps}, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
         except Exception as exc:
-            QMessageBox.warning(self, "Некорректный сценарий", str(exc))
+            QMessageBox.warning(self, "Сценарий I/O", str(exc))
             return
 
         executable = str(config.get("custom_picsimlab_path", "") or "").strip()
