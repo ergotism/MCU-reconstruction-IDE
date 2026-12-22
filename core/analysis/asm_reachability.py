@@ -34,6 +34,12 @@ _SKIP_MNEMS = frozenset({"sbic", "sbis", "sbrc", "sbrs", "cpse"})
 _STOP_MNEMS = frozenset({"ret", "reti", "ijmp", "eijmp"})
 _INDIRECT_CALL_MNEMS = frozenset({"icall", "eicall"})
 
+_FLAG_NEUTRAL_MNEMONICS = frozenset({
+    "nop", "ldi", "mov", "movw", "swap", "lds", "sts", "ld", "st", "ldd", "std",
+    "lpm", "elpm", "push", "pop", "call", "rcall", "ret", "rjmp", "jmp", "ijmp", "eijmp",
+    "cpse", "sbis", "sbic", "sbrc", "sbrs", "sbi", "cbi", "in", "out",
+})
+
 _TRANSLATION_REQUIREMENT_FAMILIES = {
     "control_flow": _CALL_MNEMS | _UNCOND_MNEMS | _STOP_MNEMS | _INDIRECT_CALL_MNEMS | _SKIP_MNEMS,
     "memory": frozenset({"lds", "sts", "ld", "st", "ldd", "std", "lpm", "elpm"}),
@@ -192,7 +198,8 @@ def _avr_flag_effects(insn: ParsedInsn) -> Dict[str, List[str]]:
         (reads if mnemonic == "in" else writes).update({"H", "S", "V", "N", "Z", "C", "T", "I"})
     if mnemonic in {"lds", "sts"} and len(insn.operands) == 2 and parse_imm(insn.operands[1 if mnemonic == "lds" else 0]) == 0x5F:
         (reads if mnemonic == "lds" else writes).update({"H", "S", "V", "N", "Z", "C", "T", "I"})
-    return {"reads": sorted(reads), "writes": sorted(writes)}
+    known = bool(reads or writes) or mnemonic in _FLAG_NEUTRAL_MNEMONICS
+    return {"reads": sorted(reads), "writes": sorted(writes), "known": known}
 
 
 def _fallthrough_analysis_groups(func_insns, next_address: Dict[int, int]):
@@ -337,6 +344,7 @@ class TranslationGateResult:
     unsupported_forms: Dict[str, List[str]] = field(default_factory=dict)
     unresolved_transfers: Dict[str, str] = field(default_factory=dict)
     unresolved_memory: Dict[str, List[str]] = field(default_factory=dict)
+    unknown_flag_semantics: List[str] = field(default_factory=list)
     truncated: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
@@ -347,6 +355,7 @@ class TranslationGateResult:
             "unsupported_forms": self.unsupported_forms,
             "unresolved_transfers": self.unresolved_transfers,
             "unresolved_memory": self.unresolved_memory,
+            "unknown_flag_semantics": self.unknown_flag_semantics,
             "truncated": self.truncated,
         }
 
@@ -443,22 +452,26 @@ def evaluate_translation_gate(
     """Fail closed unless every reachable operand form and address transfer is accounted for."""
     required: Dict[str, List[str]] = {}
     unresolved_memory: Dict[str, List[str]] = {}
+    unknown_flag_semantics: List[str] = []
     for record in report.instruction_records:
         address = record["address"]
         form = instruction_form_signature(record["mnemonic"], record["operands"])
         required.setdefault(form, []).append(address)
+        if not record.get("sreg_effects", {}).get("known", False):
+            unknown_flag_semantics.append(address)
         for effect in record.get("memory_effects", []):
             if not effect.get("resolved", False):
                 unresolved_memory.setdefault(address, []).append(effect.get("detail", "unresolved memory effect"))
     missing = {form: addresses for form, addresses in sorted(required.items()) if form not in supported_forms}
     unresolved_transfers = {f"0x{address:04X}": mnemonic for address, mnemonic in sorted(report.unresolved_transfers.items())}
-    ready = not report.truncated and not missing and not unresolved_transfers and not unresolved_memory
+    ready = not report.truncated and not missing and not unresolved_transfers and not unresolved_memory and not unknown_flag_semantics
     return TranslationGateResult(
         ready=ready,
         required_forms={form: sorted(addresses) for form, addresses in sorted(required.items())},
         unsupported_forms=missing,
         unresolved_transfers=unresolved_transfers,
         unresolved_memory={address: sorted(set(details)) for address, details in sorted(unresolved_memory.items())},
+        unknown_flag_semantics=sorted(unknown_flag_semantics),
         truncated=report.truncated,
     )
 
