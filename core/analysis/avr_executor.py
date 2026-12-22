@@ -5,9 +5,10 @@ peripheral model, or ASM-to-C++ translator. Unsupported instructions raise.
 """
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Sequence
+from typing import Any, List, Mapping, Sequence
 
 from core.analysis.avr_semantics import (
     AVRDataSpace,
@@ -73,6 +74,8 @@ class AVRExecutionState:
     data: AVRDataSpace = field(default_factory=AVRDataSpace)
     flash: Sequence[int] | Mapping[int, int] = b""
     pc_word_bits: int = 14
+    trace_enabled: bool = False
+    trace: List[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if len(self.registers) != 32 or any(not (0 <= value <= 0xFF) for value in self.registers):
@@ -128,6 +131,61 @@ class AVRExecutionState:
         return None
 
     def step(self, instruction: Mapping[str, Any]) -> int:
+        """Execute one IR record and optionally capture a full architectural/data-space trace."""
+        if not self.trace_enabled:
+            return self._execute_instruction(instruction)
+        before_pc, before_sreg, before_sp = self.pc, self.sreg, self.sp
+        before_registers = list(self.registers)
+        previous_data_trace = self.data.trace_enabled
+        self.data.access_log.clear()
+        self.data.trace_enabled = True
+        try:
+            result_pc = self._execute_instruction(instruction)
+        except Exception as exc:
+            self.trace.append({
+                "address": instruction.get("address"),
+                "mnemonic": instruction.get("mnemonic"),
+                "pc_before": f"0x{before_pc:04X}",
+                "error": f"{type(exc).__name__}: {exc}",
+            })
+            raise
+        finally:
+            self.data.trace_enabled = previous_data_trace
+        successors = instruction.get("successors", [])
+        selected = next((edge for edge in successors if int(edge["to"], 16) == result_pc), None)
+        accesses = [
+            {**entry, "address": f"0x{entry['address']:04X}"}
+            for entry in self.data.access_log
+        ]
+        self.trace.append({
+            "address": instruction["address"],
+            "mnemonic": instruction["mnemonic"],
+            "operands": list(instruction.get("operands", [])),
+            "pc_before": f"0x{before_pc:04X}",
+            "pc_after": f"0x{result_pc:04X}",
+            "selected_edge": selected.get("kind") if selected else None,
+            "register_changes": [
+                {"register": f"r{index}", "before": old, "after": new}
+                for index, (old, new) in enumerate(zip(before_registers, self.registers)) if old != new
+            ],
+            "sreg_before": before_sreg,
+            "sreg_after": self.sreg,
+            "sp_before": f"0x{before_sp:04X}",
+            "sp_after": f"0x{self.sp:04X}",
+            "data_accesses": accesses,
+        })
+        return result_pc
+
+    def trace_json(self) -> str:
+        """Serialize observed stepper state for comparison; this trace is not cycle-accurate."""
+        return json.dumps({
+            "format": "mcu-reconstruction-ide.avr-subset-trace",
+            "version": 1,
+            "scope_note": "Python subset-stepper trace; no cycle timing or peripheral side effects.",
+            "steps": self.trace,
+        }, ensure_ascii=False, indent=2, sort_keys=True)
+
+    def _execute_instruction(self, instruction: Mapping[str, Any]) -> int:
         """Execute one IR instruction record; return the updated byte-address PC.
 
         Branch/call/skip destinations are taken from that instruction's CFG

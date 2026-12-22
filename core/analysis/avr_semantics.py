@@ -5,7 +5,7 @@ AVR emulator, timing model, peripheral model, or firmware translator.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 from typing import Dict, FrozenSet, Mapping, MutableMapping, Sequence, Tuple
 
@@ -77,6 +77,8 @@ class AVRDataSpace:
     """
 
     size: int = 0x900  # ATmega328P data-space extent: 0x000..0x8FF
+    trace_enabled: bool = False
+    access_log: list[dict[str, int | str]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.size <= 0 or self.size > 0x10000:
@@ -86,12 +88,17 @@ class AVRDataSpace:
     def read(self, address: int) -> int:
         if not (0 <= address < self.size):
             raise ValueError(f"data-space address 0x{address:04X} out of range")
-        return self.bytes[address]
+        value = self.bytes[address]
+        if self.trace_enabled:
+            self.access_log.append({"kind": "read", "address": address, "value": value})
+        return value
 
     def write(self, address: int, value: int) -> None:
         if not (0 <= address < self.size) or not (0 <= value <= 0xFF):
             raise ValueError("data-space write requires an in-range address and byte value")
         self.bytes[address] = value
+        if self.trace_enabled:
+            self.access_log.append({"kind": "write", "address": address, "value": value})
 
     @staticmethod
     def io_data_address(io_address: int) -> int:
