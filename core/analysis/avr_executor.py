@@ -186,10 +186,24 @@ class AVRExecutionState:
 
     def trace_json(self) -> str:
         """Serialize observed stepper state for comparison; this trace is not cycle-accurate."""
+        unresolved_addresses = sorted({
+            int(access["address"], 16)
+            for step in self.trace
+            for access in step.get("data_accesses", [])
+            if 0x20 <= int(access["address"], 16) <= 0xFF
+            and int(access["address"], 16) not in {0x5D, 0x5E, 0x5F}
+        })
         return json.dumps({
             "format": "mcu-reconstruction-ide.avr-subset-trace",
             "version": 1,
-            "scope_note": "Python subset-stepper trace; no cycle timing or peripheral side effects.",
+            "evidence_class": "subset_execution_observation",
+            "equivalence_proven": False,
+            "scope": {
+                "modeled": ["declared instruction subset", "register file", "SREG", "SP", "byte data-space mapping", "CFG-selected control flow"],
+                "not_modeled": ["cycle timing", "interrupt scheduling", "device-specific peripheral side effects", "electrical pin behavior"],
+                "unresolved_data_space_addresses": [f"0x{address:04X}" for address in unresolved_addresses],
+                "address_classification_note": "Data-space addresses 0x0020..0x00FF are reported as potentially peripheral/I/O-mapped; exact register meaning is not inferred here. SP/SREG aliases are explicitly modeled by this stepper.",
+            },
             "steps": self.trace,
         }, ensure_ascii=False, indent=2, sort_keys=True)
 
