@@ -329,6 +329,29 @@ def _known_branch_taken(insn: ParsedInsn, insns, dataflow) -> bool | None:
 
 
 @dataclass
+class TranslationGateResult:
+    """Fail-closed coverage result for a proposed instruction-form backend."""
+
+    ready: bool
+    required_forms: Dict[str, List[str]] = field(default_factory=dict)
+    unsupported_forms: Dict[str, List[str]] = field(default_factory=dict)
+    unresolved_transfers: Dict[str, str] = field(default_factory=dict)
+    unresolved_memory: Dict[str, List[str]] = field(default_factory=dict)
+    truncated: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ready": self.ready,
+            "meaning": "Coverage gate only; passing does not prove semantic equivalence.",
+            "required_forms": self.required_forms,
+            "unsupported_forms": self.unsupported_forms,
+            "unresolved_transfers": self.unresolved_transfers,
+            "unresolved_memory": self.unresolved_memory,
+            "truncated": self.truncated,
+        }
+
+
+@dataclass
 class AsmReachabilityReport:
     """Conservative reachable instruction addresses and unresolved transfers."""
 
@@ -382,6 +405,58 @@ class AsmReachabilityReport:
 
     def to_intermediate_json(self) -> str:
         return json.dumps(self.to_intermediate_dict(), ensure_ascii=False, indent=2, sort_keys=True)
+
+
+def instruction_form_signature(mnemonic: str, operands: Iterable[str]) -> str:
+    """Normalize an AVR instruction to an emitter-facing form signature."""
+    normalized = []
+    for operand in operands:
+        token = operand.strip()
+        pointer = parse_ptr_operand(token)
+        if pointer is not None:
+            low, mode = pointer
+            name = {26: "X", 28: "Y", 30: "Z"}.get(low, "ptr")
+            normalized.append(f"{name}+" if mode == "+" else f"-{name}" if mode == "-" else name)
+            continue
+        displaced = parse_disp_operand(token)
+        if displaced is not None:
+            low, _offset = displaced
+            name = {26: "X", 28: "Y", 30: "Z"}.get(low, "ptr")
+            normalized.append(f"{name}+disp")
+            continue
+        if parse_reg(token) is not None:
+            normalized.append("reg")
+        elif parse_imm(token) is not None:
+            normalized.append("imm")
+        else:
+            normalized.append("label")
+    return mnemonic.lower() + (" " + ", ".join(normalized) if normalized else "")
+
+
+def evaluate_translation_gate(
+    report: AsmReachabilityReport, supported_forms: Set[str]
+) -> TranslationGateResult:
+    """Fail closed unless every reachable operand form and address transfer is accounted for."""
+    required: Dict[str, List[str]] = {}
+    unresolved_memory: Dict[str, List[str]] = {}
+    for record in report.instruction_records:
+        address = record["address"]
+        form = instruction_form_signature(record["mnemonic"], record["operands"])
+        required.setdefault(form, []).append(address)
+        for effect in record.get("memory_effects", []):
+            if not effect.get("resolved", False):
+                unresolved_memory.setdefault(address, []).append(effect.get("detail", "unresolved memory effect"))
+    missing = {form: addresses for form, addresses in sorted(required.items()) if form not in supported_forms}
+    unresolved_transfers = {f"0x{address:04X}": mnemonic for address, mnemonic in sorted(report.unresolved_transfers.items())}
+    ready = not report.truncated and not missing and not unresolved_transfers and not unresolved_memory
+    return TranslationGateResult(
+        ready=ready,
+        required_forms={form: sorted(addresses) for form, addresses in sorted(required.items())},
+        unsupported_forms=missing,
+        unresolved_transfers=unresolved_transfers,
+        unresolved_memory={address: sorted(set(details)) for address, details in sorted(unresolved_memory.items())},
+        truncated=report.truncated,
+    )
 
 
 def analyze_asm_reachability(
