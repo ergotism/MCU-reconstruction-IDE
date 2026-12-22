@@ -33,6 +33,18 @@ _SKIP_MNEMS = frozenset({"sbic", "sbis", "sbrc", "sbrs", "cpse"})
 _STOP_MNEMS = frozenset({"ret", "reti", "ijmp", "eijmp"})
 _INDIRECT_CALL_MNEMS = frozenset({"icall", "eicall"})
 
+_TRANSLATION_REQUIREMENT_FAMILIES = {
+    "control_flow": _CALL_MNEMS | _UNCOND_MNEMS | _STOP_MNEMS | _INDIRECT_CALL_MNEMS | _SKIP_MNEMS,
+    "memory": frozenset({"lds", "sts", "ld", "st", "ldd", "std", "lpm", "elpm"}),
+    "io_interrupts": frozenset({"in", "out", "sbi", "cbi", "sbis", "sbic", "cli", "sei"}),
+    "stack": frozenset({"push", "pop"}),
+    "data_movement": frozenset({"ldi", "mov", "movw", "swap"}),
+    "multiply": frozenset({"mul", "muls", "mulsu", "fmul", "fmuls", "fmulsu"}),
+    "arithmetic_flags": frozenset({"add", "adc", "sub", "sbc", "subi", "sbci", "cp", "cpc", "cpi", "adiw", "sbiw", "and", "andi", "or", "ori", "eor", "com", "neg", "inc", "dec", "tst"}),
+    "bit_shift_flags": frozenset({"lsl", "lsr", "asr", "rol", "ror", "bset", "bclr", "bst", "bld", "sbrc", "sbrs", "sec", "clc", "sen", "cln", "sev", "clv", "sez", "clz"}),
+    "condition_flags": frozenset({"breq", "brne", "brcc", "brcs", "brlo", "brsh", "brmi", "brpl", "brvs", "brvc", "brlt", "brge"}),
+}
+
 
 
 def parse_flash_byte_map(raw_asm: str) -> Dict[int, int]:
@@ -267,6 +279,7 @@ class AsmReachabilityReport:
     resolved_branches: Dict[int, str] = field(default_factory=dict)
     nonreturning_calls: Dict[int, int] = field(default_factory=dict)
     mnemonic_counts: Dict[str, int] = field(default_factory=dict)
+    translation_requirement_counts: Dict[str, Dict[str, int]] = field(default_factory=dict)
     peripheral_access_counts: Dict[str, int] = field(default_factory=dict)
     sram_access_counts: Dict[int, int] = field(default_factory=dict)
     sram_access_map: Dict[int, Dict[str, int]] = field(default_factory=dict)
@@ -654,6 +667,16 @@ def analyze_asm_reachability(
                     )
 
     report.mnemonic_counts = dict(sorted(mnemonic_counts.items()))
+    requirements: Dict[str, Dict[str, int]] = {}
+    for mnemonic, count in sorted(mnemonic_counts.items()):
+        families = [name for name, members in _TRANSLATION_REQUIREMENT_FAMILIES.items() if mnemonic in members]
+        if is_cond_branch(mnemonic) and "control_flow" not in families:
+            families.append("control_flow")
+        if not families:
+            families = ["review"]
+        for family in families:
+            requirements.setdefault(family, {})[mnemonic] = count
+    report.translation_requirement_counts = requirements
     report.peripheral_access_counts = dict(sorted(peripheral_counts.items()))
     report.sram_access_counts = dict(sorted(sram_counts.items()))
     report.sram_access_map = {

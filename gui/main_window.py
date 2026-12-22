@@ -1764,6 +1764,11 @@ class MainWindow(QMainWindow):
                     )
                 )
                 lines.append(f"  Инвентаризация мнемоник: {profile_text}")
+            if report.translation_requirement_counts:
+                lines.append("  Предварительная карта семантики для будущего ASM→C++ (перевод не выполнялся; семейства могут пересекаться):")
+                for family, members in sorted(report.translation_requirement_counts.items()):
+                    summary = ", ".join(f"{name}×{count}" for name, count in sorted(members.items()))
+                    lines.append(f"    {family}: {summary}")
             if report.peripheral_access_counts:
                 lines.append("  Прямые обращения к регистрам периферии:")
                 lines.extend(
