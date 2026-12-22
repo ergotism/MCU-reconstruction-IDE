@@ -274,6 +274,33 @@ def push_stack_byte(data_memory: MutableMapping[int, int], sp: int, value: int) 
     return (sp - 1) & 0xFFFF
 
 
+def push_return_address(
+    data_memory: MutableMapping[int, int], sp: int, return_pc_byte_address: int, *, pc_word_bits: int = 14
+) -> int:
+    """Push an AVR 16-bit word-addressed return PC (LSB first at the higher SRAM address)."""
+    if not (1 <= pc_word_bits <= 16) or return_pc_byte_address < 0 or return_pc_byte_address & 1:
+        raise ValueError("return PC must be non-negative, word-aligned, with a valid PC width")
+    word_address = return_pc_byte_address >> 1
+    if word_address >= (1 << pc_word_bits):
+        raise ValueError("return PC exceeds configured AVR program-counter width")
+    sp = push_stack_byte(data_memory, sp, word_address & 0xFF)
+    return push_stack_byte(data_memory, sp, (word_address >> 8) & 0xFF)
+
+
+def pop_return_address(
+    data_memory: MutableMapping[int, int], sp: int, *, pc_word_bits: int = 14
+) -> Tuple[int, int]:
+    """Pop an AVR return word address and convert it back to a byte-addressed PC."""
+    if not (1 <= pc_word_bits <= 16):
+        raise ValueError("pc_word_bits must be in [1, 16]")
+    sp, high = pop_stack_byte(data_memory, sp)
+    sp, low = pop_stack_byte(data_memory, sp)
+    word_address = (high << 8) | low
+    if word_address >= (1 << pc_word_bits):
+        raise ValueError("stack return address exceeds configured AVR PC width")
+    return sp, word_address << 1
+
+
 def pop_stack_byte(data_memory: MutableMapping[int, int], sp: int) -> Tuple[int, int]:
     """AVR byte POP: increment SP, then load from the incremented address."""
     if not (0 <= sp <= 0xFFFF):
