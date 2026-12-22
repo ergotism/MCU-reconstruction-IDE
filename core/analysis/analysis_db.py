@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -233,6 +234,38 @@ def _resolve_layers(
     return None, None
 
 
+_VOLATILE_KEYS = frozenset({"updated_at", "created_at"})
+
+
+def _without_timestamps(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _without_timestamps(v) for k, v in value.items() if k not in _VOLATILE_KEYS}
+    if isinstance(value, list):
+        return [_without_timestamps(v) for v in value]
+    return value
+
+
+def _compact_ops(ops: List[_MutationOp]) -> List[_MutationOp]:
+    """Объединяет повторные изменения одного объекта внутри транзакции.
+
+    Повторный автоанализ сначала удаляет слой и затем добавляет те же записи;
+    без сжатия каждая такая пара раздувает историю Undo и analysis_db.json.
+    Изменения, отличающиеся только временными метками, отбрасываются.
+    """
+    merged: Dict[Tuple[str, str], _MutationOp] = {}
+    for op in ops:
+        key = (op.collection, op.item_key)
+        first = merged.get(key)
+        if first is None:
+            merged[key] = op
+        else:
+            merged[key] = first.model_copy(update={"after": op.after})
+    return [
+        op for op in merged.values()
+        if _without_timestamps(op.before) != _without_timestamps(op.after)
+    ]
+
+
 class _TransactionContext:
     def __init__(self, db: "AnalysisDB", label: str, layer: AnnotationLayer = "user"):
         self._db = db
@@ -304,6 +337,7 @@ class AnalysisDB:
             return None
         tx = self._active_tx
         self._active_tx = None
+        tx.ops = _compact_ops(tx.ops)
         if tx.ops:
             self._undo_stack.append(tx)
             if len(self._undo_stack) > self.max_history:
@@ -581,29 +615,6 @@ class AnalysisDB:
             "summaries": summaries,
             "findings": findings_added,
         }
-
-    def import_symbols_map(
-        self,
-        symbols: Dict[str, str],
-        *,
-        kind: SymbolKind = "global",
-        layer: AnnotationLayer = "imported",
-        author: str = "import",
-    ) -> int:
-        """Пакетный импорт карты символов `{address_or_key: name}` (например, из MAP/SVD/A2L)."""
-        _validate_layer(layer)
-        imported = 0
-        with self.transaction(f"Import {kind} symbols ({layer})", layer=layer):
-            for raw_key, name in symbols.items():
-                if not is_valid_identifier(name):
-                    continue
-                if kind == "function":
-                    res = self.set_function_name(raw_key, name, layer=layer, author=author)
-                else:
-                    res = self.set_variable_name(raw_key, name, kind=kind, layer=layer, author=author)
-                if res["changed"]:
-                    imported += 1
-        return imported
 
     # ------------------------------------------------------------------
     # Запросы и разрешение имён/аннотаций
@@ -1020,7 +1031,9 @@ class AnalysisDB:
             ):
                 return {"changed": False, "finding": existing.model_dump()}
 
-        fid = f"f_{uuid.uuid4().hex[:10]}"
+        # Стабильный идентификатор: повторный анализ не плодит новые записи в истории.
+        digest = hashlib.sha1("\x00".join((addr_str, cat, desc, layer)).encode("utf-8")).hexdigest()
+        fid = f"f_{digest[:12]}"
         rec = FindingRecord(
             id=fid,
             address=addr_str,

@@ -381,7 +381,7 @@ def execute_alu(
 
     For 8-bit operations `rd` and `rr` are byte values. For ADIW/SBIW, `rd`
     is a 16-bit pair value and `rr` is the immediate. `old_z` is used by the
-    AVR chained-zero rule for ADC/SBC/CPC/SBCI.
+    AVR chained-zero rule for SBC/CPC/SBCI (ADC computes Z from its result only).
     """
     op = (mnemonic or "").strip().lower()
     if carry_in not in (0, 1) or old_z not in (0, 1):
@@ -429,7 +429,7 @@ def execute_alu(
             half = int(((rd & 0x0F) + (rr & 0x0F) + cin) > 0x0F)
             carry = int(wide > 0xFF)
         negative = q7
-        zero = int(result == 0 and (old_z if chained else 1))
+        zero = int(result == 0 and (old_z if chained and subtract else 1))
         flags = {
             "H": half, "S": negative ^ overflow, "V": overflow,
             "N": negative, "Z": zero, "C": carry,

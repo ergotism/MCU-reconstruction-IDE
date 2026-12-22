@@ -120,19 +120,6 @@ class BinaryInspector:
     def total_bytes(self) -> int:
         return sum(len(raw) for _, _, raw in self.segments)
 
-    def segments_summary(self) -> List[Dict[str, Any]]:
-        out = []
-        for name, start, raw in self.segments:
-            out.append({
-                "name": name,
-                "start": start,
-                "start_hex": _fmt_addr(start, self.address_bits),
-                "end": start + len(raw),
-                "end_hex": _fmt_addr(start + len(raw), self.address_bits),
-                "size": len(raw),
-            })
-        return out
-
     def find_segment(self, address: int) -> Optional[Tuple[str, int, bytes]]:
         for seg in self.segments:
             _, start, raw = seg

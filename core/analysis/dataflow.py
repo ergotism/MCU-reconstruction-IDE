@@ -453,7 +453,16 @@ def _transfer_insn(
         if rd is not None:
             regs[rd] = 0
             _inv_pair(rd)
-        carry = 0
+        # CLR = EOR Rd,Rd: флаг переноса не меняется.
+    elif m in ("sec", "clc"):
+        carry = 1 if m == "sec" else 0
+    elif m in ("bset", "bclr") and len(ops) == 1:
+        if parse_imm(ops[0]) == 0:
+            carry = 1 if m == "bset" else 0
+    elif m == "out" and len(ops) == 2 and parse_imm(ops[0]) == 0x3F:
+        carry = TOP
+    elif m == "sts" and len(ops) == 2 and parse_imm(ops[0]) == 0x5F:
+        carry = TOP
     elif m == "ser" and len(ops) == 1:
         rd = parse_reg(ops[0])
         if rd is not None:
@@ -632,10 +641,16 @@ def _transfer_insn(
         if rd is not None:
             regs[rd] = ((~regs[rd]) & 0xFF) if regs[rd] >= 0 else TOP
             _inv_pair(rd)
+            carry = 1  # COM всегда устанавливает C
     elif m == "neg" and len(ops) == 1:
         rd = parse_reg(ops[0])
         if rd is not None:
-            regs[rd] = ((-regs[rd]) & 0xFF) if regs[rd] >= 0 else TOP
+            if regs[rd] >= 0:
+                regs[rd] = (-regs[rd]) & 0xFF
+                carry = 1 if regs[rd] != 0 else 0
+            else:
+                regs[rd] = TOP
+                carry = TOP
             _inv_pair(rd)
     elif m == "lsl" and len(ops) == 1:
         rd = parse_reg(ops[0])

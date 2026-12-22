@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -187,21 +186,6 @@ class BinaryVerifier:
     """Инструмент побитовой валидации и сравнения образов прошивок."""
 
     @classmethod
-    def compute_sha256(cls, data_or_path: Union[str, Path, bytes]) -> str:
-        """Вычисляет SHA-256 (нижний регистр) файла (потоково) или массива байтов."""
-        hasher = hashlib.sha256()
-        if isinstance(data_or_path, (str, Path)):
-            p = Path(data_or_path)
-            if not p.is_file():
-                return ""
-            with open(p, "rb") as f:
-                while chunk := f.read(65536):
-                    hasher.update(chunk)
-        else:
-            hasher.update(data_or_path)
-        return hasher.hexdigest()
-
-    @classmethod
     def compare_files(
         cls,
         orig_source: Union[str, Path, bytes],
@@ -242,16 +226,3 @@ class BinaryVerifier:
         """
         res = cls.compare_files(orig_bin, recon_bin, max_mismatches=max_mismatches)
         return res["is_exact_match"], res["mismatches"], res["report"]
-
-    # Алиасы для совместимости с существующими вызовами
-    @classmethod
-    def compare_binaries(cls, orig_bin, recon_bin):
-        return cls.verify_bit_exact(orig_bin, recon_bin)
-
-    @classmethod
-    def verify_files(cls, orig_bin, recon_bin):
-        return cls.verify_bit_exact(orig_bin, recon_bin)
-
-    @classmethod
-    def verify(cls, orig_bin, recon_bin):
-        return cls.verify_bit_exact(orig_bin, recon_bin)

@@ -399,7 +399,6 @@ class CodeEditor(QPlainTextEdit):
         self.bookmark_toggled.emit(blk + 1)
 
     def toggle_bookmark_at_y(self, y: int) -> None:
-        cur = self.cursorForPosition(self.viewport().rect().topLeft())
         block = self.firstVisibleBlock()
         top = self.blockBoundingGeometry(block).translated(self.contentOffset()).top()
         while block.isValid():
@@ -409,7 +408,6 @@ class CodeEditor(QPlainTextEdit):
                 return
             block = block.next()
             top = bottom
-        _ = cur
 
     def goto_line(self, line_1based: int) -> None:
         """Плавно переводит курсор на указанную 1-based строку и центрирует её."""

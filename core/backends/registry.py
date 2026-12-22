@@ -31,9 +31,6 @@ class BackendRegistry:
     def register(self, backend_id: str, factory: BackendFactory) -> None:
         self._factories[backend_id.strip().lower()] = factory
 
-    def list_ids(self) -> List[str]:
-        return list(self._factories.keys())
-
     def create(
         self,
         backend_id: str,

@@ -94,7 +94,11 @@ class EmulatorEngine:
             return self.profile
         return str(getattr(self.profile, "gcc_mcu", None) or getattr(self.profile, "mcu", None) or "atmega328p")
 
-    def _get_f_cpu(self) -> str:
+    def _get_f_cpu(self, mcu_type: Optional[str] = None, f_cpu: Optional[int] = None) -> str:
+        if f_cpu:
+            return str(int(f_cpu))
+        if mcu_type and MCU_PROFILES.get(mcu_type, {}).get("f_cpu"):
+            return str(MCU_PROFILES[mcu_type]["f_cpu"])
         if isinstance(self.profile, dict):
             return str(self.profile.get("f_cpu") or self.profile.get("clock_hz") or 16000000)
         return str(getattr(self.profile, "f_cpu", None) or getattr(self.profile, "clock_hz", None) or 16000000)
@@ -104,6 +108,7 @@ class EmulatorEngine:
         firmware_path: Union[str, Path],
         stimulus: Optional[StimulusSequence] = None,
         mcu_type: Optional[str] = None,
+        f_cpu: Optional[int] = None,
     ) -> ExecutionResult:
         """Запускает прошивку в эмуляторе с заданными входными стимулами."""
         if stimulus is None:
@@ -119,7 +124,7 @@ class EmulatorEngine:
 
         simavr_path = self._get_simavr_path()
         if simavr_path is not None:
-            return self._run_simavr(simavr_path, fw_path, stimulus, mcu_type=mcu_type)
+            return self._run_simavr(simavr_path, fw_path, stimulus, mcu_type=mcu_type, f_cpu=f_cpu)
 
         return self._run_unavailable(fw_path)
 
@@ -129,12 +134,13 @@ class EmulatorEngine:
         firmware_path: Path,
         stimulus: StimulusSequence,
         mcu_type: Optional[str] = None,
+        f_cpu: Optional[int] = None,
     ) -> ExecutionResult:
         """Запуск через внешний simavr."""
         cmd = [
             str(simavr_path),
             "-m", self._get_gcc_mcu(mcu_type),
-            "-f", self._get_f_cpu(),
+            "-f", self._get_f_cpu(mcu_type, f_cpu),
             str(firmware_path),
         ]
 

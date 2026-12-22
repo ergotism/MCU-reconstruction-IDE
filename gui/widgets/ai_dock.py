@@ -39,7 +39,6 @@ class AIDockWidget(QWidget):
     symbol_activated = Signal(str)            # address_hex or symbol key
     finding_activated = Signal(str)           # address_hex
     xref_activated = Signal(str)              # address_hex
-    open_settings_requested = Signal()
 
     def __init__(self, parent=None, theme_name: str = "dark"):
         super().__init__(parent)

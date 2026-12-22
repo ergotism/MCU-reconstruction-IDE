@@ -3,7 +3,7 @@ gui/theme_manager.py
 Global QSS themes and theme-aware editor/highlighter palettes.
 """
 
-from typing import Dict, List
+from typing import Dict
 
 THEMES = {
     "dark": "Ultra Charcoal (Тёмная)",
@@ -381,10 +381,6 @@ def _build_qss(p: Dict[str, str], font_family: str) -> str:
 
 
 class ThemeManager:
-    @classmethod
-    def get_names(cls) -> List[str]:
-        return list(THEMES.keys())
-
     @classmethod
     def get_stylesheet(cls, theme_name: str = "dark") -> str:
         norm = normalize_theme_name(theme_name)

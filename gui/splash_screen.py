@@ -148,9 +148,6 @@ class AppSplashScreen(QWidget):
             self.lbl_status.setText(message)
         QApplication.processEvents()
 
-    def update_progress(self, value: int, message: str = ""):
-        self.set_progress(value, message)
-
     def showMessage(self, message: str, alignment=None, color=None):
         self.set_message(message)
 

@@ -130,6 +130,7 @@ class BehavioralVerifier:
         recon_bin: Union[str, Path],
         stimuli: List[StimulusSequence],
         mcu_type: Optional[str] = None,
+        f_cpu: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Запускает серию стимулов; неполное наблюдение не считается успешным тестом."""
         if not stimuli:
@@ -150,8 +151,8 @@ class BehavioralVerifier:
         first_reason = ""
 
         for stim in stimuli:
-            r_orig = self.emulator.run_execution(orig_bin, stim, mcu_type=mcu_type)
-            r_recon = self.emulator.run_execution(recon_bin, stim, mcu_type=mcu_type)
+            r_orig = self.emulator.run_execution(orig_bin, stim, mcu_type=mcu_type, f_cpu=f_cpu)
+            r_recon = self.emulator.run_execution(recon_bin, stim, mcu_type=mcu_type, f_cpu=f_cpu)
             cmp_res = self.compare_executions(r_orig, r_recon)
             cmp_res["stimulus_name"] = stim.name
             results.append(cmp_res)
@@ -180,11 +181,14 @@ class BehavioralVerifier:
         reconstructed_hex: Union[str, Path],
         test_suite: Optional[List[Union[StimulusSequence, Dict[str, Any]]]] = None,
         mcu_type: str = "atmega328p",
+        f_cpu: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Контрактный метод для GUI и тестов этапа 4."""
         raw_suite = DEFAULT_TEST_SUITE if test_suite is None else test_suite
         stimuli = [self.emulator._coerce_stimulus(item) for item in raw_suite]
-        full = self.run_full_verification(original_hex, reconstructed_hex, stimuli, mcu_type=mcu_type)
+        full = self.run_full_verification(
+            original_hex, reconstructed_hex, stimuli, mcu_type=mcu_type, f_cpu=f_cpu
+        )
         diff_report = [d for d in full["details"] if not d.get("equivalent")]
         is_mock = bool(full.get("is_mock"))
         inconclusive = bool(full.get("inconclusive"))
