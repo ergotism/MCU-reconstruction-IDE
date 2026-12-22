@@ -136,6 +136,65 @@ def _infer_x_postincrement_loop_range(
     return None
 
 
+def _avr_flag_effects(insn: ParsedInsn) -> Dict[str, List[str]]:
+    """Return SREG flag dependencies/effects for common AVR operations, not flag values."""
+    mnemonic = insn.mnemonic.lower()
+    reads: Set[str] = set()
+    writes: Set[str] = set()
+    branch_reads = {
+        "breq": "Z", "brne": "Z", "brcs": "C", "brlo": "C", "brcc": "C", "brsh": "C",
+        "brmi": "N", "brpl": "N", "brvs": "V", "brvc": "V", "brlt": "S", "brge": "S",
+    }
+    if mnemonic in branch_reads:
+        reads.add(branch_reads[mnemonic])
+    if mnemonic in {"adc", "sbc", "sbci", "cpc"}:
+        reads.update({"C", "Z"})
+        writes.update({"H", "S", "V", "N", "Z", "C"})
+    elif mnemonic in {"add", "sub", "subi", "cp", "cpi"}:
+        writes.update({"H", "S", "V", "N", "Z", "C"})
+    elif mnemonic in {"adiw", "sbiw"}:
+        writes.update({"S", "V", "N", "Z", "C"})
+    elif mnemonic in {"and", "andi", "or", "ori", "eor", "tst"}:
+        writes.update({"S", "V", "N", "Z"})
+    elif mnemonic == "com":
+        writes.update({"S", "V", "N", "Z", "C"})
+    elif mnemonic in {"inc", "dec"}:
+        writes.update({"S", "V", "N", "Z"})
+    elif mnemonic in {"lsl", "lsr", "asr", "rol", "ror"}:
+        writes.update({"S", "V", "N", "Z", "C"})
+        if mnemonic in {"rol", "ror"}:
+            reads.add("C")
+    elif mnemonic in {"mul", "muls", "mulsu", "fmul", "fmuls", "fmulsu"}:
+        writes.update({"Z", "C"})
+    elif mnemonic == "bst":
+        writes.add("T")
+    elif mnemonic == "bld":
+        reads.add("T")
+    elif mnemonic in {"cli", "sei", "reti"}:
+        writes.add("I")
+    elif mnemonic in {"sec", "clc"}:
+        writes.add("C")
+    elif mnemonic in {"sen", "cln"}:
+        writes.add("N")
+    elif mnemonic in {"sev", "clv"}:
+        writes.add("V")
+    elif mnemonic in {"ses", "cls"}:
+        writes.add("S")
+    elif mnemonic in {"sez", "clz"}:
+        writes.add("Z")
+    elif mnemonic in {"seh", "clh"}:
+        writes.add("H")
+    elif mnemonic in {"set", "clt"}:
+        writes.add("T")
+
+    # IN/OUT address 0x3F is SREG on ATmega328P; LDS/STS use data address 0x5F.
+    if mnemonic in {"in", "out"} and insn.operands and parse_imm(insn.operands[-1 if mnemonic == "in" else 0]) == 0x3F:
+        (reads if mnemonic == "in" else writes).update({"H", "S", "V", "N", "Z", "C", "T", "I"})
+    if mnemonic in {"lds", "sts"} and len(insn.operands) == 2 and parse_imm(insn.operands[1 if mnemonic == "lds" else 0]) == 0x5F:
+        (reads if mnemonic == "lds" else writes).update({"H", "S", "V", "N", "Z", "C", "T", "I"})
+    return {"reads": sorted(reads), "writes": sorted(writes)}
+
+
 def _fallthrough_analysis_groups(func_insns, next_address: Dict[int, int]):
     """Join adjacent parser function slices when execution can fall through their label boundary."""
     ordered = sorted(
@@ -607,6 +666,7 @@ def analyze_asm_reachability(
             "register_reads": [f"r{reg}" for reg in sorted(reads)],
             "register_writes": [f"r{reg}" for reg in sorted(writes)],
             "external_sinks": [f"r{reg}" for reg in sorted(sinks)],
+            "sreg_effects": _avr_flag_effects(item),
             "size_bytes": size_bytes,
             "bytes": encoded if all(value is not None for value in encoded) else None,
             "function": item.func_name,
