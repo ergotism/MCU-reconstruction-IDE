@@ -1756,6 +1756,13 @@ class MainWindow(QMainWindow):
                 f_cpu=self.current_f_cpu,
             )
             lines.append(f"{root_name} @ 0x{root_addr:04X}: {len(report.reachable_addresses)} инструкций")
+            if report.natural_loops:
+                lines.append("  Циклы-кандидаты по доминаторам (кандидаты на будущую структуризацию):")
+                lines.extend(
+                    f"    header {loop['header']}, latch {loop['latch']}: "
+                    f"{len(loop['body_blocks'])} блоков; {', '.join(loop['backedge_kinds'])}"
+                    for loop in report.natural_loops
+                )
             if report.control_flow_edges:
                 edge_counts: Dict[str, int] = {}
                 for _source, _target, edge_kind in report.control_flow_edges:

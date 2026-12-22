@@ -362,6 +362,7 @@ class AsmReachabilityReport:
     function_names: Dict[int, str] = field(default_factory=dict)
     instruction_records: List[Dict[str, Any]] = field(default_factory=list)
     basic_blocks: List[Dict[str, Any]] = field(default_factory=list)
+    natural_loops: List[Dict[str, Any]] = field(default_factory=list)
     resolved_branches: Dict[int, str] = field(default_factory=dict)
     nonreturning_calls: Dict[int, int] = field(default_factory=dict)
     mnemonic_counts: Dict[str, int] = field(default_factory=dict)
@@ -391,6 +392,7 @@ class AsmReachabilityReport:
             "entries": [f"0x{address:04X}" for address in sorted(self.entry_addresses)],
             "instructions": self.instruction_records,
             "basic_blocks": self.basic_blocks,
+            "natural_loops": self.natural_loops,
             "edges": [
                 {"from": f"0x{source:04X}", "to": f"0x{target:04X}", "kind": kind}
                 for source, target, kind in self.control_flow_edges
@@ -518,6 +520,84 @@ def _derive_basic_blocks(
             "successors": [{"block": block_id, "kind": kind} for block_id, kind in successors],
         })
     return result
+
+
+def _find_natural_loops(
+    blocks: List[Dict[str, Any]], edges: List[Tuple[int, int, str]],
+    entries: Set[int], function_entries: Set[int],
+) -> List[Dict[str, Any]]:
+    """Find dominator-backed natural loops in the interprocedural CFG with call edges excluded."""
+    if not blocks:
+        return []
+    block_by_id = {block["id"]: block for block in blocks}
+    block_by_start = {int(block["start"], 16): block["id"] for block in blocks}
+    block_by_instruction = {
+        int(address, 16): block["id"]
+        for block in blocks
+        for address in block["instructions"]
+    }
+    roots = {
+        block_by_start[address]
+        for address in entries | function_entries
+        if address in block_by_start
+    }
+    if not roots:
+        roots = {blocks[0]["id"]}
+    successors: Dict[str, Set[str]] = {block_id: set() for block_id in block_by_id}
+    predecessors: Dict[str, Set[str]] = {block_id: set() for block_id in block_by_id}
+    edge_kinds: Dict[Tuple[str, str], Set[str]] = {}
+    for source, target, kind in edges:
+        if kind == "call":
+            continue  # a call target is another function root, not a local CFG successor
+        source_record_block = block_by_instruction.get(source)
+        target_block = block_by_instruction.get(target)
+        if source_record_block is None or target_block is None:
+            continue
+        if int(block_by_id[source_record_block]["end"], 16) != source:
+            continue  # instruction-to-instruction edge internal to a basic block
+        successors[source_record_block].add(target_block)
+        predecessors[target_block].add(source_record_block)
+        edge_kinds.setdefault((source_record_block, target_block), set()).add(kind)
+    all_nodes = set(block_by_id)
+    dominators = {node: ({node} if node in roots else set(all_nodes)) for node in all_nodes}
+    changed = True
+    while changed:
+        changed = False
+        for node in sorted(all_nodes - roots):
+            preds = predecessors[node]
+            if not preds:
+                new_dom = {node}
+            else:
+                common = set(all_nodes)
+                for pred in preds:
+                    common.intersection_update(dominators[pred])
+                new_dom = common | {node}
+            if new_dom != dominators[node]:
+                dominators[node] = new_dom
+                changed = True
+    loops = []
+    for tail in sorted(all_nodes):
+        for header in sorted(successors[tail]):
+            if header not in dominators[tail]:
+                continue
+            body = {header, tail}
+            work = [tail]
+            while work:
+                node = work.pop()
+                for pred in predecessors[node]:
+                    if pred not in body:
+                        body.add(pred)
+                        if pred != header:
+                            work.append(pred)
+            kinds = sorted(edge_kinds.get((tail, header), set()))
+            loops.append({
+                "header": header,
+                "latch": tail,
+                "backedge_kinds": kinds,
+                "body_blocks": sorted(body),
+                "classification": "natural-loop-candidate",
+            })
+    return sorted(loops, key=lambda loop: (loop["header"], loop["latch"]))
 
 
 def analyze_asm_reachability(
@@ -979,6 +1059,12 @@ def analyze_asm_reachability(
         record["memory_effects"] = memory_effects_by_address.get(int(record["address"], 16), [])
     report.basic_blocks = _derive_basic_blocks(
         report.instruction_records,
+        report.control_flow_edges,
+        report.entry_addresses,
+        report.reachable_function_entries,
+    )
+    report.natural_loops = _find_natural_loops(
+        report.basic_blocks,
         report.control_flow_edges,
         report.entry_addresses,
         report.reachable_function_entries,
