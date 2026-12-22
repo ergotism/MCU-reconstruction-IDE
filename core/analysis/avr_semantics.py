@@ -270,7 +270,10 @@ def push_stack_byte(data_memory: MutableMapping[int, int], sp: int, value: int) 
     """AVR byte PUSH: store at current SP, then decrement SP."""
     if not (0 <= sp <= 0xFFFF) or not (0 <= value <= 0xFF):
         raise ValueError("SP must be 16-bit and pushed value must be a byte")
-    data_memory[sp] = value
+    if isinstance(data_memory, AVRDataSpace):
+        data_memory.write(sp, value)
+    else:
+        data_memory[sp] = value
     return (sp - 1) & 0xFFFF
 
 
@@ -306,9 +309,12 @@ def pop_stack_byte(data_memory: MutableMapping[int, int], sp: int) -> Tuple[int,
     if not (0 <= sp <= 0xFFFF):
         raise ValueError("SP must be 16-bit")
     next_sp = (sp + 1) & 0xFFFF
-    if next_sp not in data_memory:
-        raise KeyError(f"no data-memory byte at stack address 0x{next_sp:04X}")
-    value = data_memory[next_sp]
+    if isinstance(data_memory, AVRDataSpace):
+        value = data_memory.read(next_sp)
+    else:
+        if next_sp not in data_memory:
+            raise KeyError(f"no data-memory byte at stack address 0x{next_sp:04X}")
+        value = data_memory[next_sp]
     if not (0 <= value <= 0xFF):
         raise ValueError("stack memory contains a non-byte value")
     return next_sp, value

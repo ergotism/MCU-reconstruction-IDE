@@ -1,0 +1,330 @@
+"""Fail-closed reference stepper for a declared subset of classic AVR instructions.
+
+This is an executable semantics aid, not a cycle-accurate AVR simulator,
+peripheral model, or ASM-to-C++ translator. Unsupported instructions raise.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any, Mapping, Sequence
+
+from core.analysis.avr_semantics import (
+    AVRDataSpace,
+    evaluate_branch_condition,
+    execute_alu,
+    execute_data_memory,
+    execute_lpm,
+    execute_register_transfer,
+    execute_sreg_bit_instruction,
+    pop_return_address,
+    pop_stack_byte,
+    push_return_address,
+    push_stack_byte,
+    resolve_avr_pointer,
+    should_skip_next,
+)
+
+_REG = re.compile(r"^r([0-9]|[12][0-9]|3[01])$", re.IGNORECASE)
+_NUM = re.compile(r"^(?:0x[0-9a-f]+|0b[01]+|[0-9]+)$", re.IGNORECASE)
+_FLAG_BIT = {"C": 0, "Z": 1, "N": 2, "V": 3, "S": 4, "H": 5, "T": 6, "I": 7}
+
+
+def _reg(token: str) -> int | None:
+    match = _REG.fullmatch(token.strip())
+    return int(match.group(1)) if match else None
+
+
+def _number(token: str) -> int | None:
+    token = token.strip().lower()
+    if not _NUM.fullmatch(token):
+        return None
+    return int(token, 0) if token.startswith(("0x", "0b")) else int(token, 10)
+
+
+def _addr(token: str) -> int:
+    value = _number(token)
+    if value is None:
+        raise ValueError(f"expected numeric AVR operand, got {token!r}")
+    return value
+
+
+@dataclass
+class AVRExecutionState:
+    """Byte-oriented core state for instruction-level differential tests."""
+
+    registers: list[int] = field(default_factory=lambda: [0] * 32)
+    sreg: int = 0
+    pc: int = 0
+    sp: int = 0x08FF
+    data: AVRDataSpace = field(default_factory=AVRDataSpace)
+    flash: Sequence[int] | Mapping[int, int] = b""
+    pc_word_bits: int = 14
+
+    def __post_init__(self) -> None:
+        if len(self.registers) != 32 or any(not (0 <= value <= 0xFF) for value in self.registers):
+            raise ValueError("AVR register file must contain 32 bytes")
+        if not (0 <= self.sreg <= 0xFF) or not (0 <= self.pc <= 0xFFFF):
+            raise ValueError("SREG must be a byte and PC must be 16-bit")
+        if not (0 <= self.sp <= 0xFFFF) or not (1 <= self.pc_word_bits <= 16):
+            raise ValueError("invalid stack pointer or PC width")
+        self._sync_sp()
+        self._sync_sreg()
+
+    def _sync_sp(self) -> None:
+        self.data.write(0x5D, self.sp & 0xFF)
+        self.data.write(0x5E, (self.sp >> 8) & 0xFF)
+
+    def _sync_sreg(self) -> None:
+        self.data.write(0x5F, self.sreg)
+
+    def _read_data(self, address: int) -> int:
+        if address == 0x5F:
+            return self.sreg
+        if address == 0x5D:
+            return self.sp & 0xFF
+        if address == 0x5E:
+            return (self.sp >> 8) & 0xFF
+        return self.data.read(address)
+
+    def _write_data(self, address: int, value: int) -> None:
+        self.data.write(address, value)
+        if address == 0x5F:
+            self.sreg = value
+        elif address == 0x5D:
+            self.sp = (self.sp & 0xFF00) | value
+            self._sync_sp()
+        elif address == 0x5E:
+            self.sp = (self.sp & 0x00FF) | (value << 8)
+            self._sync_sp()
+
+    def _flags(self) -> dict[str, int]:
+        return {name: (self.sreg >> bit) & 1 for name, bit in _FLAG_BIT.items()}
+
+    def _merge_flags(self, flags: Mapping[str, int]) -> None:
+        for name, value in flags.items():
+            bit = _FLAG_BIT[name]
+            self.sreg = (self.sreg | (1 << bit)) if value else (self.sreg & ~(1 << bit))
+        self._sync_sreg()
+
+    @staticmethod
+    def _successor(instruction: Mapping[str, Any], kind: str) -> int | None:
+        for edge in instruction.get("successors", []):
+            if edge.get("kind") == kind:
+                return int(edge["to"], 16)
+        return None
+
+    def step(self, instruction: Mapping[str, Any]) -> int:
+        """Execute one IR instruction record; return the updated byte-address PC.
+
+        Branch/call/skip destinations are taken from that instruction's CFG
+        successors, so the stepper must receive records from the matching IR.
+        """
+        address = int(instruction["address"], 16)
+        if self.pc != address:
+            raise ValueError(f"PC mismatch: state=0x{self.pc:04X}, instruction=0x{address:04X}")
+        mnemonic = instruction["mnemonic"].lower()
+        ops = list(instruction.get("operands", []))
+        size = int(instruction["size_bytes"])
+        if size not in (2, 4):
+            raise ValueError("unsupported AVR instruction width")
+        next_pc = (self.pc + size) & 0xFFFF
+
+        if mnemonic in {"nop", "ldi", "mov", "movw", "swap", "ser"}:
+            rd = _reg(ops[0]) if ops else None
+            operand = None
+            if mnemonic == "ldi" and len(ops) == 2:
+                operand = _addr(ops[1])
+            elif mnemonic in {"mov", "movw"} and len(ops) == 2:
+                operand = _reg(ops[1])
+            self.registers = execute_register_transfer(mnemonic, self.registers, rd=rd, operand=operand)
+        elif mnemonic in {"add", "adc", "sub", "sbc", "cp", "cpc", "cpi", "subi", "sbci", "and", "andi", "or", "ori", "eor", "com", "inc", "dec", "tst", "adiw", "sbiw"}:
+            rd = _reg(ops[0]) if ops else None
+            if rd is None:
+                raise ValueError(f"invalid destination register for {mnemonic}")
+            if mnemonic in {"adiw", "sbiw"}:
+                if rd % 2 or len(ops) != 2:
+                    raise ValueError(f"invalid pair operand for {mnemonic}")
+                left = self.registers[rd] | (self.registers[rd + 1] << 8)
+                result = execute_alu(mnemonic, left, _addr(ops[1]), width=16)
+                self.registers[rd], self.registers[rd + 1] = result.value & 0xFF, result.value >> 8
+            else:
+                if mnemonic in {"com", "inc", "dec", "tst"}:
+                    right = 0
+                elif len(ops) == 2:
+                    right = _reg(ops[1])
+                    if right is not None:
+                        right = self.registers[right]
+                    else:
+                        right = _addr(ops[1])
+                else:
+                    raise ValueError(f"invalid operand count for {mnemonic}")
+                result = execute_alu(
+                    mnemonic,
+                    self.registers[rd],
+                    right,
+                    carry_in=self.sreg & 1,
+                    old_z=(self.sreg >> 1) & 1,
+                )
+                if result.writes_destination:
+                    self.registers[rd] = result.value
+            self._merge_flags(result.flags)
+        elif mnemonic in {"in", "out"}:
+            if mnemonic == "in" and len(ops) == 2:
+                rd, io_address = _reg(ops[0]), _addr(ops[1])
+                if rd is None:
+                    raise ValueError("invalid IN destination")
+                self.registers[rd] = self.sreg if io_address == 0x3F else self.data.in_io(io_address)
+            elif mnemonic == "out" and len(ops) == 2:
+                io_address, rr = _addr(ops[0]), _reg(ops[1])
+                if rr is None:
+                    raise ValueError("invalid OUT source")
+                value = self.registers[rr]
+                self.data.out_io(io_address, value)
+                if io_address == 0x3F:
+                    self.sreg = value
+                    self._sync_sreg()
+                elif io_address == 0x3D:
+                    self.sp = (self.sp & 0xFF00) | value
+                    self._sync_sp()
+                elif io_address == 0x3E:
+                    self.sp = (self.sp & 0x00FF) | (value << 8)
+                    self._sync_sp()
+            else:
+                raise ValueError(f"invalid operands for {mnemonic}")
+        elif mnemonic in {"sbi", "cbi"} and len(ops) == 2:
+            self.data.set_clear_io_bit(mnemonic, _addr(ops[0]), _addr(ops[1]))
+        elif mnemonic in {"lds", "sts"} and len(ops) == 2:
+            if mnemonic == "lds":
+                rd, data_address = _reg(ops[0]), _addr(ops[1])
+                if rd is None:
+                    raise ValueError("invalid LDS destination")
+                self.registers[rd] = self._read_data(data_address)
+            else:
+                data_address, rr = _addr(ops[0]), _reg(ops[1])
+                if rr is None:
+                    raise ValueError("invalid STS source")
+                self._write_data(data_address, self.registers[rr])
+        elif mnemonic in {"ld", "st", "ldd", "std"} and len(ops) == 2:
+            if mnemonic in {"ld", "ldd"}:
+                rd, pointer = _reg(ops[0]), ops[1]
+                if rd is None:
+                    raise ValueError("invalid load destination")
+                resolved = resolve_avr_pointer(self._pointer_value(pointer), pointer)
+                if mnemonic == "ldd" and resolved.mode != "displacement":
+                    raise ValueError("LDD requires Y+q or Z+q")
+                if mnemonic == "ld" and resolved.mode == "displacement":
+                    raise ValueError("LD does not use displacement mode")
+                self.registers[rd] = self._read_data(resolved.effective_address)
+            else:
+                pointer, rr = ops[0], _reg(ops[1])
+                if rr is None:
+                    raise ValueError("invalid store source")
+                resolved = resolve_avr_pointer(self._pointer_value(pointer), pointer)
+                if mnemonic == "std" and resolved.mode != "displacement":
+                    raise ValueError("STD requires Y+q or Z+q")
+                if mnemonic == "st" and resolved.mode == "displacement":
+                    raise ValueError("ST does not use displacement mode")
+                self._write_data(resolved.effective_address, self.registers[rr])
+            self._set_pointer_value(pointer, resolved.updated_pointer)
+            self.pc = next_pc
+            return self.pc
+        elif mnemonic == "lpm":
+            if not self.flash:
+                raise ValueError("LPM requires a supplied Flash image")
+            if not ops:
+                rd, pointer_operand = 0, "Z"
+            elif len(ops) == 2:
+                rd, pointer_operand = _reg(ops[0]), ops[1]
+                if rd is None or pointer_operand not in {"Z", "Z+"}:
+                    raise ValueError("LPM supports Rd,Z and Rd,Z+ only")
+            else:
+                raise ValueError("invalid LPM operands")
+            z = self.registers[30] | (self.registers[31] << 8)
+            value, updated = execute_lpm(self.flash, z, postincrement=pointer_operand == "Z+")
+            self.registers[rd] = value
+            self.registers[30], self.registers[31] = updated & 0xFF, updated >> 8
+        elif mnemonic in {"push", "pop"} and len(ops) == 1:
+            reg = _reg(ops[0])
+            if reg is None:
+                raise ValueError(f"invalid register for {mnemonic}")
+            if mnemonic == "push":
+                self.sp = push_stack_byte(self.data, self.sp, self.registers[reg])
+            else:
+                self.sp, self.registers[reg] = pop_stack_byte(self.data, self.sp)
+            self._sync_sp()
+        elif mnemonic in {"cli", "sei"}:
+            self.sreg, _ = execute_sreg_bit_instruction(mnemonic, self.sreg)
+            self._sync_sreg()
+        elif mnemonic in {"breq", "brne", "brcs", "brcc", "brlo", "brsh", "brmi", "brpl", "brvs", "brvc", "brlt", "brge"}:
+            taken = evaluate_branch_condition(mnemonic, self._flags())
+            target = self._successor(instruction, "branch-taken")
+            not_taken = self._successor(instruction, "branch-not-taken")
+            if taken:
+                if target is None:
+                    raise RuntimeError("runtime branch contradicts the statically-pruned CFG edge")
+                self.pc = target
+            else:
+                if not_taken is None:
+                    raise RuntimeError("runtime branch contradicts the statically-pruned fallthrough edge")
+                self.pc = not_taken
+            return self.pc
+        elif mnemonic in {"cpse", "sbic", "sbis", "sbrc", "sbrs"}:
+            if mnemonic == "cpse":
+                skip = should_skip_next(mnemonic, rd=self.registers[_reg(ops[0])], rr=self.registers[_reg(ops[1])])
+            elif mnemonic in {"sbic", "sbis"}:
+                skip = should_skip_next(mnemonic, io_value=self.data.in_io(_addr(ops[0])), bit_index=_addr(ops[1]))
+            else:
+                skip = should_skip_next(mnemonic, rd=self.registers[_reg(ops[0])], bit_index=_addr(ops[1]))
+            kind = "skip-taken" if skip else "skip-not-taken"
+            target = self._successor(instruction, kind)
+            if target is None:
+                raise RuntimeError("skip outcome is absent from the supplied CFG")
+            self.pc = target
+            return self.pc
+        elif mnemonic in {"call", "rcall"}:
+            target = self._successor(instruction, "call")
+            if target is None:
+                raise RuntimeError("call target is absent from the supplied CFG")
+            return_edge = self._successor(instruction, "return-site")
+            return_address = return_edge if return_edge is not None else next_pc
+            self.sp = push_return_address(self.data, self.sp, return_address, pc_word_bits=self.pc_word_bits)
+            self._sync_sp()
+            self.pc = target
+            return self.pc
+        elif mnemonic == "rjmp":
+            target = self._successor(instruction, "jump")
+            if target is None:
+                raise RuntimeError("RJMP target is absent from the supplied CFG")
+            self.pc = target
+            return self.pc
+        elif mnemonic in {"ret", "reti"}:
+            self.sp, self.pc = pop_return_address(self.data, self.sp, pc_word_bits=self.pc_word_bits)
+            self._sync_sp()
+            if mnemonic == "reti":
+                self.sreg, _ = execute_sreg_bit_instruction("reti", self.sreg)
+                self._sync_sreg()
+            return self.pc
+        else:
+            raise NotImplementedError(f"AVR instruction not implemented by subset stepper: {mnemonic}")
+
+        self.pc = next_pc
+        return self.pc
+
+    def _pointer_value(self, operand: str) -> int:
+        name = operand.strip().upper().lstrip("-").rstrip("+")
+        pair = {"X": 26, "Y": 28, "Z": 30}.get(name)
+        if pair is None:
+            # Displacement forms are handled by the same base pair extraction.
+            name = name[:1]
+            pair = {"Y": 28, "Z": 30}.get(name)
+        if pair is None:
+            raise ValueError(f"invalid indirect pointer operand {operand!r}")
+        return self.registers[pair] | (self.registers[pair + 1] << 8)
+
+    def _set_pointer_value(self, operand: str, value: int) -> None:
+        name = operand.strip().upper().lstrip("-").rstrip("+")[:1]
+        pair = {"X": 26, "Y": 28, "Z": 30}.get(name)
+        if pair is None:
+            raise ValueError(f"invalid indirect pointer operand {operand!r}")
+        self.registers[pair], self.registers[pair + 1] = value & 0xFF, value >> 8
