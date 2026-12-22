@@ -7,10 +7,11 @@ its body may return, the return-site. Interrupt-enable state is not inferred.
 """
 from __future__ import annotations
 
+import json
 import re
 from collections import Counter, deque
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Set, Tuple
+from typing import Any, Dict, Iterable, List, Set, Tuple
 
 from core.analysis.analysis_db import AnalysisDB
 from core.analysis.avr_hardware_defs import HardwareDefs, get_hardware_defs
@@ -277,6 +278,7 @@ class AsmReachabilityReport:
     reachable_function_entries: Set[int] = field(default_factory=set)
     control_flow_edges: List[Tuple[int, int, str]] = field(default_factory=list)
     function_names: Dict[int, str] = field(default_factory=dict)
+    instruction_records: List[Dict[str, Any]] = field(default_factory=list)
     resolved_branches: Dict[int, str] = field(default_factory=dict)
     nonreturning_calls: Dict[int, int] = field(default_factory=dict)
     mnemonic_counts: Dict[str, int] = field(default_factory=dict)
@@ -295,6 +297,32 @@ class AsmReachabilityReport:
     @property
     def reachable_address_hex(self) -> Set[str]:
         return {f"0x{address:04X}" for address in self.reachable_addresses}
+
+    def to_intermediate_dict(self) -> Dict[str, Any]:
+        """Serialize a deterministic CFG-oriented IR; this is not generated C++ or proof of equivalence."""
+        return {
+            "format": "mcu-reconstruction-ide.avr-reachable-ir",
+            "version": 1,
+            "scope_note": "Conservative reachable ASM slice only; not a complete translation or equivalence proof.",
+            "truncated": self.truncated,
+            "entries": [f"0x{address:04X}" for address in sorted(self.entry_addresses)],
+            "instructions": self.instruction_records,
+            "edges": [
+                {"from": f"0x{source:04X}", "to": f"0x{target:04X}", "kind": kind}
+                for source, target, kind in self.control_flow_edges
+            ],
+            "unresolved_transfers": {
+                f"0x{address:04X}": mnemonic
+                for address, mnemonic in sorted(self.unresolved_transfers.items())
+            },
+            "unresolved_indirect_accesses": {
+                f"0x{address:04X}": detail
+                for address, detail in sorted(self.unresolved_indirect_access_details.items())
+            },
+        }
+
+    def to_intermediate_json(self) -> str:
+        return json.dumps(self.to_intermediate_dict(), ensure_ascii=False, indent=2, sort_keys=True)
 
 
 def analyze_asm_reachability(
@@ -563,6 +591,24 @@ def analyze_asm_reachability(
             queue_edge(address, fallthrough, "fallthrough")
 
     report.control_flow_edges = sorted(control_flow_edges)
+    edge_map: Dict[int, List[Dict[str, str]]] = {}
+    for source, target, kind in report.control_flow_edges:
+        edge_map.setdefault(source, []).append({"to": f"0x{target:04X}", "kind": kind})
+    two_word_mnemonics = {"call", "jmp", "lds", "sts"}
+    for address in sorted(report.reachable_addresses):
+        item = by_address[address]
+        size_bytes = 4 if item.mnemonic.lower() in two_word_mnemonics else 2
+        encoded = [flash_bytes.get(byte_address) for byte_address in range(address, address + size_bytes)]
+        report.instruction_records.append({
+            "address": f"0x{address:04X}",
+            "mnemonic": item.mnemonic.lower(),
+            "operands": list(item.operands),
+            "size_bytes": size_bytes,
+            "bytes": encoded if all(value is not None for value in encoded) else None,
+            "function": item.func_name,
+            "successors": sorted(edge_map.get(address, []), key=lambda edge: (edge["to"], edge["kind"])),
+            "branch_proof": branch_proofs.get(address),
+        })
     report.reachable_function_entries = {
         int(fn_addr, 16)
         for fn_addr in ctx.func_insns
