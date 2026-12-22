@@ -40,6 +40,8 @@ class PICSimLabController:
                         break
                     chunks.append(chunk)
                     text = b"".join(chunks).decode("utf-8", errors="replace")
+                    if "\r\n>" in text and ("\r\nOk\r\n>" in text or "\r\nERROR\r\n>" in text):
+                        break
                     if "\nOk\n" in text or text.endswith("Ok\n") or text.endswith("Ok"):
                         break
         except OSError as exc:
@@ -47,6 +49,8 @@ class PICSimLabController:
         response = b"".join(chunks).decode("utf-8", errors="replace").strip()
         if not response:
             raise PICSimLabError("PICSimLab не вернул ответ на команду.")
+        if any(line.strip().upper() == "ERROR" for line in response.splitlines()):
+            raise PICSimLabError(f"PICSimLab отклонил команду {command!r}: {response}")
         return response
 
     def get_info(self) -> str:
@@ -59,10 +63,13 @@ class PICSimLabController:
         if path.suffix.lower() not in {".hex", ".ihx", ".bin"}:
             raise ValueError("Для PICSimLab выберите HEX/IHX/BIN образ.")
         # Avoid command-line injection through the line-oriented control protocol.
-        arg = str(path).replace('"', "")
+        # PICSimLab's rcontrol parser passes all bytes after `loadhex ` to
+        # LoadHexFile verbatim; quotes become part of the filename. Forward
+        # slashes are accepted by Windows file APIs and avoid escape ambiguity.
+        arg = path.as_posix()
         if any(ch in arg for ch in "\r\n\x00"):
             raise ValueError("Недопустимый путь к прошивке.")
-        return self.request(f'loadhex "{arg}"')
+        return self.request(f"loadhex {arg}")
 
     def launch_and_run(self, executable: str | Path, firmware_path: str | Path, expected_mcu: str) -> dict[str, str]:
         """Connect to PICSimLab, launching it if needed; load and start a HEX.
