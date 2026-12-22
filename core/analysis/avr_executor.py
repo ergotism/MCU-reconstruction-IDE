@@ -185,6 +185,53 @@ class AVRExecutionState:
         })
         return result_pc
 
+    def run_until(
+        self,
+        instructions: Mapping[int, Mapping[str, Any]],
+        *,
+        stop_pcs: Sequence[int],
+        max_steps: int = 10000,
+    ) -> dict[str, Any]:
+        """Run a bounded instruction path; report stopping reason without guessing.
+
+        ``instructions`` maps byte-address PCs to IR records. Indirect/unknown
+        destinations that have no supplied IR record stop as ``missing_instruction``.
+        The bound is an instruction count, not simulated AVR cycles.
+        """
+        if max_steps <= 0:
+            raise ValueError("max_steps must be positive")
+        if any(not (0 <= pc <= 0xFFFF) for pc in stop_pcs):
+            raise ValueError("stop PCs must be 16-bit byte addresses")
+        stop_set = set(stop_pcs)
+        start_pc, start_trace_length = self.pc, len(self.trace)
+        executed = 0
+        reason = "step_limit"
+        while executed < max_steps:
+            if self.pc in stop_set:
+                reason = "stop_pc_reached"
+                break
+            instruction = instructions.get(self.pc)
+            if instruction is None:
+                reason = "missing_instruction"
+                break
+            self.step(instruction)
+            executed += 1
+        else:
+            if self.pc in stop_set:
+                reason = "stop_pc_reached"
+            elif self.pc not in instructions:
+                reason = "missing_instruction"
+        return {
+            "status": reason,
+            "start_pc": f"0x{start_pc:04X}",
+            "end_pc": f"0x{self.pc:04X}",
+            "executed_steps": executed,
+            "step_budget": max_steps,
+            "trace_start_index": start_trace_length,
+            "trace_end_index": len(self.trace),
+            "scope_note": "Instruction-step bound only; this report is not cycle timing or equivalence evidence.",
+        }
+
     def trace_json(self) -> str:
         """Serialize observed stepper state for comparison; this trace is not cycle-accurate."""
         unresolved_addresses = sorted({
