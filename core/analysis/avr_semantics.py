@@ -6,7 +6,7 @@ AVR emulator, timing model, peripheral model, or firmware translator.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, FrozenSet
+from typing import Dict, FrozenSet, MutableMapping, Tuple
 
 
 @dataclass(frozen=True)
@@ -65,6 +65,36 @@ def should_skip_next(
         raise ValueError("bit_index must be in [0, 7]")
     is_set = bool(value & (1 << bit_index))
     return is_set if op in {"sbis", "sbrs"} else not is_set
+
+
+def skip_target_pc(pc: int, skipped_instruction_size: int) -> int:
+    """Return the byte-address PC after a one-word skip and its following instruction."""
+    if pc < 0 or pc & 1:
+        raise ValueError("AVR PC byte address must be non-negative and word-aligned")
+    if skipped_instruction_size not in (2, 4):
+        raise ValueError("AVR instruction size must be two or four bytes")
+    return pc + 2 + skipped_instruction_size
+
+
+def push_stack_byte(data_memory: MutableMapping[int, int], sp: int, value: int) -> int:
+    """AVR byte PUSH: store at current SP, then decrement SP."""
+    if not (0 <= sp <= 0xFFFF) or not (0 <= value <= 0xFF):
+        raise ValueError("SP must be 16-bit and pushed value must be a byte")
+    data_memory[sp] = value
+    return (sp - 1) & 0xFFFF
+
+
+def pop_stack_byte(data_memory: MutableMapping[int, int], sp: int) -> Tuple[int, int]:
+    """AVR byte POP: increment SP, then load from the incremented address."""
+    if not (0 <= sp <= 0xFFFF):
+        raise ValueError("SP must be 16-bit")
+    next_sp = (sp + 1) & 0xFFFF
+    if next_sp not in data_memory:
+        raise KeyError(f"no data-memory byte at stack address 0x{next_sp:04X}")
+    value = data_memory[next_sp]
+    if not (0 <= value <= 0xFF):
+        raise ValueError("stack memory contains a non-byte value")
+    return next_sp, value
 
 
 def execute_alu(
