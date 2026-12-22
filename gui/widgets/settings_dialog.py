@@ -166,6 +166,15 @@ class SettingsDialog(QDialog):
         h3.addWidget(btn_browse_simavr)
         tools_lay.addRow("Путь к simavr:", h3)
 
+        self.picsimlab_path = QLineEdit(str(config.get("custom_picsimlab_path", "")))
+        self.picsimlab_path.setPlaceholderText("Необязательно: PICSimLab.exe")
+        btn_browse_picsimlab = QPushButton("Обзор...")
+        btn_browse_picsimlab.clicked.connect(lambda: self._browse_file(self.picsimlab_path, "PICSimLab"))
+        h3b = QHBoxLayout()
+        h3b.addWidget(self.picsimlab_path)
+        h3b.addWidget(btn_browse_picsimlab)
+        tools_lay.addRow("Путь к PICSimLab:", h3b)
+
         self.arm_toolchain_dir = QLineEdit(str(config.get("custom_arm_toolchain_dir", "")))
         self.arm_toolchain_dir.setPlaceholderText("arm-none-eabi / riscv / powerpc / tricore bin")
         btn_browse_arm = QPushButton("Обзор...")
@@ -390,6 +399,7 @@ class SettingsDialog(QDialog):
             "custom_toolchain_dir": self.toolchain_dir.text().strip(),
             "custom_avrdude_path": self.avrdude_path.text().strip(),
             "custom_simavr_path": self.simavr_path.text().strip(),
+            "custom_picsimlab_path": self.picsimlab_path.text().strip(),
             "custom_arm_toolchain_dir": self.arm_toolchain_dir.text().strip(),
             "custom_rizin_path": self.rizin_path.text().strip(),
             "custom_ghidra_dir": self.ghidra_dir.text().strip(),

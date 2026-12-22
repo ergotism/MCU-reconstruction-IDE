@@ -222,6 +222,20 @@ class PipelineWorker(QThread):
                 )
                 self.result_ready.emit({"type": "compile_cpp", "result": res})
 
+            elif self.action_name == "picsimlab_run":
+                from core.emulator.picsimlab_controller import PICSimLabController
+                controller = PICSimLabController(
+                    host=self.kwargs.get("host", "127.0.0.1"),
+                    port=int(self.kwargs.get("port", 5000)),
+                    timeout=float(self.kwargs.get("timeout", 2.0)),
+                )
+                res = controller.launch_and_run(
+                    self.kwargs.get("executable", ""),
+                    self.kwargs["firmware_path"],
+                    self.kwargs.get("mcu_type", "atmega328p"),
+                )
+                self.result_ready.emit({"type": "picsimlab_run", "result": res})
+
             elif self.action_name == "verify_io":
                 verifier = self.kwargs["verifier"]
                 res = verifier.verify_io_equivalence(
@@ -498,6 +512,7 @@ class MainWindow(QMainWindow):
         self.act_m_compile = self.tools_menu.addAction(tr("btn_compile_cpp"), self.action_compile_cpp)
         self.act_m_syntax = self.tools_menu.addAction(tr("btn_check_syntax"), self.action_check_cpp_syntax)
         self.act_m_verify_io = self.tools_menu.addAction(tr("btn_verify_io"), self.action_verify_io)
+        self.act_m_picsimlab = self.tools_menu.addAction("Запустить HEX в PICSimLab…", self.action_run_picsimlab)
         self.tools_menu.addSeparator()
         self.act_m_import_sym = self.tools_menu.addAction(tr("btn_import_symbols"), self.action_import_symbols)
         self.act_m_load_desc = self.tools_menu.addAction(tr("btn_load_device_desc"), self.action_load_device_desc)
@@ -2512,6 +2527,46 @@ class MainWindow(QMainWindow):
             f_cpu=self.current_f_cpu,
         )
 
+    def action_run_picsimlab(self):
+        """Load a selected firmware in the user's external PICSimLab workspace."""
+        profile = get_mcu_profile(self.current_mcu) or {}
+        if profile.get("architecture") != "avr":
+            QMessageBox.information(self, "PICSimLab", "Запуск через этот адаптер пока ограничен AVR-профилями.")
+            return
+
+        default_hex = ""
+        if self.current_project_dir:
+            candidate = self.current_project_dir / "reconstructed_src" / "reconstructed.hex"
+            if candidate.is_file():
+                default_hex = str(candidate)
+            else:
+                original = self.pm.get_original_firmware_path()
+                if original:
+                    default_hex = str(original)
+        firmware_path, _ = QFileDialog.getOpenFileName(
+            self, "Выберите HEX для PICSimLab", default_hex,
+            "Firmware (*.hex *.ihx *.bin);;All files (*.*)",
+        )
+        if not firmware_path:
+            return
+
+        executable = str(config.get("custom_picsimlab_path", "") or "").strip()
+        if not executable or not Path(executable).is_file():
+            executable, _ = QFileDialog.getOpenFileName(
+                self, "Выберите PICSimLab", "", "PICSimLab executable (PICSimLab.exe picsimlab.exe);;All files (*.*)"
+            )
+            if not executable:
+                return
+            config.update({"custom_picsimlab_path": executable})
+
+        self._start_worker(
+            "picsimlab_run",
+            "Подключение к PICSimLab, загрузка HEX и запуск…",
+            executable=executable,
+            firmware_path=firmware_path,
+            mcu_type=self.current_mcu,
+        )
+
     def action_verify_io(self):
         if not self.current_project_dir:
             QMessageBox.warning(self, "Внимание", "Сначала создайте или откройте проект.")
@@ -2899,6 +2954,18 @@ class MainWindow(QMainWindow):
                     QMessageBox.information(self, "Декомпиляция", "rz-ghidra вернул пустой результат.")
             else:
                 QMessageBox.warning(self, "Rizin / rz-ghidra", str(res.get("error") or "Ошибка декомпиляции."))
+
+        elif w_type == "picsimlab_run":
+            if res.get("error"):
+                QMessageBox.warning(self, "PICSimLab", str(res.get("error")))
+                self.statusBar().showMessage("PICSimLab: запуск не выполнен.")
+            else:
+                self.statusBar().showMessage(f"PICSimLab: HEX загружен, MCU {res.get('mcu')}, симуляция запущена.")
+                QMessageBox.information(
+                    self, "PICSimLab",
+                    f"HEX загружен в PICSimLab для {res.get('mcu')} и симуляция запущена.\n\n"
+                    "Это запуск внешней симуляции, а не подтверждение эквивалентности прошивки.",
+                )
 
         elif w_type == "verify_io":
             is_match = bool(res.get("is_io_match", False))
