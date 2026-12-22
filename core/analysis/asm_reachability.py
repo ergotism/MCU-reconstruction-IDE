@@ -692,6 +692,19 @@ def analyze_asm_reachability(
     peripheral_counts: Counter[str] = Counter()
     sram_counts: Counter[int] = Counter()
     sram_access_map: Dict[int, Counter[str]] = {}
+    memory_effects_by_address: Dict[int, List[Dict[str, Any]]] = {}
+
+    def record_memory_effect(insn_address: int, space: str, access: str, *, address_value: int | None = None,
+                             address_range: tuple[int, int] | None = None, source: str, resolved: bool = True,
+                             detail: str | None = None) -> None:
+        effect: Dict[str, Any] = {"space": space, "access": access, "source": source, "resolved": resolved}
+        if address_value is not None:
+            effect["address"] = f"0x{address_value:04X}"
+        if address_range is not None:
+            effect["address_range"] = [f"0x{address_range[0]:04X}", f"0x{address_range[1]:04X}"]
+        if detail is not None:
+            effect["detail"] = detail
+        memory_effects_by_address.setdefault(insn_address, []).append(effect)
 
     def record_sram_access(address: int, access: str) -> None:
         sram_counts[address] += 1
@@ -719,8 +732,12 @@ def analyze_asm_reachability(
                     else:
                         access = "write"
                     peripheral_counts[f"{info.name}:{access}"] += 1
+                    record_memory_effect(address, "peripheral", access, address_value=io_addr,
+                                         source="direct-io", detail=info.name)
                 else:
                     peripheral_counts[f"IO[0x{io_addr:02X}]:{mnemonic}"] += 1
+                    access = "read" if mnemonic in {"in", "sbis", "sbic"} else "read-modify-write" if mnemonic in {"sbi", "cbi"} else "write"
+                    record_memory_effect(address, "io", access, address_value=io_addr, source="direct-io")
         elif mnemonic in {"lds", "sts"} and len(ops) == 2:
             data_addr = parse_imm(ops[1] if mnemonic == "lds" else ops[0])
             if data_addr is not None:
@@ -728,8 +745,16 @@ def analyze_asm_reachability(
                 if info is not None:
                     access = "read" if mnemonic == "lds" else "write"
                     peripheral_counts[f"{info.name}:{access}"] += 1
+                    record_memory_effect(address, "peripheral", access, address_value=data_addr,
+                                         source="direct-data-memory", detail=info.name)
                 elif ctx.hw_defs.is_sram(data_addr):
-                    record_sram_access(data_addr, "read" if mnemonic == "lds" else "write")
+                    access = "read" if mnemonic == "lds" else "write"
+                    record_sram_access(data_addr, access)
+                    record_memory_effect(address, "sram", access, address_value=data_addr, source="direct")
+                else:
+                    record_memory_effect(address, "data-memory", "read" if mnemonic == "lds" else "write",
+                                         address_value=data_addr, source="direct", resolved=False,
+                                         detail="outside known peripheral/SRAM map")
         elif mnemonic in {"ld", "st", "ldd", "std"} and len(ops) == 2:
             indirect_memory_accesses += 1
             pointer_operand = ops[1] if mnemonic in {"ld", "ldd"} else ops[0]
@@ -761,6 +786,8 @@ def analyze_asm_reachability(
                         inferred_pointer_ranges[address] = f"SRAM[0x{start:04X}..0x{stop - 1:04X}]:write ({stop - start} bytes)"
                         for sram_address in range(start, stop):
                             record_sram_access(sram_address, "write")
+                        record_memory_effect(address, "sram", "write", address_range=(start, stop - 1),
+                                             source="inferred-x-postincrement-loop", detail=f"{stop - start} byte stores")
                         continue
                 unresolved_indirect_memory_accesses += 1
                 pointer = parse_ptr_operand(pointer_operand)
@@ -770,21 +797,50 @@ def analyze_asm_reachability(
                 unresolved_indirect_details[address] = (
                     f"{mnemonic} {', '.join(ops)}: {pair_name} base is not a known constant here"
                 )
+                record_memory_effect(address, "unknown", "read" if mnemonic in {"ld", "ldd"} else "write",
+                                     source="indirect-pointer", resolved=False,
+                                     detail=unresolved_indirect_details[address])
             else:
                 access = "read" if mnemonic in {"ld", "ldd"} else "write"
                 info = ctx.hw_defs.lookup_mem(effective_address)
                 if info is not None:
                     resolved_indirect_counts[f"{info.name}:{access}"] += 1
+                    record_memory_effect(address, "peripheral", access, address_value=effective_address,
+                                         source="resolved-pointer", detail=info.name)
                 elif ctx.hw_defs.is_sram(effective_address):
                     record_sram_access(effective_address, access)
                     resolved_indirect_counts[f"SRAM[0x{effective_address:04X}]:{access}"] += 1
+                    record_memory_effect(address, "sram", access, address_value=effective_address,
+                                         source="resolved-pointer")
                 else:
                     unresolved_indirect_memory_accesses += 1
                     unresolved_indirect_details[address] = (
                         f"{mnemonic} {', '.join(ops)}: computed address 0x{effective_address:04X} "
                         "is outside the known peripheral/SRAM map"
                     )
+                    record_memory_effect(address, "unknown", access, address_value=effective_address,
+                                         source="indirect-pointer", resolved=False,
+                                         detail=unresolved_indirect_details[address])
+        elif mnemonic in {"lpm", "elpm"}:
+            flash_address = None
+            location = fn_by_address.get(address)
+            if mnemonic == "lpm" and location is not None:
+                _fn_addr, fn_insns, df = location
+                index = next((i for i, candidate in enumerate(fn_insns) if candidate.addr == address), None)
+                if index is not None and index < len(df.regs_before):
+                    flash_address = get_pair_const(df.regs_before[index], 30)
+            record_memory_effect(
+                address,
+                "flash",
+                "read",
+                address_value=flash_address,
+                source="Z pointer" if mnemonic == "lpm" else "RAMPZ:Z pointer",
+                resolved=flash_address is not None,
+                detail=None if flash_address is not None else "program-memory address is not fully known",
+            )
 
+    for record in report.instruction_records:
+        record["memory_effects"] = memory_effects_by_address.get(int(record["address"], 16), [])
     report.mnemonic_counts = dict(sorted(mnemonic_counts.items()))
     requirements: Dict[str, Dict[str, int]] = {}
     for mnemonic, count in sorted(mnemonic_counts.items()):
