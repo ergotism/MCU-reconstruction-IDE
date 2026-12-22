@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
-from typing import Dict, FrozenSet, MutableMapping, Tuple
+from typing import Dict, FrozenSet, Mapping, MutableMapping, Sequence, Tuple
 
 
 @dataclass(frozen=True)
@@ -152,6 +152,66 @@ def resolve_avr_pointer(base: int, operand: str) -> PointerAddress:
             raise ValueError("AVR displacement q must be in [0, 63]")
         return PointerAddress((base + offset) & 0xFFFF, base, "displacement")
     raise ValueError(f"unsupported AVR pointer operand {operand!r}")
+
+
+@dataclass(frozen=True)
+class MemoryAccessResult:
+    effective_address: int
+    updated_pointer: int
+    value: int | None
+    mode: str
+
+
+def execute_data_memory(
+    mnemonic: str,
+    data_space: AVRDataSpace,
+    base: int,
+    pointer_operand: str,
+    *,
+    value: int | None = None,
+) -> MemoryAccessResult:
+    """Execute one LD/ST/LDD/STD byte transfer over unified AVR data space."""
+    op = (mnemonic or "").strip().lower()
+    if op not in {"ld", "st", "ldd", "std"}:
+        raise NotImplementedError(f"data-memory operation not implemented for {mnemonic!r}")
+    resolved = resolve_avr_pointer(base, pointer_operand)
+    if op in {"ldd", "std"} and resolved.mode != "displacement":
+        raise ValueError("LDD/STD require a Y+q or Z+q displacement operand")
+    if op in {"ld", "st"} and resolved.mode == "displacement":
+        raise ValueError("LD/ST do not use the displacement addressing form")
+    is_store = op in {"st", "std"}
+    if is_store:
+        if value is None or not (0 <= value <= 0xFF):
+            raise ValueError("store operation requires a byte value")
+        data_space.write(resolved.effective_address, value)
+        result_value = value
+    else:
+        if value is not None:
+            raise ValueError("load operation does not accept a store value")
+        result_value = data_space.read(resolved.effective_address)
+    return MemoryAccessResult(resolved.effective_address, resolved.updated_pointer, result_value, resolved.mode)
+
+
+def execute_lpm(
+    flash: Sequence[int] | Mapping[int, int],
+    z: int,
+    *,
+    postincrement: bool = False,
+) -> Tuple[int, int]:
+    """Execute LPM Rd,Z or LPM Rd,Z+ using byte-addressed program memory."""
+    if not (0 <= z <= 0xFFFF):
+        raise ValueError("Z pointer must be 16-bit")
+    if isinstance(flash, Mapping):
+        if z not in flash:
+            raise KeyError(f"no Flash byte at address 0x{z:04X}")
+        value = flash[z]
+    else:
+        if z >= len(flash):
+            raise ValueError(f"Flash address 0x{z:04X} out of range")
+        value = flash[z]
+    if not (0 <= value <= 0xFF):
+        raise ValueError("Flash contains a non-byte value")
+    return value, ((z + 1) & 0xFFFF if postincrement else z)
 
 
 def skip_target_pc(pc: int, skipped_instruction_size: int) -> int:
