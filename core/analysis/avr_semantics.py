@@ -97,6 +97,47 @@ def pop_stack_byte(data_memory: MutableMapping[int, int], sp: int) -> Tuple[int,
     return next_sp, value
 
 
+_SREG_BIT = {"clc": 0, "sec": 0, "clz": 1, "sez": 1, "cln": 2, "sen": 2,
+             "clv": 3, "sev": 3, "cls": 4, "ses": 4, "clh": 5, "seh": 5,
+             "clt": 6, "set": 6, "cli": 7, "sei": 7, "reti": 7}
+
+
+def execute_sreg_bit_instruction(
+    mnemonic: str,
+    sreg: int,
+    *,
+    value: int = 0,
+    bit_index: int | None = None,
+) -> tuple[int, int]:
+    """Execute AVR SREG bit controls and BST/BLD; return (new SREG, new byte).
+
+    RETI only models its architectural I-bit effect here; PC restoration and
+    interrupt-enable latency are not modeled by this helper.
+    """
+    op = (mnemonic or "").strip().lower()
+    if not (0 <= sreg <= 0xFF and 0 <= value <= 0xFF):
+        raise ValueError("SREG and value must be bytes")
+    if op in _SREG_BIT:
+        mask = 1 << _SREG_BIT[op]
+        return ((sreg | mask) if op in {"sec", "sez", "sen", "sev", "ses", "seh", "set", "sei", "reti"}
+                else (sreg & ~mask)), value
+    if op in {"bset", "bclr"}:
+        if bit_index is None or not (0 <= bit_index <= 7):
+            raise ValueError("BSET/BCLR require bit_index in [0, 7]")
+        mask = 1 << bit_index
+        return ((sreg | mask) if op == "bset" else (sreg & ~mask)), value
+    if op in {"bst", "bld"}:
+        if bit_index is None or not (0 <= bit_index <= 7):
+            raise ValueError("BST/BLD require bit_index in [0, 7]")
+        mask = 1 << bit_index
+        if op == "bst":
+            new_sreg = (sreg | (1 << 6)) if value & mask else (sreg & ~(1 << 6))
+            return new_sreg, value
+        new_value = (value | mask) if sreg & (1 << 6) else (value & ~mask)
+        return sreg, new_value
+    raise NotImplementedError(f"AVR SREG/bit instruction not implemented for {mnemonic!r}")
+
+
 def execute_alu(
     mnemonic: str,
     rd: int,
