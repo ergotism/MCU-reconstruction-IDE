@@ -154,7 +154,8 @@ def _avr_flag_effects(insn: ParsedInsn) -> Dict[str, List[str]]:
     if mnemonic in branch_reads:
         reads.add(branch_reads[mnemonic])
     if mnemonic in {"adc", "sbc", "sbci", "cpc"}:
-        reads.update({"C", "Z"})
+        # Только вычитания продолжают цепочку флага Z; ADC читает лишь перенос.
+        reads.update({"C"} if mnemonic == "adc" else {"C", "Z"})
         writes.update({"H", "S", "V", "N", "Z", "C"})
     elif mnemonic in {"add", "sub", "subi", "cp", "cpi"}:
         writes.update({"H", "S", "V", "N", "Z", "C"})
@@ -289,7 +290,7 @@ def _known_branch_taken(insn: ParsedInsn, insns, dataflow) -> bool | None:
         a, b = before[left], before[right]
         result = (a & b) if setter == "and" else (a | b) if setter == "or" else (a ^ b)
         negative = bool(result & 0x80)
-        flags = {"Z": (result & 0xFF) == 0, "N": negative, "V": False, "S": negative, "C": False}
+        flags = {"Z": (result & 0xFF) == 0, "N": negative, "V": False, "S": negative}
     elif setter in {"andi", "ori"} and len(previous.operands) == 2:
         left, immediate = parse_reg(previous.operands[0]), parse_imm(previous.operands[1])
         if left is None or immediate is None or before[left] < 0:
@@ -297,7 +298,7 @@ def _known_branch_taken(insn: ParsedInsn, insns, dataflow) -> bool | None:
         a, b = before[left], immediate & 0xFF
         result = (a & b) if setter == "andi" else (a | b)
         negative = bool(result & 0x80)
-        flags = {"Z": (result & 0xFF) == 0, "N": negative, "V": False, "S": negative, "C": False}
+        flags = {"Z": (result & 0xFF) == 0, "N": negative, "V": False, "S": negative}
     elif setter in {"inc", "dec"} and len(previous.operands) == 1:
         reg = parse_reg(previous.operands[0])
         if reg is None or before[reg] < 0:
@@ -386,10 +387,6 @@ class AsmReachabilityReport:
     inferred_pointer_ranges: Dict[int, str] = field(default_factory=dict)
     unresolved_transfers: Dict[int, str] = field(default_factory=dict)
     truncated: bool = False
-
-    @property
-    def reachable_address_hex(self) -> Set[str]:
-        return {f"0x{address:04X}" for address in self.reachable_addresses}
 
     def to_intermediate_dict(self) -> Dict[str, Any]:
         """Serialize a deterministic CFG-oriented IR; this is not generated C++ or proof of equivalence."""
@@ -620,6 +617,7 @@ def analyze_asm_reachability(
     mcu_type: str = "atmega328p",
     f_cpu: int = 16_000_000,
     max_instructions: int = 100_000,
+    prune_constant_branches: bool = True,
 ) -> AsmReachabilityReport:
     """Walk a conservative instruction CFG from one or more byte-address roots.
 
@@ -630,6 +628,8 @@ def analyze_asm_reachability(
     that path. Entry points are
     instruction addresses, not function names; pass the RESET handler address,
     not zero, when the vector table itself should not be traversed as code.
+    With ``prune_constant_branches=False`` every conditional branch keeps both
+    paths (needed to translate code instruction by instruction).
     """
     report = AsmReachabilityReport()
     db = AnalysisDB(mcu_type=mcu_type, architecture="avr")
@@ -648,6 +648,10 @@ def analyze_asm_reachability(
     by_address: Dict[int, ParsedInsn] = {}
     for insns in ctx.func_insns.values():
         for insn in insns:
+            by_address.setdefault(int(insn.addr), insn)
+    # Код до первой функциональной метки (например, таблица векторов без `sub_0000:`).
+    for insn in ctx.instructions:
+        if not insn.is_raw:
             by_address.setdefault(int(insn.addr), insn)
     if not by_address:
         return report
@@ -717,9 +721,38 @@ def analyze_asm_reachability(
 
     branch_proofs: Dict[int, str] = {}
 
+    # Все способы попасть на адрес, кроме последовательного выполнения.
+    jump_sources: Dict[int, List[Tuple[int, str]]] = {}
+    for item in by_address.values():
+        mnem = item.mnemonic.lower()
+        if mnem in _CALL_MNEMS or mnem in _UNCOND_MNEMS or is_cond_branch(mnem):
+            target = resolve_branch_target(item, labels)
+            if target is not None:
+                jump_sources.setdefault(target, []).append((item.addr, mnem))
+        elif mnem in _SKIP_MNEMS:
+            skipped = next_address.get(item.addr)
+            landing = next_address.get(skipped) if skipped is not None else None
+            if landing is not None:
+                jump_sources.setdefault(landing, []).append((item.addr, mnem))
+
+    # Ветви, для которых доказательство оказалось неверным: есть достижимый боковой вход.
+    blocked_branches: Set[int] = set()
+
+    def has_reachable_side_entry(address: int, reachable: Set[int]) -> bool:
+        """Можно ли прийти к ветви так, что флаги и константы будут другими."""
+        if address in roots or any(source in reachable for source, _ in jump_sources.get(address, ())):
+            return True
+        _fn_addr, insns, _df = fn_by_address[address]
+        members = {item.addr for item in insns}
+        return any(
+            source in reachable and (source not in members or mnem in _CALL_MNEMS)
+            for item in insns[1:]
+            for source, mnem in jump_sources.get(item.addr, ())
+        )
+
     def known_branch(address: int) -> bool | None:
         entry = fn_by_address.get(address)
-        if entry is None:
+        if not prune_constant_branches or entry is None or address in blocked_branches:
             return None
         fn_addr, insns, df = entry
         if not caller_callees_preserve(fn_addr, frozenset({28, 29})):
@@ -742,6 +775,8 @@ def analyze_asm_reachability(
                 f"preceded by {setter.mnemonic.upper()} {setter.ops_raw} at 0x{setter.addr:04X}"
             )
         return decision
+
+    roots: Set[int] = set()
 
     # A direct callee's return-site is reachable only if its body may return.
     # Nested calls are optimistically assumed to return, which is conservative.
@@ -796,7 +831,6 @@ def analyze_asm_reachability(
         may_return_cache[start] = False
         return False
 
-    roots: Set[int] = set()
     for entry in entry_addresses:
         try:
             root = int(entry, 0) if isinstance(entry, str) else int(entry)
@@ -805,84 +839,115 @@ def analyze_asm_reachability(
         if root in by_address:
             roots.add(root)
     report.entry_addresses = set(roots)
-    pending = deque(roots)
-    control_flow_edges: Set[Tuple[int, int, str]] = set()
 
-    def queue_edge(source: int, target: int | None, kind: str) -> None:
-        if target is None or target not in by_address:
-            return
-        control_flow_edges.add((source, target, kind))
-        pending.append(target)
+    def walk() -> Set[Tuple[int, int, str]]:
+        report.reachable_addresses.clear()
+        report.unresolved_transfers.clear()
+        report.nonreturning_calls.clear()
+        report.truncated = False
+        may_return_cache.clear()
+        branch_proofs.clear()
+        pending = deque(roots)
+        control_flow_edges: Set[Tuple[int, int, str]] = set()
 
-    while pending:
-        address = pending.popleft()
-        if address in report.reachable_addresses or address not in by_address:
-            continue
-        if len(report.reachable_addresses) >= max_instructions:
-            report.truncated = True
-            break
-        report.reachable_addresses.add(address)
-        insn = by_address[address]
-        mnemonic = insn.mnemonic.lower()
-        fallthrough = next_address.get(address)
+        def queue_edge(source: int, target: int | None, kind: str) -> None:
+            if target is None or target not in by_address:
+                return
+            control_flow_edges.add((source, target, kind))
+            pending.append(target)
 
-        if mnemonic in _STOP_MNEMS:
-            if mnemonic in {"ijmp", "eijmp"}:
-                report.unresolved_transfers[address] = mnemonic
-            continue
-        if mnemonic in _UNCOND_MNEMS:
-            target = resolve_branch_target(insn, labels)
-            if target in by_address:
-                queue_edge(address, target, "jump")
-            else:
-                report.unresolved_transfers[address] = mnemonic
-            continue
-        if mnemonic in _CALL_MNEMS:
-            target = resolve_branch_target(insn, labels)
-            if target in by_address:
-                queue_edge(address, target, "call")
-                if may_return(target):
-                    if fallthrough is not None:
-                        queue_edge(address, fallthrough, "return-site")
-                else:
-                    report.nonreturning_calls[address] = target
-            else:
-                report.unresolved_transfers[address] = mnemonic
-                # Unknown target: do not assume it is non-returning.
-                if fallthrough is not None:
-                    queue_edge(address, fallthrough, "unknown-call-return-site")
-            continue
-        if mnemonic in _INDIRECT_CALL_MNEMS:
-            report.unresolved_transfers[address] = mnemonic
-            if fallthrough is not None:
-                queue_edge(address, fallthrough, "indirect-call-return-site")
-            continue
-        if is_cond_branch(mnemonic):
-            decision = known_branch(address)
-            target = resolve_branch_target(insn, labels)
-            if decision is not False:
+        while pending:
+            address = pending.popleft()
+            if address in report.reachable_addresses or address not in by_address:
+                continue
+            if len(report.reachable_addresses) >= max_instructions:
+                report.truncated = True
+                break
+            report.reachable_addresses.add(address)
+            insn = by_address[address]
+            mnemonic = insn.mnemonic.lower()
+            fallthrough = next_address.get(address)
+
+            if mnemonic in _STOP_MNEMS:
+                if mnemonic in {"ijmp", "eijmp"}:
+                    report.unresolved_transfers[address] = mnemonic
+                continue
+            if mnemonic in _UNCOND_MNEMS:
+                target = resolve_branch_target(insn, labels)
                 if target in by_address:
-                    queue_edge(address, target, "branch-taken")
+                    queue_edge(address, target, "jump")
                 else:
                     report.unresolved_transfers[address] = mnemonic
-            if decision is not True and fallthrough is not None:
-                queue_edge(address, fallthrough, "branch-not-taken")
-            continue
-        if mnemonic in _SKIP_MNEMS:
+                continue
+            if mnemonic in _CALL_MNEMS:
+                target = resolve_branch_target(insn, labels)
+                if target in by_address:
+                    queue_edge(address, target, "call")
+                    if may_return(target):
+                        if fallthrough is not None:
+                            queue_edge(address, fallthrough, "return-site")
+                    else:
+                        report.nonreturning_calls[address] = target
+                else:
+                    report.unresolved_transfers[address] = mnemonic
+                    # Unknown target: do not assume it is non-returning.
+                    if fallthrough is not None:
+                        queue_edge(address, fallthrough, "unknown-call-return-site")
+                continue
+            if mnemonic in _INDIRECT_CALL_MNEMS:
+                report.unresolved_transfers[address] = mnemonic
+                if fallthrough is not None:
+                    queue_edge(address, fallthrough, "indirect-call-return-site")
+                continue
+            if is_cond_branch(mnemonic):
+                decision = known_branch(address)
+                target = resolve_branch_target(insn, labels)
+                if decision is not False:
+                    if target in by_address:
+                        queue_edge(address, target, "branch-taken")
+                    else:
+                        report.unresolved_transfers[address] = mnemonic
+                if decision is not True and fallthrough is not None:
+                    queue_edge(address, fallthrough, "branch-not-taken")
+                continue
+            if mnemonic in _SKIP_MNEMS:
+                if fallthrough is not None:
+                    queue_edge(address, fallthrough, "skip-not-taken")
+                    skipped_instruction_end = next_address.get(fallthrough)
+                    if skipped_instruction_end is not None:
+                        queue_edge(address, skipped_instruction_end, "skip-taken")
+                continue
             if fallthrough is not None:
-                queue_edge(address, fallthrough, "skip-not-taken")
-                skipped_instruction_end = next_address.get(fallthrough)
-                if skipped_instruction_end is not None:
-                    queue_edge(address, skipped_instruction_end, "skip-taken")
-            continue
-        if fallthrough is not None:
-            queue_edge(address, fallthrough, "fallthrough")
+                queue_edge(address, fallthrough, "fallthrough")
+
+        return control_flow_edges
+
+    # Наименьшая неподвижная точка: разрешаем ветви, пока достижимый код не
+    # обнаружит обходного пути к ним. Множество запрещённых ветвей только растёт.
+    while True:
+        control_flow_edges = walk()
+        invalid = {
+            address for address in branch_proofs
+            if has_reachable_side_entry(address, report.reachable_addresses)
+        }
+        if invalid <= blocked_branches:
+            break
+        blocked_branches |= invalid
 
     report.control_flow_edges = sorted(control_flow_edges)
     edge_map: Dict[int, List[Dict[str, str]]] = {}
     for source, target, kind in report.control_flow_edges:
         edge_map.setdefault(source, []).append({"to": f"0x{target:04X}", "kind": kind})
     two_word_mnemonics = {"call", "jmp", "lds", "sts"}
+
+    def syntactic_target(item: ParsedInsn) -> str | None:
+        """Цель перехода из операнда, даже если ребро CFG отсечено доказательством."""
+        mnemonic = item.mnemonic.lower()
+        if not (mnemonic in _CALL_MNEMS or mnemonic in _UNCOND_MNEMS or is_cond_branch(mnemonic)):
+            return None
+        target = resolve_branch_target(item, labels)
+        return None if target is None else f"0x{target:04X}"
+
     for address in sorted(report.reachable_addresses):
         item = by_address[address]
         size_bytes = 4 if item.mnemonic.lower() in two_word_mnemonics else 2
@@ -901,6 +966,7 @@ def analyze_asm_reachability(
             "function": item.func_name,
             "successors": sorted(edge_map.get(address, []), key=lambda edge: (edge["to"], edge["kind"])),
             "branch_proof": branch_proofs.get(address),
+            "target": syntactic_target(item),
         })
     report.reachable_function_entries = {
         int(fn_addr, 16)

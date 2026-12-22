@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -519,10 +519,25 @@ def get_default_signature_db() -> SignatureDatabase:
     return _DEFAULT_DB
 
 
+def _taken_function_names(ctx: Any) -> Dict[str, set]:
+    """Имена функций, уже занятые оригиналом, слоями user/imported/ai и текущим проходом."""
+    taken: Dict[str, set] = {}
+    for fn_addr, name in ctx.func_name_by_addr.items():
+        taken.setdefault(name, set()).add(fn_addr)
+    for fn in ctx.db.functions.values():
+        taken.setdefault(fn.original_name, set()).add(fn.address_hex)
+        resolved = ctx.db.resolve_function_name(fn.address_hex, hidden_layers=("auto",))
+        taken.setdefault(str(resolved.get("name") or fn.original_name), set()).add(fn.address_hex)
+    for fn_addr, (name, _rationale) in ctx.pending_func_names.items():
+        taken.setdefault(name, set()).add(fn_addr)
+    return taken
+
+
 def run_signature_pass(ctx: Any, sig_db: Optional[SignatureDatabase] = None) -> int:
     """Проход сопоставления всех функций из `AnalysisContext` с базой сигнатур."""
     db = sig_db or getattr(ctx, "signature_db", None) or get_default_signature_db()
     matched = 0
+    taken = _taken_function_names(ctx)
     for fn_addr, insns in sorted(ctx.func_insns.items()):
         ctx.check_cancelled()
         orig_name = ctx.func_name_by_addr.get(fn_addr, "")
@@ -542,8 +557,19 @@ def run_signature_pass(ctx: Any, sig_db: Optional[SignatureDatabase] = None) -> 
             continue
         rule = hit.rule
         ctx.func_sig_matches[fn_addr] = hit
+        # Одно правило может сработать на нескольких функциях (копии, inline-варианты):
+        # имена должны оставаться уникальными, иначе C-скелет получает переопределения.
+        previous = ctx.pending_func_names.get(fn_addr)
+        if previous is not None:
+            taken.get(previous[0], set()).discard(fn_addr)
+        name = rule.name
+        suffix = 2
+        while taken.get(name, set()) - {fn_addr}:
+            name = f"{rule.name}_{suffix}"
+            suffix += 1
+        taken.setdefault(name, set()).add(fn_addr)
         ctx.pending_func_names[fn_addr] = (
-            rule.name,
+            name,
             f"сигнатура {rule.category} ({hit.matched_by}): {rule.description}",
         )
         ctx.func_extra_tags[fn_addr].extend(["library", rule.category])

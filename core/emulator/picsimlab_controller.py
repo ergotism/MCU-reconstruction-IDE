@@ -5,6 +5,7 @@ TCP remote-control protocol and never invokes a shell.
 """
 from __future__ import annotations
 
+import hashlib
 import socket
 import subprocess
 import re
@@ -247,6 +248,24 @@ class PICSimLabController:
             results.append({"name": name, "inputs": applied, "sync_events": sync_events, "outputs": observed})
         return results
 
+    def _capture_inputs(self, objects: Sequence[str], failed: list[str]) -> dict[str, str]:
+        values: dict[str, str] = {}
+        for obj in objects:
+            try:
+                value = self._validate_io_value(self._get_value(self.request(f"get {obj}"), obj))
+            except (PICSimLabError, ValueError):
+                failed.append(obj)
+                continue
+            values[obj] = value
+        return values
+
+    def _restore_inputs(self, values: Mapping[str, str], failed: list[str]) -> None:
+        for obj, value in values.items():
+            try:
+                self.request(f"set {obj} {value}")
+            except PICSimLabError:
+                failed.append(obj)
+
     def compare_firmware_io(
         self,
         executable: str | Path,
@@ -255,15 +274,40 @@ class PICSimLabController:
         expected_mcu: str,
         steps: Sequence[Mapping[str, Any]],
     ) -> dict[str, Any]:
-        """Run identical declared I/O steps on two HEX images and compare samples."""
+        """Run identical declared I/O steps on two HEX images and compare samples.
+
+        Inputs changed by the scenario are restored to the values they had before
+        the first run, so both firmware images start from the same board state.
+        If an initial value cannot be captured or restored, the result is marked
+        inconclusive instead of matching.
+        """
+        input_objects = list(dict.fromkeys(
+            self._validate_io_object(str(item["object"]), for_input=True)
+            for step in steps
+            for item in (step.get("set") or [])
+            if isinstance(item, Mapping) and "object" in item
+        ))
+        initial: dict[str, str] = {}
+        unrestored: list[str] = []
         runs = []
         for label, firmware in (("original", original_hex), ("reconstructed", reconstructed_hex)):
+            if label == "reconstructed":
+                # Прошивка может читать входы сразу после сброса; неудачу учтёт повтор ниже.
+                self._restore_inputs(initial, [])
             self.launch_and_run(executable, firmware, expected_mcu)
             try:
+                if label == "original":
+                    initial = self._capture_inputs(input_objects, unrestored)
+                else:
+                    self._restore_inputs(initial, unrestored)
                 observed = self.execute_io_steps(steps)
             finally:
                 self.set_simulation(False)
-            runs.append({"label": label, "steps": observed})
+            run: dict[str, Any] = {"label": label, "steps": observed}
+            if Path(firmware).is_file():
+                run["firmware_sha256"] = hashlib.sha256(Path(firmware).read_bytes()).hexdigest()
+            runs.append(run)
+        self._restore_inputs(initial, unrestored)
 
         mismatches = []
         for index, (left, right) in enumerate(zip(runs[0]["steps"], runs[1]["steps"])):
@@ -278,7 +322,9 @@ class PICSimLabController:
             mismatches.append({"field": "step_count", "original": len(runs[0]["steps"]), "reconstructed": len(runs[1]["steps"])})
         return {
             "format": "picsimlab-io-comparison-v1",
-            "matched_observations": not mismatches,
+            "matched_observations": not mismatches and not unrestored,
+            "inconclusive": bool(unrestored),
+            "unrestored_inputs": list(dict.fromkeys(unrestored)),
             "equivalence_proven": False,
             "mismatch_count": len(mismatches),
             "mismatches": mismatches,

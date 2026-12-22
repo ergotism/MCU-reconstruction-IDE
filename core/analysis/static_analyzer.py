@@ -1263,7 +1263,14 @@ def _format_func_prototype(ctx: AnalysisContext, db: AnalysisDB, faddr: str) -> 
     """Форматирует C-прототип функции с её финальным именем после переименования."""
     hit = ctx.func_sig_matches.get(faddr)
     if hit is not None and getattr(hit.rule, "prototype", ""):
-        return str(hit.rule.prototype).strip()
+        prototype = str(hit.rule.prototype).strip()
+        pending = ctx.pending_func_names.get(faddr)
+        if pending and pending[0] != hit.rule.name:
+            # Дубликат получил суффикс: прототип должен использовать то же имя.
+            prototype = re.sub(
+                rf"\b{re.escape(hit.rule.name)}(?=\s*\()", pending[0], prototype, count=1
+            )
+        return prototype
     sig = ctx.func_signatures.get(faddr)
     if sig is None:
         return ""

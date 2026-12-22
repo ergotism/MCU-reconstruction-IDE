@@ -6,7 +6,7 @@ ASM и C/C++ кода в редакторах MCU Reconstruction IDE.
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 _ADDR_COMMENT_RE = re.compile(r";\s*0x([0-9a-fA-F]+)\b")
 _ASM_LABEL_RE = re.compile(r"^\s*([A-Za-z_.][A-Za-z0-9_.]*):(?:\s*(;.*))?$")
@@ -75,6 +75,9 @@ def find_asm_symbol_line(
     return addr_match_line
 
 
+_CPP_ATTRIBUTE_RE = re.compile(r"__attribute__\s*\(\((?:[^()]|\([^()]*\))*\)\)")
+
+
 def extract_cpp_outline(cpp_code: str) -> List[Dict[str, object]]:
     """
     Извлекает список `ISR`, `struct`/`class`/`enum` и функций из C/C++ файла
@@ -85,8 +88,12 @@ def extract_cpp_outline(cpp_code: str) -> List[Dict[str, object]]:
         return items
     lines = cpp_code.splitlines()
     in_block_comment = False
+    in_macro = False
     for idx, raw in enumerate(lines, start=1):
         line = raw
+        if in_macro or line.lstrip().startswith("#"):
+            in_macro = line.rstrip().endswith("\\")
+            continue
         if in_block_comment:
             end_i = line.find("*/")
             if end_i < 0:
@@ -101,8 +108,8 @@ def extract_cpp_outline(cpp_code: str) -> List[Dict[str, object]]:
                 in_block_comment = True
                 break
             line = line[:s_i] + " " + line[e_i + 2 :]
-        code = line.split("//", 1)[0].rstrip()
-        if not code or code.lstrip().startswith("#"):
+        code = _CPP_ATTRIBUTE_RE.sub(" ", line.split("//", 1)[0]).rstrip()
+        if not code:
             continue
 
         m_isr = _CPP_ISR_RE.match(code)

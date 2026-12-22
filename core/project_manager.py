@@ -54,6 +54,9 @@ class ProjectManager:
         self.asm_dir: Path | None = None
         self.src_dir: Path | None = None
         self.metadata_file: Path | None = None
+        # Диагностика последней загрузки analysis_db.json (см. load_analysis_db).
+        self.analysis_db_warning: str = ""
+        self._analysis_db_locked: Path | None = None
 
     def _bind_project_dir(self, project_dir: Path) -> None:
         self.current_project_dir = project_dir
@@ -237,13 +240,16 @@ class ProjectManager:
         mcu_type: str | None = None,
         board_id: str | None = None,
         f_cpu: int | None = None,
+        clear_board: bool = False,
     ) -> dict[str, Any]:
         if not self.metadata_file or not self.metadata_file.is_file():
             raise RuntimeError("Проект не инициализирован.")
         metadata = self._read_metadata()
         if mcu_type:
             metadata["target_mcu"] = str(mcu_type)
-        if board_id is not None:
+        if clear_board:
+            metadata["board_id"] = None
+        elif board_id is not None:
             metadata["board_id"] = board_id
         if f_cpu is not None:
             metadata["f_cpu"] = int(f_cpu)
@@ -307,14 +313,33 @@ class ProjectManager:
         return self.asm_dir / "analysis_db.json"
 
     def load_analysis_db(self, default_mcu: str = "atmega328p", default_arch: str = "avr"):
-        """Загружает AnalysisDB проекта или создаёт новую пустую БД."""
+        """Загружает AnalysisDB проекта или создаёт новую пустую БД.
+
+        Повреждённый или несовместимый файл не теряется: перед возвратом пустой
+        БД он копируется рядом, а описание проблемы кладётся в
+        `analysis_db_warning`. Если копию создать не удалось, сохранение БД
+        поверх этого файла блокируется.
+        """
         from core.analysis.analysis_db import AnalysisDB
+        self.analysis_db_warning = ""
+        self._analysis_db_locked = None
         db_path = self.get_analysis_db_path()
         if db_path and db_path.is_file():
             try:
                 return AnalysisDB.load(db_path)
-            except Exception:
-                pass
+            except Exception as exc:
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                backup = db_path.with_name(f"{db_path.stem}.corrupt_{stamp}{db_path.suffix}")
+                try:
+                    shutil.copy2(db_path, backup)
+                    outcome = f"Исходный файл сохранён как {backup.name}."
+                except OSError as copy_exc:
+                    self._analysis_db_locked = db_path
+                    outcome = f"Копию создать не удалось ({copy_exc}), поэтому файл не будет перезаписан."
+                self.analysis_db_warning = (
+                    f"Не удалось прочитать {db_path.name}: {exc}\n{outcome}\n"
+                    "Открыта пустая база анализа."
+                )
         return AnalysisDB(mcu_type=default_mcu, architecture=default_arch)
 
     def save_analysis_db(self, db: Any) -> Path:
@@ -322,6 +347,8 @@ class ProjectManager:
         db_path = self.get_analysis_db_path()
         if db_path is None:
             raise RuntimeError("Проект не инициализирован.")
+        if db_path == self._analysis_db_locked:
+            raise RuntimeError(f"{db_path.name} не читается и не скопирован: запись заблокирована.")
         return db.save(db_path)
 
     @staticmethod

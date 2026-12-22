@@ -16,7 +16,7 @@ import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from core.analysis.avr_hardware_defs import COMMON_BIT_NAMES, HardwareDefs, RegisterInfo
 

@@ -14,7 +14,6 @@ from core.analysis.avr_semantics import (
     AVRDataSpace,
     evaluate_branch_condition,
     execute_alu,
-    execute_data_memory,
     execute_lpm,
     execute_register_transfer,
     execute_sreg_bit_instruction,
@@ -33,14 +32,28 @@ _FLAG_BIT = {"C": 0, "Z": 1, "N": 2, "V": 3, "S": 4, "H": 5, "T": 6, "I": 7}
 # Exact normalized forms implemented by AVRExecutionState.step (not a claim of
 # complete MCU/peripheral semantics).
 SUPPORTED_INSTRUCTION_FORMS = frozenset({
-    "adc reg, reg", "add reg, reg", "adiw reg, imm", "and reg, reg",
-    "brcc label", "brcs label", "breq label", "brne label", "call label",
-    "cli", "com reg", "cp reg, reg", "cpc reg, reg", "cpi reg, imm", "cpse reg, reg",
-    "dec reg", "eor reg, reg", "in reg, imm", "ld reg, X", "ldi reg, imm",
-    "lds reg, imm", "lpm reg, Z", "lpm reg, Z+", "mov reg, reg", "movw reg, reg",
-    "or reg, reg", "ori reg, imm", "out imm, reg", "pop reg", "push reg", "ret", "reti",
-    "rjmp label", "sbc reg, reg", "sbci reg, imm", "sbis imm, imm", "sbiw reg, imm",
-    "sei", "st X+, reg", "st X, reg", "sts imm, reg", "sub reg, reg", "subi reg, imm",
+    # Data movement
+    "nop", "ldi reg, imm", "mov reg, reg", "movw reg, reg", "swap reg", "ser reg",
+    "lpm", "lpm reg, Z", "lpm reg, Z+", "lds reg, imm", "sts imm, reg",
+    "in reg, imm", "out imm, reg", "push reg", "pop reg",
+    # ALU
+    "add reg, reg", "adc reg, reg", "sub reg, reg", "subi reg, imm",
+    "sbc reg, reg", "sbci reg, imm", "cp reg, reg", "cpc reg, reg", "cpi reg, imm",
+    "and reg, reg", "andi reg, imm", "or reg, reg", "ori reg, imm", "eor reg, reg",
+    "com reg", "inc reg", "dec reg", "tst reg", "adiw reg, imm", "sbiw reg, imm",
+    # Bits, skips and interrupts
+    "sbi imm, imm", "cbi imm, imm", "sbic imm, imm", "sbis imm, imm",
+    "sbrc reg, imm", "sbrs reg, imm", "cpse reg, reg", "cli", "sei",
+    # Control flow
+    *(f"{branch} label" for branch in (
+        "breq", "brne", "brcs", "brcc", "brlo", "brsh",
+        "brmi", "brpl", "brvs", "brvc", "brlt", "brge",
+    )),
+    "call label", "rcall label", "jmp label", "rjmp label", "ret", "reti",
+    # Indirect memory access
+    *(f"ld reg, {pointer}" for pointer in ("X", "X+", "-X", "Y", "Y+", "-Y", "Z", "Z+", "-Z")),
+    *(f"st {pointer}, reg" for pointer in ("X", "X+", "-X", "Y", "Y+", "-Y", "Z", "Z+", "-Z")),
+    "ldd reg, Y+disp", "ldd reg, Z+disp", "std Y+disp, reg", "std Z+disp, reg",
 })
 
 
@@ -433,10 +446,10 @@ class AVRExecutionState:
             self._sync_sp()
             self.pc = target
             return self.pc
-        elif mnemonic == "rjmp":
+        elif mnemonic in {"rjmp", "jmp"}:
             target = self._successor(instruction, "jump")
             if target is None:
-                raise RuntimeError("RJMP target is absent from the supplied CFG")
+                raise RuntimeError(f"{mnemonic.upper()} target is absent from the supplied CFG")
             self.pc = target
             return self.pc
         elif mnemonic in {"ret", "reti"}:
