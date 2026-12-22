@@ -7,9 +7,12 @@ from __future__ import annotations
 
 import socket
 import subprocess
+import re
 import sys
+from decimal import Decimal, InvalidOperation
 import time
 from pathlib import Path
+from typing import Any, Mapping, Sequence
 
 
 class PICSimLabError(RuntimeError):
@@ -127,3 +130,112 @@ class PICSimLabController:
 
     def set_simulation(self, running: bool) -> str:
         return self.request(f"sim {'start' if running else 'stop'}")
+
+    @staticmethod
+    def _validate_io_object(obj: str, *, for_input: bool) -> str:
+        token = str(obj).strip()
+        allowed = (
+            r"(?:pin|apin|board\.in|part\[\d{2}\]\.in)"
+            if for_input else
+            r"(?:pin|apin|pinm|board\.out|part\[\d{2}\]\.out)"
+        )
+        if not re.fullmatch(allowed + r"\[\d{1,3}\]", token):
+            raise ValueError(f"Недопустимый объект PICSimLab: {obj!r}")
+        return token
+
+    @staticmethod
+    def _validate_io_value(value: Any) -> str:
+        token = str(value).strip()
+        if not re.fullmatch(r"-?(?:\d+(?:\.\d*)?|\.\d+)", token):
+            raise ValueError(f"I/O значение должно быть числом: {value!r}")
+        return token
+
+    @staticmethod
+    def _get_value(response: str, obj: str) -> str:
+        for line in response.splitlines():
+            clean = line.strip()
+            if clean.startswith(obj) and "=" in clean:
+                raw_value = clean.split("=", 1)[1].strip().split()[0]
+                try:
+                    number = Decimal(raw_value)
+                except InvalidOperation:
+                    return raw_value
+                return "0" if number == 0 else format(number.normalize(), "f")
+        raise PICSimLabError(f"Не удалось разобрать значение объекта {obj!r}: {response}")
+
+    def execute_io_steps(self, steps: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        """Apply explicit input changes and sample explicitly named outputs.
+
+        Each step is {name, set:[{object,value}], sync_events, observe:[object]}.
+        No physical pin mapping is inferred by this adapter.
+        """
+        if not steps:
+            raise ValueError("I/O-сценарий не содержит шагов.")
+        results: list[dict[str, Any]] = []
+        for index, step in enumerate(steps):
+            name = str(step.get("name") or f"step-{index + 1}")
+            inputs = step.get("set", [])
+            outputs = step.get("observe", [])
+            sync_events = int(step.get("sync_events", 1))
+            if not isinstance(inputs, list) or not isinstance(outputs, list) or not outputs:
+                raise ValueError(f"Шаг {name!r}: set должен быть списком, observe — непустым списком.")
+            if not (0 <= sync_events <= 10000):
+                raise ValueError(f"Шаг {name!r}: sync_events должен быть в диапазоне 0..10000.")
+
+            applied = []
+            for item in inputs:
+                if not isinstance(item, Mapping) or "object" not in item or "value" not in item:
+                    raise ValueError(f"Шаг {name!r}: некорректное описание входа.")
+                obj = self._validate_io_object(str(item["object"]), for_input=True)
+                value = self._validate_io_value(item["value"])
+                response = self.request(f"set {obj} {value}")
+                applied.append({"object": obj, "value": value, "response": response})
+
+            for _ in range(sync_events):
+                self.request("sync")
+
+            observed = {}
+            for raw_obj in outputs:
+                obj = self._validate_io_object(str(raw_obj), for_input=False)
+                observed[obj] = self._get_value(self.request(f"get {obj}"), obj)
+            results.append({"name": name, "inputs": applied, "sync_events": sync_events, "outputs": observed})
+        return results
+
+    def compare_firmware_io(
+        self,
+        executable: str | Path,
+        original_hex: str | Path,
+        reconstructed_hex: str | Path,
+        expected_mcu: str,
+        steps: Sequence[Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        """Run identical declared I/O steps on two HEX images and compare samples."""
+        runs = []
+        for label, firmware in (("original", original_hex), ("reconstructed", reconstructed_hex)):
+            self.launch_and_run(executable, firmware, expected_mcu)
+            try:
+                observed = self.execute_io_steps(steps)
+            finally:
+                self.set_simulation(False)
+            runs.append({"label": label, "steps": observed})
+
+        mismatches = []
+        for index, (left, right) in enumerate(zip(runs[0]["steps"], runs[1]["steps"])):
+            if left["name"] != right["name"]:
+                mismatches.append({"step": index, "field": "name", "original": left["name"], "reconstructed": right["name"]})
+            objects = sorted(set(left["outputs"]) | set(right["outputs"]))
+            for obj in objects:
+                a, b = left["outputs"].get(obj), right["outputs"].get(obj)
+                if a != b:
+                    mismatches.append({"step": index, "object": obj, "original": a, "reconstructed": b})
+        if len(runs[0]["steps"]) != len(runs[1]["steps"]):
+            mismatches.append({"field": "step_count", "original": len(runs[0]["steps"]), "reconstructed": len(runs[1]["steps"])})
+        return {
+            "format": "picsimlab-io-comparison-v1",
+            "matched_observations": not mismatches,
+            "equivalence_proven": False,
+            "mismatch_count": len(mismatches),
+            "mismatches": mismatches,
+            "runs": runs,
+            "scope_note": "Only explicitly listed I/O objects at sampled synchronization points were compared; this is not whole-firmware equivalence proof.",
+        }

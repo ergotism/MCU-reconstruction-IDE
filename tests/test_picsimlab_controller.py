@@ -74,6 +74,65 @@ def test_controller_surfaces_remote_command_error():
     thread.join(timeout=2)
 
 
+def test_io_steps_set_explicit_inputs_sync_and_sample_outputs():
+    port, received, thread = fake_server([
+        "input set", "synchronized", "pin[19]= 1", "board.out[00] LED=0",
+    ])
+    controller = PICSimLabController(port=port, timeout=1)
+    result = controller.execute_io_steps([{
+        "name": "button pressed",
+        "set": [{"object": "part[02].in[01]", "value": 0}],
+        "sync_events": 1,
+        "observe": ["pin[19]", "board.out[00]"],
+    }])
+    thread.join(timeout=2)
+    assert received == [
+        "set part[02].in[01] 0", "sync", "get pin[19]", "get board.out[00]",
+    ]
+    assert result[0]["outputs"] == {"pin[19]": "1", "board.out[00]": "0"}
+    assert controller._get_value("apin[25]= 2.700\r\nOk\r\n>", "apin[25]") == "2.7"
+
+
+def test_io_steps_reject_unmapped_objects_and_command_injection():
+    controller = PICSimLabController()
+    with pytest.raises(ValueError, match="Недопустимый объект"):
+        controller.execute_io_steps([{
+            "set": [{"object": "__import__('os')", "value": 0}],
+            "observe": ["pin[1]"],
+        }])
+    with pytest.raises(ValueError, match="числом"):
+        controller.execute_io_steps([{
+            "set": [{"object": "pin[2]", "value": "0; exit"}],
+            "observe": ["pin[1]"], "sync_events": 0,
+        }])
+
+
+def test_comparison_reports_observed_mismatch_without_claiming_equivalence():
+    class StubController(PICSimLabController):
+        def __init__(self):
+            super().__init__()
+            self.current = ""
+
+        def launch_and_run(self, executable, firmware_path, expected_mcu):
+            self.current = str(firmware_path)
+            return {"mcu": expected_mcu}
+
+        def execute_io_steps(self, steps):
+            value = "1" if "original" in self.current else "0"
+            return [{"name": "sample", "inputs": [], "sync_events": 1, "outputs": {"pin[1]": value}}]
+
+        def set_simulation(self, running):
+            return "Ok"
+
+    report = StubController().compare_firmware_io(
+        "", "original.hex", "reconstructed.hex", "atmega328p",
+        [{"name": "sample", "set": [], "observe": ["pin[1]"]}],
+    )
+    assert report["matched_observations"] is False
+    assert report["equivalence_proven"] is False
+    assert report["mismatches"] == [{"step": 0, "object": "pin[1]", "original": "1", "reconstructed": "0"}]
+
+
 def test_load_hex_rejects_missing_or_unsupported_file(tmp_path: Path):
     controller = PICSimLabController()
     with pytest.raises(FileNotFoundError):

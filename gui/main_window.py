@@ -1,4 +1,5 @@
 # gui/main_window.py
+import json
 import os
 import sys
 import tempfile
@@ -235,6 +236,22 @@ class PipelineWorker(QThread):
                     self.kwargs.get("mcu_type", "atmega328p"),
                 )
                 self.result_ready.emit({"type": "picsimlab_run", "result": res})
+
+            elif self.action_name == "picsimlab_compare_io":
+                from core.emulator.picsimlab_controller import PICSimLabController
+                controller = PICSimLabController(
+                    host=self.kwargs.get("host", "127.0.0.1"),
+                    port=int(self.kwargs.get("port", 5000)),
+                    timeout=float(self.kwargs.get("timeout", 2.0)),
+                )
+                res = controller.compare_firmware_io(
+                    self.kwargs.get("executable", ""),
+                    self.kwargs["original_hex"],
+                    self.kwargs["reconstructed_hex"],
+                    self.kwargs.get("mcu_type", "atmega328p"),
+                    self.kwargs["steps"],
+                )
+                self.result_ready.emit({"type": "picsimlab_compare_io", "result": res})
 
             elif self.action_name == "verify_io":
                 verifier = self.kwargs["verifier"]
@@ -513,6 +530,7 @@ class MainWindow(QMainWindow):
         self.act_m_syntax = self.tools_menu.addAction(tr("btn_check_syntax"), self.action_check_cpp_syntax)
         self.act_m_verify_io = self.tools_menu.addAction(tr("btn_verify_io"), self.action_verify_io)
         self.act_m_picsimlab = self.tools_menu.addAction("Запустить HEX в PICSimLab…", self.action_run_picsimlab)
+        self.act_m_picsimlab_io = self.tools_menu.addAction("Сравнить I/O HEX через PICSimLab…", self.action_compare_io_picsimlab)
         self.tools_menu.addSeparator()
         self.act_m_import_sym = self.tools_menu.addAction(tr("btn_import_symbols"), self.action_import_symbols)
         self.act_m_load_desc = self.tools_menu.addAction(tr("btn_load_device_desc"), self.action_load_device_desc)
@@ -534,6 +552,8 @@ class MainWindow(QMainWindow):
             self.act_m_compile,
             self.act_m_syntax,
             self.act_m_verify_io,
+            self.act_m_picsimlab,
+            self.act_m_picsimlab_io,
         ])
 
         self.act_m_settings = menu.addAction(tr("menu_settings"), self.open_settings)
@@ -2527,6 +2547,72 @@ class MainWindow(QMainWindow):
             f_cpu=self.current_f_cpu,
         )
 
+    def action_compare_io_picsimlab(self):
+        """Run the same declared I/O scenario against original and reconstructed HEX."""
+        profile = get_mcu_profile(self.current_mcu) or {}
+        if profile.get("architecture") != "avr":
+            QMessageBox.information(self, "PICSimLab I/O", "Сравнение через этот адаптер пока ограничено AVR-профилями.")
+            return
+        if not self.current_project_dir:
+            QMessageBox.warning(self, "PICSimLab I/O", "Сначала откройте проект.")
+            return
+        original_hex = self.pm.get_original_firmware_path()
+        reconstructed_hex = self.current_project_dir / "reconstructed_src" / "reconstructed.hex"
+        if not original_hex or not reconstructed_hex.is_file():
+            QMessageBox.warning(self, "PICSimLab I/O", "Нужны исходный HEX проекта и собранный reconstructed.hex.")
+            return
+
+        scenario_path = self.current_project_dir / "verification" / "picsimlab_io_tests.json"
+        template = json.dumps({
+            "steps": [{
+                "name": "replace-with-test-case",
+                "set": [{"object": "part[NN].in[NN]", "value": 0}],
+                "sync_events": 1,
+                "observe": ["part[NN].out[NN]"],
+            }]
+        }, ensure_ascii=False, indent=2)
+        current = scenario_path.read_text(encoding="utf-8") if scenario_path.is_file() else template
+        guidance = (
+            "Задайте реальные объекты входов/выходов из PICSimLab (команда info / список объектов). "
+            "Формат: steps[] с set=[{object,value}], sync_events и непустым observe=[object]. "
+            "Шаги применяются одинаково к исходному и реконструированному HEX. "
+            "Не оставляйте placeholder part[NN].in[NN]/out[NN]."
+        )
+        edited, accepted = QInputDialog.getMultiLineText(
+            self, "Сценарий I/O для PICSimLab", guidance, current
+        )
+        if not accepted:
+            return
+        try:
+            payload = json.loads(edited)
+            steps = payload.get("steps") if isinstance(payload, dict) else None
+            if not isinstance(steps, list) or not steps:
+                raise ValueError("Поле steps должно быть непустым списком.")
+            scenario_path.parent.mkdir(parents=True, exist_ok=True)
+            scenario_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        except Exception as exc:
+            QMessageBox.warning(self, "Некорректный сценарий", str(exc))
+            return
+
+        executable = str(config.get("custom_picsimlab_path", "") or "").strip()
+        if not executable or not Path(executable).is_file():
+            executable, _ = QFileDialog.getOpenFileName(
+                self, "Выберите PICSimLab", "", "PICSimLab executable (PICSimLab.exe picsimlab.exe);;All files (*.*)"
+            )
+            if not executable:
+                return
+            config.update({"custom_picsimlab_path": executable})
+
+        self._start_worker(
+            "picsimlab_compare_io",
+            "Сравнение I/O в PICSimLab: исходный и восстановленный HEX…",
+            executable=executable,
+            original_hex=original_hex,
+            reconstructed_hex=reconstructed_hex,
+            mcu_type=self.current_mcu,
+            steps=steps,
+        )
+
     def action_run_picsimlab(self):
         """Load a selected firmware in the user's external PICSimLab workspace."""
         profile = get_mcu_profile(self.current_mcu) or {}
@@ -2954,6 +3040,23 @@ class MainWindow(QMainWindow):
                     QMessageBox.information(self, "Декомпиляция", "rz-ghidra вернул пустой результат.")
             else:
                 QMessageBox.warning(self, "Rizin / rz-ghidra", str(res.get("error") or "Ошибка декомпиляции."))
+
+        elif w_type == "picsimlab_compare_io":
+            matched = bool(res.get("matched_observations"))
+            mismatch_count = int(res.get("mismatch_count", 0))
+            if matched:
+                self.statusBar().showMessage("PICSimLab I/O: все объявленные точки наблюдения совпали.")
+                QMessageBox.information(
+                    self, "PICSimLab I/O",
+                    "Все явно заданные точки I/O совпали для этого сценария. "
+                    "Это наблюдаемое совпадение ограниченного теста, не доказательство полной эквивалентности.",
+                )
+            else:
+                self.statusBar().showMessage(f"PICSimLab I/O: найдено расхождений {mismatch_count}.")
+                QMessageBox.warning(
+                    self, "PICSimLab I/O",
+                    json.dumps(res.get("mismatches", []), ensure_ascii=False, indent=2),
+                )
 
         elif w_type == "picsimlab_run":
             if res.get("error"):
