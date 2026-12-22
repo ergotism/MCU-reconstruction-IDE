@@ -4,9 +4,6 @@ settings.json
 .env
 .env.*
 
-# Локальная папка автора
-/ПРИЛОЖЕНИЕ
-
 # Python
 __pycache__/
 *.py[cod]
@@ -19,11 +16,8 @@ build/
 dist/
 
 # Рабочие проекты, прошивки и артефакты тестов
-workspace/
-test_report.txt
 *.log
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 .coverage
-tools/rizin/

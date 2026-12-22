@@ -1,8 +1,8 @@
 # gui/main_window.py
+import json
 import os
 import sys
 import tempfile
-import threading
 from pathlib import Path
 
 _curr = Path(__file__).resolve()
@@ -14,39 +14,30 @@ for _p in [_curr] + list(_curr.parents):
             sys.path.insert(0, str(_p))
         break
 
-from PySide6.QtCore import QThread, QTimer, Qt, Signal
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDockWidget, QFileDialog, QGridLayout, QHBoxLayout,
-    QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox, QPushButton,
+    QInputDialog, QLabel, QMainWindow, QMessageBox, QPushButton,
     QSizePolicy, QSplitter, QTabWidget, QToolBar, QVBoxLayout, QWidget,
 )
 
 from core.ai.ai_orchestrator import AIOrchestrator
-from core.ai.firmware_agent import FirmwareAgent, apply_proposed_changes
-from core.analysis.analysis_db import AnalysisDB, normalize_address
-from core.analysis.avr_hardware_defs import get_hardware_defs
+from core.ai.firmware_agent import FirmwareAgent
+from core.analysis.analysis_db import AnalysisDB
+from core.analysis.asm_reachability import analyze_asm_reachability
 from core.analysis.binary_inspector import BinaryInspector
-from core.analysis.c_skeleton import generate_c_skeleton
-from core.analysis.code_tools import (
-    extract_asm_label,
-    extract_asm_line_address,
-    extract_cpp_outline,
-    find_asm_symbol_line,
-    find_cpp_definition,
-)
+from core.analysis.c_skeleton import generate_c_skeleton, is_analysis_skeleton_source
+from core.analysis.code_tools import extract_cpp_outline, find_cpp_definition
 from core.analysis.device_desc import DeviceDescription, load_device_description
 from core.analysis.firmware_diff import FunctionDiffReport, apply_subtraction_to_db
-from core.analysis.rizin_importer import apply_rizin_analysis, build_decompiled_bundle
 from core.analysis.signatures import SignatureDatabase
-from core.analysis.static_analyzer import StaticAnalysisPipeline
 from core.analysis.symbol_importer import apply_imported_symbols, import_symbols_file
 from core.backends.base_backend import BaseBackend
 from core.backends.registry import default_backend_registry
-from core.backends.rizin_backend import RizinBackend
 from core.behavioral_verifier import BehavioralVerifier
 from core.config_manager import config
-from core.cpp_compiler import CppCompiler
+from core.cpp_compiler import CppCompiler, stale_build_reason
 from core.emulator.emulator_engine import EmulatorEngine
 from core.git_tracker import ProjectGitTracker
 from core.hardware_manager import HardwareManager
@@ -56,289 +47,29 @@ from core.project_manager import ProjectManager
 from core.toolchain_finder import ToolchainFinder, ToolchainPaths
 
 from gui.highlighters import AsmHighlighter, CppHighlighter
+from gui.asm_view_mixin import AsmViewMixin
 from gui.icons import create_app_icon
+from gui.ir_tabs_mixin import IrTabsMixin
+from gui.pin_list_mixin import PinListMixin
+from gui.pipeline_worker import PipelineWorker
 from gui.theme_manager import get_theme_stylesheet, normalize_theme_name
-from gui.widgets.agent_review_dialog import AgentReviewDialog
 from gui.widgets.ai_dock import AIDockWidget
 from gui.widgets.code_editor import CodeEditor, FindReplaceBar
 from gui.widgets.dump_mcu_dialog import DumpMcuDialog
 from gui.widgets.firmware_diff_dialog import FirmwareDiffDialog
 from gui.widgets.flash_mcu_dialog import FlashMcuDialog
 from gui.widgets.git_window import GitWindow
+from gui.widgets.picsimlab_io_scenario_dialog import PICSimLabScenarioDialog
 from gui.widgets.graph_widget import GraphWidget
 from gui.widgets.help_dialog import HelpDialog
 from gui.widgets.hex_entropy_widget import HexEntropyWidget
 from gui.widgets.serial_dock import SerialDockWidget
 from gui.widgets.settings_dialog import SettingsDialog
 from gui.widgets.strings_widget import StringsWidget
-from gui.widgets.xrefs_dialog import XrefsDialog
+from gui.worker_results import WorkerResultsMixin
 
 
-class PipelineWorker(QThread):
-    progress = Signal(str)
-    result_ready = Signal(dict)
-    error = Signal(str)
-
-    def __init__(self, action_name: str, progress_msg: str = "", **kwargs):
-        super().__init__()
-        self.action_name = action_name
-        self.progress_msg = progress_msg
-        self.kwargs = kwargs
-        self.cancel_event = threading.Event()
-
-    def request_cancel(self) -> None:
-        self.cancel_event.set()
-        self.requestInterruption()
-
-    def run(self):
-        try:
-            if self.progress_msg:
-                self.progress.emit(self.progress_msg)
-
-            if self.action_name == "disasm_verify":
-                backend = self.kwargs["backend"]
-                res = backend.round_trip_verify(
-                    self.kwargs["orig_hex"],
-                    self.kwargs["asm_out"],
-                    self.kwargs["reasm_hex"],
-                    self.kwargs.get("mcu_type", "atmega328p"),
-                )
-                self.result_ready.emit({
-                    "type": "disasm_verify",
-                    "backend_name": getattr(backend, "display_name", "backend"),
-                    "result": res,
-                })
-
-            elif self.action_name == "reasm_verify":
-                backend = self.kwargs["backend"]
-                res = backend.verify_asm_file(
-                    self.kwargs["orig_hex"],
-                    self.kwargs["asm_file"],
-                    self.kwargs["reasm_hex"],
-                    mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
-                    segments=self.kwargs.get("segments"),
-                )
-                self.result_ready.emit({"type": "reasm_verify", "result": res})
-
-            elif self.action_name == "ai_reconstruct":
-                orchestrator = self.kwargs["orchestrator"]
-                res = orchestrator.full_ai_pipeline(
-                    self.kwargs["disasm_meta"],
-                    self.kwargs.get("mcu_type", "atmega328p"),
-                )
-                self.result_ready.emit({"type": "ai_reconstruct", "result": res})
-
-            elif self.action_name == "agent_run":
-                agent: FirmwareAgent = self.kwargs["agent"]
-                working_db: AnalysisDB = self.kwargs["working_db"]
-                run_res = agent.run(
-                    self.kwargs["goal"],
-                    db=working_db,
-                    raw_asm=self.kwargs.get("raw_asm", ""),
-                    cpp_code=self.kwargs.get("cpp_code", ""),
-                    mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
-                    read_only=bool(self.kwargs.get("read_only", False)),
-                    inspector=self.kwargs.get("inspector"),
-                    conversation_history=self.kwargs.get("conversation_history"),
-                    cancel_check=lambda: self.cancel_event.is_set() or self.isInterruptionRequested(),
-                    on_event=self.progress.emit,
-                )
-                self.result_ready.emit({
-                    "type": "agent_run",
-                    "result": {
-                        "run": run_res,
-                        "db_dict": working_db.to_dict(),
-                        "goal": self.kwargs["goal"],
-                        "review": bool(self.kwargs.get("review", False)),
-                    },
-                })
-
-            elif self.action_name == "static_analyze":
-                working_db: AnalysisDB = self.kwargs["working_db"]
-                pipeline = StaticAnalysisPipeline()
-                report = pipeline.run(
-                    self.kwargs["raw_asm"],
-                    working_db,
-                    mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
-                    board_id=self.kwargs.get("board_id"),
-                    f_cpu=self.kwargs.get("f_cpu"),
-                    toolchain_bin_dir=self.kwargs.get("toolchain_bin_dir"),
-                    inspector=self.kwargs.get("inspector"),
-                    device_desc=self.kwargs.get("device_desc"),
-                    signature_db=self.kwargs.get("signature_db"),
-                    clear_previous_auto=True,
-                    cancel_check=lambda: self.cancel_event.is_set() or self.isInterruptionRequested(),
-                    progress_cb=self.progress.emit,
-                )
-                self.result_ready.emit({
-                    "type": "static_analyze",
-                    "result": {
-                        "report": report,
-                        "db_dict": working_db.to_dict(),
-                    },
-                })
-
-            elif self.action_name == "check_syntax":
-                compiler = self.kwargs["compiler"]
-                res = compiler.check_syntax(
-                    self.kwargs["cpp_code"],
-                    mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
-                    f_cpu=self.kwargs.get("f_cpu"),
-                )
-                self.result_ready.emit({"type": "check_syntax", "result": res})
-
-            elif self.action_name == "rizin_decompile":
-                rz = RizinBackend(custom_rizin_path=self.kwargs.get("custom_rizin_path"))
-                res = rz.decompile_function(
-                    self.kwargs["firmware_path"],
-                    int(self.kwargs["address"]),
-                    mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
-                )
-                self.result_ready.emit({"type": "rizin_decompile", "result": res})
-
-            elif self.action_name == "rizin_import":
-                rz = RizinBackend(custom_rizin_path=self.kwargs.get("custom_rizin_path"))
-                res = rz.analyze_firmware(
-                    self.kwargs["firmware_path"],
-                    mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
-                    include_vars=True,
-                    include_xrefs=True,
-                    include_decompile=bool(self.kwargs.get("include_decompile", False)),
-                )
-                self.result_ready.emit({
-                    "type": "rizin_import",
-                    "result": res,
-                    "include_decompile": bool(self.kwargs.get("include_decompile", False)),
-                })
-
-            elif self.action_name == "compile_cpp":
-                compiler = self.kwargs["compiler"]
-                res = compiler.compile_cpp(
-                    self.kwargs["cpp_code"],
-                    self.kwargs["output_hex"],
-                    mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
-                    f_cpu=self.kwargs.get("f_cpu"),
-                )
-                self.result_ready.emit({"type": "compile_cpp", "result": res})
-
-            elif self.action_name == "verify_io":
-                verifier = self.kwargs["verifier"]
-                res = verifier.verify_io_equivalence(
-                    self.kwargs["orig_hex"],
-                    self.kwargs["rec_hex"],
-                    mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
-                )
-                self.result_ready.emit({"type": "verify_io", "result": res})
-
-            elif self.action_name == "dump_mcu":
-                hw: HardwareManager = self.kwargs["hardware"]
-                port = self.kwargs["port"]
-                mcu_type = self.kwargs["mcu_type"]
-                programmer = self.kwargs["programmer"]
-                baudrate = int(self.kwargs["baudrate"])
-                check_sec = bool(self.kwargs.get("check_security", False))
-                dump_eeprom_flag = bool(self.kwargs.get("dump_eeprom", False))
-                touch_1200 = bool(self.kwargs.get("touch_1200_bps", False))
-                tmp_out = Path(self.kwargs["temp_output"])
-                tmp_eeprom = Path(self.kwargs["temp_eeprom"]) if self.kwargs.get("temp_eeprom") else None
-
-                resolved_port = None
-                touch_warnings: list[str] = []
-                if touch_1200:
-                    self.progress.emit(f"1200-bps сброс платы на {port}...")
-                    t_res = hw.trigger_1200bps_touch(port)
-                    if not t_res.get("success"):
-                        self.result_ready.emit({
-                            "type": "dump_mcu",
-                            "result": {
-                                "dump": {"success": False, "error": t_res.get("error", "Ошибка 1200-bps touch.")},
-                                "security": None,
-                                "eeprom": None,
-                                "temp_output": str(tmp_out),
-                                "temp_eeprom": str(tmp_eeprom) if tmp_eeprom else "",
-                                "mcu_type": mcu_type,
-                            },
-                        })
-                        return
-                    resolved_port = str(t_res["port"])
-                    if t_res.get("warning"):
-                        touch_warnings.append(str(t_res["warning"]))
-
-                security_res = None
-                if check_sec:
-                    security_res = hw.read_mcu_security_and_fuses(
-                        port=port,
-                        mcu_type=mcu_type,
-                        programmer=programmer,
-                        baudrate=baudrate,
-                        include_fuses=True,
-                        resolved_port=resolved_port,
-                    )
-
-                dump_res = hw.dump_flash(
-                    port=port,
-                    output_path=tmp_out,
-                    mcu_type=mcu_type,
-                    programmer=programmer,
-                    baudrate=baudrate,
-                    resolved_port=resolved_port,
-                )
-
-                eeprom_res = None
-                if dump_res.get("success") and dump_eeprom_flag and tmp_eeprom is not None:
-                    self.progress.emit("Чтение EEPROM через avrdude...")
-                    eeprom_res = hw.dump_eeprom(
-                        port=port,
-                        output_path=tmp_eeprom,
-                        mcu_type=mcu_type,
-                        programmer=programmer,
-                        baudrate=baudrate,
-                        resolved_port=resolved_port,
-                    )
-
-                self.result_ready.emit({
-                    "type": "dump_mcu",
-                    "result": {
-                        "dump": dump_res,
-                        "security": security_res,
-                        "eeprom": eeprom_res,
-                        "touch_warnings": touch_warnings,
-                        "temp_output": str(tmp_out),
-                        "temp_eeprom": str(tmp_eeprom) if tmp_eeprom else "",
-                        "mcu_type": mcu_type,
-                        "board_id": self.kwargs.get("board_id"),
-                        "f_cpu": self.kwargs.get("f_cpu"),
-                    },
-                })
-
-            elif self.action_name == "flash_mcu":
-                hw = self.kwargs["hardware"]
-                res = hw.flash_firmware(
-                    port=self.kwargs["port"],
-                    firmware_path=self.kwargs["firmware_path"],
-                    mcu_type=self.kwargs.get("mcu_type", "atmega328p"),
-                    programmer=self.kwargs.get("programmer", "arduino"),
-                    baudrate=int(self.kwargs.get("baudrate", 115200)),
-                    verify=bool(self.kwargs.get("verify", True)),
-                    disable_auto_erase=self.kwargs.get("disable_auto_erase"),
-                    bootloader_size=self.kwargs.get("bootloader_size"),
-                    allow_bootloader_overwrite=bool(self.kwargs.get("allow_bootloader_overwrite", False)),
-                    touch_1200_bps=bool(self.kwargs.get("touch_1200_bps", False)),
-                )
-                self.result_ready.emit({
-                    "type": "flash_mcu",
-                    "result": {
-                        "flash": res,
-                        "mcu_type": self.kwargs.get("mcu_type", "atmega328p"),
-                        "firmware_name": Path(self.kwargs["firmware_path"]).name,
-                    },
-                })
-
-        except Exception as e:
-            self.error.emit(str(e))
-
-
-class MainWindow(QMainWindow):
+class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QMainWindow):
     def __init__(self, toolchain: ToolchainPaths | None = None, workspace_dir: str | Path | None = None):
         super().__init__()
         self.setWindowTitle(tr("app_title"))
@@ -375,6 +106,8 @@ class MainWindow(QMainWindow):
         self.agent_history: list[dict[str, str]] = []
         self.worker: PipelineWorker | None = None
         self._pipeline_actions: list = []
+        self._pending_disasm_after_dump = False
+        self._pending_pin_list: tuple[str, bool] | None = None  # (сообщение, сохранить ли C++)
 
         self.toolchain = toolchain or self._discover_toolchain()
         self.backend: BaseBackend
@@ -488,11 +221,24 @@ class MainWindow(QMainWindow):
         self.tools_menu = menu.addMenu(tr("menu_tools"))
         self.act_m_disasm = self.tools_menu.addAction(tr("btn_disasm_verify"), self.action_disasm_verify)
         self.act_m_static = self.tools_menu.addAction(tr("btn_static_analyze"), self.action_static_analyze)
+        self.act_m_reachability = self.tools_menu.addAction(
+            "Область достижимости ASM…", self.action_analyze_reachability
+        )
+        self.act_m_build_skeletons = self.tools_menu.addAction(
+            tr("menu_build_skeletons"), lambda: self.action_build_skeletons()
+        )
+        self.act_m_cpp_from_ir = self.tools_menu.addAction(
+            tr("menu_cpp_from_ir"), lambda: self.action_generate_cpp_from_ir()
+        )
+        self.act_m_list_pins = self.tools_menu.addAction(tr("menu_list_pins"), self.action_list_pins)
         self.act_m_reasm = self.tools_menu.addAction(tr("btn_reasm_verify"), self.action_reasm_verify)
         self.act_m_ai = self.tools_menu.addAction(tr("btn_ai_reconstruct"), self.action_ai_reconstruct)
         self.act_m_compile = self.tools_menu.addAction(tr("btn_compile_cpp"), self.action_compile_cpp)
         self.act_m_syntax = self.tools_menu.addAction(tr("btn_check_syntax"), self.action_check_cpp_syntax)
         self.act_m_verify_io = self.tools_menu.addAction(tr("btn_verify_io"), self.action_verify_io)
+        self.act_m_picsimlab = self.tools_menu.addAction("Запустить HEX в PICSimLab…", self.action_run_picsimlab)
+        self.act_m_picsimlab_inventory = self.tools_menu.addAction("Показать I/O-объекты PICSimLab…", self.action_show_picsimlab_io)
+        self.act_m_picsimlab_io = self.tools_menu.addAction("Сравнить поведение прошивок в PICSimLab…", self.action_compare_io_picsimlab)
         self.tools_menu.addSeparator()
         self.act_m_import_sym = self.tools_menu.addAction(tr("btn_import_symbols"), self.action_import_symbols)
         self.act_m_load_desc = self.tools_menu.addAction(tr("btn_load_device_desc"), self.action_load_device_desc)
@@ -504,16 +250,25 @@ class MainWindow(QMainWindow):
         self.act_m_git.setShortcut(QKeySequence("Ctrl+Shift+G"))
         self.act_m_git_term = self.tools_menu.addAction(tr("btn_git_terminal"), self.action_open_git_terminal)
 
+        # Смена проекта во время фоновой задачи записала бы её результат не в тот проект.
         self._pipeline_actions.extend([
+            self.act_m_new,
+            self.act_m_open_proj,
+            self.act_m_open_hex,
             self.act_m_dump,
             self.act_m_flash,
             self.act_m_disasm,
             self.act_m_static,
+            self.act_m_cpp_from_ir,
+            self.act_m_list_pins,
             self.act_m_reasm,
             self.act_m_ai,
             self.act_m_compile,
             self.act_m_syntax,
             self.act_m_verify_io,
+            self.act_m_picsimlab,
+            self.act_m_picsimlab_inventory,
+            self.act_m_picsimlab_io,
         ])
 
         self.act_m_settings = menu.addAction(tr("menu_settings"), self.open_settings)
@@ -645,14 +400,13 @@ class MainWindow(QMainWindow):
         splitter.addWidget(self.left_tabs)
 
         cpp_container = QWidget()
-        cpp_container.setMinimumWidth(260)
         cpp_lay = QVBoxLayout(cpp_container)
         cpp_lay.setContentsMargins(0, 0, 0, 0)
         cpp_lay.setSpacing(2)
         cpp_header1 = QHBoxLayout()
         cpp_header1.setContentsMargins(4, 2, 6, 0)
         cpp_header1.setSpacing(4)
-        self.lbl_tab_cpp = QLabel(tr("tab_cpp"))
+        self.lbl_tab_cpp = QLabel("reconstructed.cpp")
         self.lbl_tab_cpp.setToolTip("Реконструированный код C/C++")
         self.lbl_tab_cpp.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.cpp_outline_combo = QComboBox()
@@ -704,7 +458,7 @@ class MainWindow(QMainWindow):
         self._cpp_outline_timer.setInterval(250)
         self._cpp_outline_timer.timeout.connect(self._refresh_cpp_outline)
         self.cpp_editor.textChanged.connect(self._cpp_outline_timer.start)
-        splitter.addWidget(cpp_container)
+        splitter.addWidget(self._build_right_tabs(cpp_container, theme_name))
 
         splitter.setSizes([480, 440])
         self.setCentralWidget(splitter)
@@ -795,6 +549,9 @@ class MainWindow(QMainWindow):
         self.act_t_compile = toolbar_pipe.addAction(tr("btn_compile_cpp"), self.action_compile_cpp)
         self.act_t_verify_io = toolbar_pipe.addAction(tr("btn_verify_io"), self.action_verify_io)
         self._pipeline_actions.extend([
+            self.act_t_new,
+            self.act_t_open_proj,
+            self.act_t_open_hex,
             self.act_t_dump,
             self.act_t_flash,
             self.act_t_disasm,
@@ -857,8 +614,16 @@ class MainWindow(QMainWindow):
         self.analysis_db.architecture = str(prof.get("architecture", "unknown"))
         self._select_backend()
         self._update_backend_status_label()
-        if self.current_project_dir and self.pm.get_original_firmware_path() is not None:
-            self._reload_binary_inspector()
+        self._update_skeleton_status()
+        if self.current_project_dir:
+            try:
+                self.pm.update_board_settings(
+                    mcu_type=new_mcu, f_cpu=self.current_f_cpu, clear_board=True
+                )
+            except (RuntimeError, OSError, ValueError) as exc:
+                self.statusBar().showMessage(f"Не удалось сохранить МК в project.json: {exc}")
+            if self.pm.get_original_firmware_path() is not None:
+                self._reload_binary_inspector()
 
     def _set_mcu_selector(self, mcu_type: str) -> None:
         idx = self.mcu_selector.findData(mcu_type)
@@ -866,98 +631,6 @@ class MainWindow(QMainWindow):
             self.mcu_selector.blockSignals(True)
             self.mcu_selector.setCurrentIndex(idx)
             self.mcu_selector.blockSignals(False)
-
-    def _get_raw_asm(self) -> str:
-        if self._overlay_enabled:
-            return self._raw_asm_cache
-        return self.asm_editor.toPlainText()
-
-    def _render_asm_overlay(self, raw_asm: str) -> str:
-        io_map: dict[int, str] | None = None
-        mem_map: dict[int, str] | None = None
-        if self._asm_substitute:
-            tc_bin = self.toolchain.avr_gcc.parent if self.toolchain and self.toolchain.avr_gcc else None
-            hw = get_hardware_defs(self.current_mcu, board_id=self.current_board_id, toolchain_bin_dir=tc_bin)
-            if hw is not None:
-                io_map, mem_map = hw.to_register_maps()
-        hidden = ("auto",) if self._asm_hide_auto else ()
-        return self.analysis_db.render_annotated_asm(
-            raw_asm,
-            verbosity=self._asm_verbosity,  # type: ignore[arg-type]
-            substitute_operands=self._asm_substitute,
-            hidden_layers=hidden,
-            io_register_map=io_map,
-            mem_register_map=mem_map,
-        )
-
-    def _sync_asm_bookmarks(self) -> None:
-        bm_addrs = set(self.analysis_db.list_bookmarks())
-        if not bm_addrs:
-            self.asm_editor.set_bookmarks(set())
-            return
-        lines: set[int] = set()
-        for idx, line in enumerate(self.asm_editor.toPlainText().splitlines(), start=1):
-            addr = extract_asm_line_address(line)
-            if addr is not None and addr in bm_addrs:
-                lines.add(idx)
-        self.asm_editor.set_bookmarks(lines)
-
-    def _set_raw_asm(self, text: str) -> None:
-        self._raw_asm_cache = text
-        self._nav_back.clear()
-        self._nav_forward.clear()
-        self._update_nav_buttons()
-        if self._overlay_enabled:
-            self.asm_editor.setReadOnly(True)
-            self.asm_editor.setPlainText(self._render_asm_overlay(text))
-        else:
-            self.asm_editor.setReadOnly(False)
-            self.asm_editor.setPlainText(text)
-        self._sync_asm_bookmarks()
-
-    def _current_asm_anchor(self) -> tuple[str | None, int]:
-        cursor = self.asm_editor.textCursor()
-        line_no = cursor.blockNumber() + 1
-        line_text = cursor.block().text()
-        addr = extract_asm_line_address(line_text)
-        return addr, line_no
-
-    def _restore_asm_anchor(self, addr: str | None, fallback_line: int) -> None:
-        if addr is not None:
-            found = find_asm_symbol_line(self.asm_editor.toPlainText(), addr)
-            if found is not None:
-                self.asm_editor.goto_line(found)
-                return
-        self.asm_editor.goto_line(fallback_line)
-
-    def _on_overlay_toggled(self, checked: bool) -> None:
-        anchor_addr, anchor_line = self._current_asm_anchor()
-        self.cmb_verbosity.setEnabled(checked)
-        self.chk_substitute.setEnabled(checked)
-        self.chk_hide_auto.setEnabled(checked)
-        if checked and not self._overlay_enabled:
-            self._raw_asm_cache = self.asm_editor.toPlainText()
-            self._overlay_enabled = True
-            self.asm_editor.setReadOnly(True)
-            self.asm_editor.setPlainText(self._render_asm_overlay(self._raw_asm_cache))
-            self._restore_asm_anchor(anchor_addr, anchor_line)
-            self._sync_asm_bookmarks()
-        elif not checked and self._overlay_enabled:
-            self._overlay_enabled = False
-            self.asm_editor.setReadOnly(False)
-            self.asm_editor.setPlainText(self._raw_asm_cache)
-            self._restore_asm_anchor(anchor_addr, anchor_line)
-            self._sync_asm_bookmarks()
-
-    def _on_asm_view_options_changed(self) -> None:
-        self._asm_verbosity = str(self.cmb_verbosity.currentData() or "compact")
-        self._asm_substitute = bool(self.chk_substitute.isChecked())
-        self._asm_hide_auto = bool(self.chk_hide_auto.isChecked())
-        if self._overlay_enabled:
-            anchor_addr, anchor_line = self._current_asm_anchor()
-            self.asm_editor.setPlainText(self._render_asm_overlay(self._raw_asm_cache))
-            self._restore_asm_anchor(anchor_addr, anchor_line)
-            self._sync_asm_bookmarks()
 
     def _refresh_analysis_views(self) -> None:
         self.ai_dock.set_symbols(self.analysis_db.list_resolved_symbols())
@@ -981,20 +654,34 @@ class MainWindow(QMainWindow):
             if isinstance(rn, dict) and rn.get("name"):
                 return str(rn["name"])
             return fn.original_name
-        sym = self.analysis_db.symbols.get(addr_hex)
-        if sym is not None:
-            rs = self.analysis_db.resolve_symbol(addr_hex)
-            if isinstance(rs, dict) and rs.get("name"):
-                return str(rs["name"])
-            return sym.original_name
+        # Ключи символов имеют вид `global:0x0100`, а не голый адрес.
+        for kind in ("global", "variable", "label", "register"):
+            key = f"{kind}:{addr_hex}"
+            sym = self.analysis_db.symbols.get(key)
+            if sym is not None:
+                rs = self.analysis_db.resolve_symbol(key)
+                if isinstance(rs, dict) and rs.get("name"):
+                    return str(rs["name"])
+                return sym.original_name
         return ""
+
+    def _analysis_db_busy(self) -> bool:
+        """Фоновый автоанализ/агент заменит AnalysisDB своим результатом, и правки пропадут."""
+        if self.worker is not None and self.worker.isRunning():
+            self.statusBar().showMessage("Дождитесь завершения фоновой задачи.")
+            return True
+        return False
 
     def _persist_analysis_db(self) -> None:
         if self.current_project_dir:
             try:
                 self.pm.save_analysis_db(self.analysis_db)
-            except Exception:
-                pass
+            except Exception as exc:
+                self.statusBar().showMessage(f"⚠ analysis_db.json не сохранён: {exc}")
+
+    def _report_analysis_db_warning(self) -> None:
+        if self.pm.analysis_db_warning:
+            QMessageBox.warning(self, "База анализа", self.pm.analysis_db_warning)
 
     def _reset_agent_session(self) -> None:
         self.agent_history = []
@@ -1101,6 +788,7 @@ class MainWindow(QMainWindow):
             p = self.pm.src_dir / "reconstructed.cpp"
             if p.is_file():
                 self.cpp_editor.setPlainText(p.read_text(encoding="utf-8", errors="replace"))
+                self._show_cpp_tab()
         elif norm.endswith("analysis_db.json"):
             prof = get_mcu_profile(self.current_mcu) or {}
             self.analysis_db = self.pm.load_analysis_db(
@@ -1108,6 +796,7 @@ class MainWindow(QMainWindow):
                 default_arch=str(prof.get("architecture", "unknown")),
             )
             self._refresh_analysis_views()
+            self._report_analysis_db_warning()
         self.statusBar().showMessage(f"Файл восстановлен из Git: {rel_path}")
 
     def retranslate_ui(self) -> None:
@@ -1168,7 +857,6 @@ class MainWindow(QMainWindow):
         self.chk_hide_auto.setText(tr("chk_hide_auto"))
         self.cmb_verbosity.setItemText(0, tr("verbosity_compact"))
         self.cmb_verbosity.setItemText(1, tr("verbosity_verbose"))
-        self.lbl_tab_cpp.setText(tr("tab_cpp"))
         self.btn_cpp_syntax.setText(tr("btn_check_syntax"))
         self.btn_cpp_skeleton.setText(tr("btn_c_skeleton"))
         self.btn_save_cpp.setText(tr("btn_save_cpp"))
@@ -1176,6 +864,10 @@ class MainWindow(QMainWindow):
         self.left_tabs.setTabText(1, tr("tab_strings"))
         self.left_tabs.setTabText(2, tr("tab_hex_entropy"))
         self.left_tabs.setTabText(3, tr("tab_graph"))
+        self._retranslate_right_tabs()
+        self.act_m_build_skeletons.setText(tr("menu_build_skeletons"))
+        self.act_m_cpp_from_ir.setText(tr("menu_cpp_from_ir"))
+        self.act_m_list_pins.setText(tr("menu_list_pins"))
         self.dock_ai.setWindowTitle(tr("dock_ai"))
         self.btn_toggle_terminal.setToolTip(tr("dock_terminal"))
         self.btn_toggle_ai.setToolTip(tr("dock_ai"))
@@ -1215,6 +907,11 @@ class MainWindow(QMainWindow):
             self.worker.deleteLater()
             self.worker = None
         self._set_pipeline_enabled(True)
+        if self._pending_disasm_after_dump:
+            self._pending_disasm_after_dump = False
+            self.action_disasm_verify()
+        if self.worker is None:
+            self._start_pending_pin_list()
 
     def apply_theme(self):
         theme_name = normalize_theme_name(str(config.get("theme", "dark")))
@@ -1223,6 +920,7 @@ class MainWindow(QMainWindow):
         self.cpp_editor.apply_theme(theme_name)
         self.asm_highlighter.set_theme(theme_name)
         self.cpp_highlighter.set_theme(theme_name)
+        self._apply_skeleton_theme(theme_name)
         self.ai_dock.apply_theme(theme_name)
         self.dock_terminal.apply_theme(theme_name)
         self.graph_widget.apply_theme(theme_name)
@@ -1308,6 +1006,7 @@ class MainWindow(QMainWindow):
         )
         self.disasm_meta = None
         self._set_raw_asm("")
+        self._clear_skeletons()
         self.cpp_editor.clear()
         self.ai_dock.set_bugs([])
         self.ai_dock.set_notes("")
@@ -1338,7 +1037,7 @@ class MainWindow(QMainWindow):
             self.current_mcu = proj_mcu
             self._set_mcu_selector(proj_mcu)
         prof = get_mcu_profile(self.current_mcu) or {}
-        self.current_board_id = meta.get("board_id")
+        self.current_board_id = meta.get("board_id") or None
         saved_fcpu = meta.get("f_cpu")
         self.current_f_cpu = int(saved_fcpu) if saved_fcpu else int(prof.get("f_cpu", 16_000_000))
         self.analysis_db = self.pm.load_analysis_db(
@@ -1355,6 +1054,7 @@ class MainWindow(QMainWindow):
             if asm_file.is_file():
                 asm_loaded = asm_file.read_text(encoding="utf-8", errors="replace")
         self._set_raw_asm(asm_loaded)
+        self._clear_skeletons()
 
         self.cpp_editor.clear()
         if self.pm.src_dir:
@@ -1367,6 +1067,7 @@ class MainWindow(QMainWindow):
         self._bind_git_tracker()
         self._refresh_analysis_views()
         self.statusBar().showMessage(f"Открыт проект '{meta.get('project_name', Path(selected).name)}'.")
+        self._report_analysis_db_warning()
 
     def action_open_hex(self):
         if not self.current_project_dir:
@@ -1477,8 +1178,8 @@ class MainWindow(QMainWindow):
 
         candidates: list[tuple[str, Path]] = []
         if self.current_project_dir:
-            rec_hex = self.current_project_dir / "reconstructed_src" / "reconstructed.hex"
-            if rec_hex.is_file():
+            rec_hex, stale_reason = self._reconstructed_build_state()
+            if rec_hex.is_file() and stale_reason is None:
                 candidates.append(("Скомпилированный C++", rec_hex))
             for ext in (".hex", ".ihex", ".ihx", ".bin"):
                 reasm = self.current_project_dir / "disasm" / f"reasm{ext}"
@@ -1488,6 +1189,9 @@ class MainWindow(QMainWindow):
             orig = self.pm.get_original_firmware_path()
             if orig is not None and orig.is_file():
                 candidates.append(("Оригинал из backup (откат)", orig))
+            if rec_hex.is_file() and stale_reason is not None:
+                # Устаревшая сборка доступна, но не выбирается по умолчанию.
+                candidates.append(("Скомпилированный C++ — УСТАРЕЛ", rec_hex))
 
         dlg = FlashMcuDialog(
             self,
@@ -1609,6 +1313,15 @@ class MainWindow(QMainWindow):
                 ],
             }
 
+        if self.cpp_editor.toPlainText().strip():
+            answer = QMessageBox.question(
+                self,
+                "Заменить код в редакторе C++?",
+                f"AI-реконструкция заменит код в редакторе C++. {self._cpp_backup_hint('ai')} Продолжить?",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+
         self._start_worker(
             "ai_reconstruct",
             tr("status_ai_progress"),
@@ -1688,6 +1401,165 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Символ {symbol_key} подтверждён в слой user.")
 
     # --- Статический автоанализ (без AI, всегда запускается по кнопке) ---
+
+    def action_analyze_reachability(self) -> None:
+        """Show conservative reachable ASM regions from reset and named ISR roots."""
+        raw_asm = self._get_raw_asm()
+        if not raw_asm.strip():
+            QMessageBox.information(self, "Область достижимости", "Сначала загрузите или дизассемблируйте прошивку.")
+            return
+        profile = get_mcu_profile(self.current_mcu) or {}
+        if str(profile.get("architecture", "")).lower() != "avr":
+            QMessageBox.information(
+                self,
+                "Область достижимости",
+                "Этот проход пока поддерживает только AVR ASM.",
+            )
+            return
+
+        def resolved_name(address: str, fn) -> str:
+            resolved = self.analysis_db.resolve_function_name(address)
+            return str(resolved.get("name") or fn.original_name)
+
+        reset_candidates = []
+        interrupt_roots = []
+        for address, fn in self.analysis_db.functions.items():
+            name = resolved_name(address, fn)
+            normalized = name.lower()
+            try:
+                addr = int(address, 16)
+            except (TypeError, ValueError):
+                continue
+            if normalized in {"reset_handler", "__init", "main", "setup"}:
+                priority = {"reset_handler": 0, "__init": 1, "main": 2, "setup": 3}[normalized]
+                reset_candidates.append((priority, addr, name))
+            if name.startswith(("ISR_", "__vector_")):
+                interrupt_roots.append((addr, name))
+
+        if not reset_candidates:
+            QMessageBox.warning(
+                self,
+                "Область достижимости",
+                "В базе анализа не найден корень reset_handler, __init, main или setup. "
+                "Сначала запустите автоанализ либо задайте точку входа в символах.",
+            )
+            return
+
+        _priority, reset_addr, reset_name = min(reset_candidates)
+        roots = [(reset_addr, reset_name)] + sorted(set(interrupt_roots))
+        lines = [
+            "Консервативный отчёт по ASM. Это область возможного выполнения, не доказательство эквивалентности.",
+            "Условные ветви без доказанного значения проходят по обоим направлениям.",
+            "ISR показаны как отдельные корни; это не доказывает, что прерывание включено на reset-пути.",
+            "",
+        ]
+        for root_addr, root_name in roots:
+            report = analyze_asm_reachability(
+                raw_asm,
+                [root_addr],
+                mcu_type=self.current_mcu,
+                f_cpu=self.current_f_cpu,
+            )
+            lines.append(f"{root_name} @ 0x{root_addr:04X}: {len(report.reachable_addresses)} инструкций")
+            if report.natural_loops:
+                lines.append("  Циклы-кандидаты по доминаторам (кандидаты на будущую структуризацию):")
+                lines.extend(
+                    f"    header {loop['header']}, latch {loop['latch']}: "
+                    f"{len(loop['body_blocks'])} блоков; {', '.join(loop['backedge_kinds'])}"
+                    for loop in report.natural_loops
+                )
+            if report.control_flow_edges:
+                edge_counts: dict[str, int] = {}
+                for _source, _target, edge_kind in report.control_flow_edges:
+                    edge_counts[edge_kind] = edge_counts.get(edge_kind, 0) + 1
+                lines.append(
+                    "  CFG-переходы: " + ", ".join(
+                        f"{kind}×{count}" for kind, count in sorted(edge_counts.items())
+                    )
+                )
+            if report.mnemonic_counts:
+                profile_text = ", ".join(
+                    f"{mnemonic}×{count}"
+                    for mnemonic, count in sorted(
+                        report.mnemonic_counts.items(), key=lambda pair: (-pair[1], pair[0])
+                    )
+                )
+                lines.append(f"  Инвентаризация мнемоник: {profile_text}")
+            if report.translation_requirement_counts:
+                lines.append("  Предварительная карта семантики для будущего ASM→C++ (перевод не выполнялся; семейства могут пересекаться):")
+                for family, members in sorted(report.translation_requirement_counts.items()):
+                    summary = ", ".join(f"{name}×{count}" for name, count in sorted(members.items()))
+                    lines.append(f"    {family}: {summary}")
+            if report.peripheral_access_counts:
+                lines.append("  Прямые обращения к регистрам периферии:")
+                lines.extend(
+                    f"    {name}: {count}"
+                    for name, count in sorted(report.peripheral_access_counts.items())
+                )
+            if report.sram_access_counts:
+                sram_text = ", ".join(
+                    f"0x{addr:04X}×{count}"
+                    for addr, count in sorted(report.sram_access_counts.items())
+                )
+                lines.append(f"  Прямые обращения к SRAM: {sram_text}")
+            if report.sram_access_map:
+                lines.append("  Карта SRAM (R/W; включает разрешённые указатели и выведенные диапазоны):")
+                lines.extend(
+                    f"    0x{addr:04X}: R={access.get('read', 0)}, W={access.get('write', 0)}"
+                    for addr, access in sorted(report.sram_access_map.items())
+                )
+            if report.indirect_memory_accesses:
+                lines.append(
+                    f"  Непрямые обращения через указатели: {report.indirect_memory_accesses}; "
+                    f"разрешено {report.indirect_memory_accesses - report.unresolved_indirect_memory_accesses}, "
+                    f"не разрешено {report.unresolved_indirect_memory_accesses}"
+                )
+            if report.resolved_indirect_access_counts:
+                lines.append("  Разрешённые обращения через указатели:")
+                lines.extend(
+                    f"    {name}: {count}"
+                    for name, count in sorted(report.resolved_indirect_access_counts.items())
+                )
+            if report.inferred_pointer_ranges:
+                lines.append("  Диапазоны адресов, выведенные из простого цикла указателя:")
+                lines.extend(
+                    f"    0x{address:04X}: {description}"
+                    for address, description in sorted(report.inferred_pointer_ranges.items())
+                )
+            if report.unresolved_indirect_access_details:
+                lines.append("  Неразрешённые косвенные обращения (инструкция и причина):")
+                lines.extend(
+                    f"    0x{address:04X}: {detail}"
+                    for address, detail in sorted(report.unresolved_indirect_access_details.items())
+                )
+            if report.truncated:
+                lines.append("  ВНИМАНИЕ: анализ остановлен по лимиту; результат неполный.")
+            entries = sorted(report.function_names.items())
+            if entries:
+                lines.append("  Точки входа функций/блоков:")
+                lines.extend(f"    0x{addr:04X}  {name}" for addr, name in entries)
+            if report.resolved_branches:
+                lines.append("  Условия, разрешённые анализом констант:")
+                lines.extend(
+                    f"    0x{addr:04X}: {proof}"
+                    for addr, proof in sorted(report.resolved_branches.items())
+                )
+            if report.nonreturning_calls:
+                lines.append("  Вызовы без достижимого возврата:")
+                lines.extend(
+                    f"    0x{addr:04X} -> 0x{target:04X}"
+                    for addr, target in sorted(report.nonreturning_calls.items())
+                )
+            if report.unresolved_transfers:
+                unresolved = ", ".join(
+                    f"0x{addr:04X} ({mnemonic})"
+                    for addr, mnemonic in sorted(report.unresolved_transfers.items())
+                )
+                lines.append(f"  Неразрешённые переходы: {unresolved}")
+            lines.append("")
+
+        QMessageBox.information(self, "Область достижимости ASM", "\n".join(lines))
+        self.statusBar().showMessage("Область достижимости ASM рассчитана; переходы по векторам анализируются отдельно.")
 
     def action_static_analyze(self) -> None:
         raw_asm = self._get_raw_asm()
@@ -1790,6 +1662,8 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Сигнатуры загружены", msg)
 
     def action_firmware_diff(self) -> None:
+        if self._analysis_db_busy():
+            return
         from core.analysis.avr_hardware_defs import AVR_SRAM_BOUNDS
 
         orig_fw = self.pm.get_original_firmware_path() if self.current_project_dir else None
@@ -1828,9 +1702,17 @@ class MainWindow(QMainWindow):
 
     def _open_active_find(self, replace: bool = False) -> None:
         fw = self.focusWidget()
+        for editor, bar in (
+            (self.asm_skeleton_editor, self.asm_skeleton_find_bar),
+            (self.ir_skeleton_editor, self.ir_skeleton_find_bar),
+        ):
+            if fw is editor or (fw is not None and bar.isAncestorOf(fw)):
+                bar.open_bar(replace=False)
+                return
         if fw is self.cpp_editor or (fw is not None and self.cpp_find_bar.isAncestorOf(fw)):
             self.cpp_find_bar.open_bar(replace=replace)
         elif replace and self.asm_editor.isReadOnly():
+            self._show_cpp_tab()
             self.cpp_find_bar.open_bar(replace=True)
         else:
             self.left_tabs.setCurrentIndex(0)
@@ -1859,307 +1741,6 @@ class MainWindow(QMainWindow):
         else:
             self._jump_to_asm_target(target)
 
-    def _push_asm_nav(self, line_no: int) -> None:
-        if line_no <= 0:
-            return
-        if not self._nav_back or self._nav_back[-1] != line_no:
-            self._nav_back.append(line_no)
-            if len(self._nav_back) > 100:
-                self._nav_back = self._nav_back[-100:]
-        self._nav_forward.clear()
-        self._update_nav_buttons()
-
-    def _update_nav_buttons(self) -> None:
-        if hasattr(self, "btn_nav_back"):
-            self.btn_nav_back.setEnabled(bool(self._nav_back))
-            self.btn_nav_fwd.setEnabled(bool(self._nav_forward))
-
-    def _nav_asm_back(self) -> None:
-        if not self._nav_back:
-            return
-        cur = self.asm_editor.textCursor().blockNumber() + 1
-        target = self._nav_back.pop()
-        self._nav_forward.append(cur)
-        self._update_nav_buttons()
-        self.left_tabs.setCurrentIndex(0)
-        self.asm_editor.goto_line(target)
-
-    def _nav_asm_forward(self) -> None:
-        if not self._nav_forward:
-            return
-        cur = self.asm_editor.textCursor().blockNumber() + 1
-        target = self._nav_forward.pop()
-        self._nav_back.append(cur)
-        self._update_nav_buttons()
-        self.left_tabs.setCurrentIndex(0)
-        self.asm_editor.goto_line(target)
-
-    def _jump_to_asm_target(self, token: str, *, record_history: bool = True) -> None:
-        tok = str(token or "").strip().rstrip(":,;")
-        if not tok:
-            return
-        resolved_token = tok
-        for fn in self.analysis_db.functions.values():
-            rinfo = self.analysis_db.resolve_function_name(fn.address_hex)
-            if tok in (rinfo.get("name"), fn.original_name, fn.address_hex, f"func:{fn.address_hex}"):
-                resolved_token = fn.address_hex or fn.original_name
-                break
-        else:
-            sym = self.analysis_db.symbols.get(tok)
-            if sym is not None:
-                resolved_token = sym.address_hex or sym.original_name
-            else:
-                for sk, sv in self.analysis_db.symbols.items():
-                    rs = self.analysis_db.resolve_symbol(sk)
-                    if rs and tok in (rs.get("name"), sv.original_name):
-                        resolved_token = sv.address_hex or sv.original_name
-                        break
-        line_no = find_asm_symbol_line(self.asm_editor.toPlainText(), resolved_token)
-        if line_no is None and resolved_token != tok:
-            line_no = find_asm_symbol_line(self.asm_editor.toPlainText(), tok)
-        if line_no is None:
-            self.statusBar().showMessage(f"Символ или адрес не найден в ASM: {tok}")
-            return
-        if record_history:
-            cur = self.asm_editor.textCursor().blockNumber() + 1
-            if cur != line_no:
-                self._push_asm_nav(cur)
-        self.left_tabs.setCurrentIndex(0)
-        self.asm_editor.goto_line(line_no)
-        self.statusBar().showMessage(f"Переход: {tok} → строка {line_no}")
-
-    def _on_asm_bookmark_toggled(self, line_no: int) -> None:
-        block = self.asm_editor.document().findBlockByNumber(max(0, line_no - 1))
-        if not block.isValid():
-            return
-        addr = extract_asm_line_address(block.text())
-        if addr is None:
-            self.statusBar().showMessage("Закладки ставятся на строки с 0x-адресом инструкции.")
-            return
-        added = self.analysis_db.toggle_bookmark(addr)
-        self._persist_analysis_db()
-        self._sync_asm_bookmarks()
-        self.statusBar().showMessage(f"Закладка {addr} {'добавлена' if added else 'снята'}.")
-
-    def _resolve_symbol_at_asm_cursor(self) -> tuple[str | None, str | None, str]:
-        """Возвращает (kind, key_or_addr, display_name) для текущей строки/слова в ASM."""
-        cursor = self.asm_editor.textCursor()
-        line_text = cursor.block().text()
-        word = self.asm_editor.word_under_cursor()
-        label = extract_asm_label(line_text)
-        addr = extract_asm_line_address(line_text)
-
-        # 1. Проверяем функции (по оригинальному или переименованному имени)
-        for candidate in (word, label):
-            if not candidate:
-                continue
-            for fn in self.analysis_db.functions.values():
-                rinfo = self.analysis_db.resolve_function_name(fn.address_hex)
-                rname = str(rinfo.get("name") or fn.original_name)
-                if candidate in (fn.original_name, rname, fn.address_hex):
-                    return ("function", fn.address_hex, rname)
-            # 2. Проверяем переменные / глобальные символы
-            for sk, sv in self.analysis_db.symbols.items():
-                if sv.kind == "function":
-                    continue
-                rs = self.analysis_db.resolve_symbol(sk)
-                rname = str((rs or {}).get("name") or sv.original_name)
-                if candidate in (sv.original_name, rname, sk):
-                    return ("variable", sk, rname)
-
-        # 3. Функция или переменная по адресу строки
-        if addr is not None:
-            fn = self.analysis_db.functions.get(addr)
-            if fn is not None:
-                rinfo = self.analysis_db.resolve_function_name(addr)
-                return ("function", addr, str(rinfo.get("name") or fn.original_name))
-            return ("address", addr, addr)
-
-        return (None, None, "")
-
-    def _on_asm_overlay_shortcut(self, key: str) -> None:
-        if key == "N":
-            self._asm_rename_at_cursor()
-        elif key == ";":
-            self._asm_edit_comment_at_cursor("eol")
-        elif key == ":":
-            self._asm_edit_comment_at_cursor("pre")
-        elif key == "X":
-            self._asm_show_xrefs_at_cursor()
-        elif key == "P":
-            self._asm_promote_at_cursor()
-
-    def _show_asm_context_menu(self, pos) -> None:
-        menu = QMenu(self)
-        kind, key, disp = self._resolve_symbol_at_asm_cursor()
-        addr = extract_asm_line_address(self.asm_editor.textCursor().block().text())
-
-        act_rename = menu.addAction(f"Переименовать «{disp or '...'}» (N)")
-        act_rename.setEnabled(kind in ("function", "variable"))
-        act_rename.triggered.connect(self._asm_rename_at_cursor)
-
-        act_eol = menu.addAction("Комментарий в конце строки (;)")
-        act_eol.setEnabled(addr is not None)
-        act_eol.triggered.connect(lambda: self._asm_edit_comment_at_cursor("eol"))
-
-        act_pre = menu.addAction("Комментарий перед строкой (:)")
-        act_pre.setEnabled(addr is not None)
-        act_pre.triggered.connect(lambda: self._asm_edit_comment_at_cursor("pre"))
-
-        act_xrefs = menu.addAction("Перекрёстные ссылки Xrefs (X)")
-        act_xrefs.setEnabled(kind is not None or addr is not None)
-        act_xrefs.triggered.connect(self._asm_show_xrefs_at_cursor)
-
-        act_bm = menu.addAction("Поставить / снять закладку (Ctrl+B)")
-        act_bm.setEnabled(addr is not None)
-        act_bm.triggered.connect(lambda: self._on_asm_bookmark_toggled(self.asm_editor.textCursor().blockNumber() + 1))
-
-        act_promote = menu.addAction("Подтвердить имя в слой user (P)")
-        act_promote.setEnabled(kind in ("function", "variable"))
-        act_promote.triggered.connect(self._asm_promote_at_cursor)
-
-        menu.addSeparator()
-        act_cfg = menu.addAction("Показать CFG функции в графе")
-        act_cfg.setEnabled(addr is not None or kind == "function")
-        act_cfg.triggered.connect(self._asm_show_cfg_at_cursor)
-
-        act_decomp = menu.addAction("Декомпилировать в C (Rizin / rz-ghidra)")
-        orig_fw = self.pm.get_original_firmware_path() if self.current_project_dir else None
-        act_decomp.setEnabled(addr is not None and orig_fw is not None and orig_fw.is_file())
-        act_decomp.triggered.connect(self._asm_decompile_at_cursor)
-
-        menu.addSeparator()
-        std_menu = self.asm_editor.createStandardContextMenu()
-        for act in std_menu.actions():
-            menu.addAction(act)
-        menu.exec(self.asm_editor.mapToGlobal(pos))
-        std_menu.deleteLater()
-
-    def _asm_rename_at_cursor(self) -> None:
-        if self.worker is not None and self.worker.isRunning():
-            return
-        kind, key, disp = self._resolve_symbol_at_asm_cursor()
-        if kind not in ("function", "variable") or not key:
-            self.statusBar().showMessage("Поставьте курсор на функцию или переменную (RAM/SRAM).")
-            return
-        new_name, ok = QInputDialog.getText(
-            self,
-            "Переименовать символ",
-            f"Новое имя для «{key}» (слой user):",
-            text=disp,
-        )
-        if not ok or not new_name.strip():
-            return
-        try:
-            if kind == "function":
-                self.analysis_db.set_function_name(key, new_name.strip(), layer="user")
-            else:
-                sym = self.analysis_db.symbols.get(key)
-                if sym is None:
-                    return
-                self.analysis_db.set_variable_name(
-                    sym.original_name,
-                    new_name.strip(),
-                    scope=sym.scope,
-                    kind=sym.kind,
-                    var_type=sym.var_type,
-                    layer="user",
-                )
-        except Exception as exc:
-            QMessageBox.warning(self, "Ошибка переименования", str(exc))
-            return
-        self._persist_analysis_db()
-        self._refresh_analysis_views()
-        self.statusBar().showMessage(f"{key} → {new_name.strip()} [user]")
-
-    def _asm_edit_comment_at_cursor(self, kind: str = "eol") -> None:
-        if self.worker is not None and self.worker.isRunning():
-            return
-        addr = extract_asm_line_address(self.asm_editor.textCursor().block().text())
-        if addr is None:
-            self.statusBar().showMessage("В текущей строке нет 0x-адреса инструкции.")
-            return
-        existing_info = self.analysis_db.resolve_comment(addr, kind=kind)
-        existing = str((existing_info or {}).get("text") or "")
-        title = "Комментарий перед строкой" if kind == "pre" else "Комментарий в конце строки"
-        text, ok = QInputDialog.getText(
-            self,
-            title,
-            f"Адрес {addr} (оставьте пустым, чтобы удалить [user]-комментарий):",
-            text=existing or "",
-        )
-        if not ok:
-            return
-        cleaned = text.strip()
-        if not cleaned:
-            self.analysis_db.delete_comment(addr, kind=kind, layer="user")
-        else:
-            self.analysis_db.set_comment(addr, cleaned, kind=kind, layer="user")
-        self._persist_analysis_db()
-        if not self._overlay_enabled and cleaned:
-            self.chk_overlay.setChecked(True)
-        else:
-            self._refresh_analysis_views()
-        self.statusBar().showMessage(f"Комментарий ({kind}) для {addr} обновлён.")
-
-    def _asm_promote_at_cursor(self) -> None:
-        kind, key, _ = self._resolve_symbol_at_asm_cursor()
-        if kind == "function" and key:
-            self.action_promote_symbol(f"func:{key}")
-        elif kind == "variable" and key:
-            self.action_promote_symbol(key)
-        else:
-            self.statusBar().showMessage("Курсор не на символе из AnalysisDB.")
-
-    def _asm_show_xrefs_at_cursor(self) -> None:
-        kind, key, disp = self._resolve_symbol_at_asm_cursor()
-        target_addr: str | None = None
-        if kind == "function" and key in self.analysis_db.functions:
-            target_addr = self.analysis_db.functions[key].address_hex
-        elif kind == "variable" and key in self.analysis_db.symbols:
-            target_addr = self.analysis_db.symbols[key].address_hex
-        elif kind == "address":
-            target_addr = key
-        else:
-            target_addr = extract_asm_line_address(self.asm_editor.textCursor().block().text())
-        if not target_addr:
-            self.statusBar().showMessage("Не удалось определить адрес для поиска Xrefs.")
-            return
-        xrefs = self.analysis_db.get_xrefs(target_addr)
-        if not xrefs:
-            QMessageBox.information(
-                self,
-                "Xrefs",
-                f"Входящих ссылок на {disp or target_addr} ({target_addr}) не найдено.\n"
-                "(Если автоанализ ещё не запускался — нажмите «Автоанализ (без AI)».)",
-            )
-            return
-        dlg = XrefsDialog(disp or target_addr, target_addr, xrefs, parent=self)
-        dlg.address_selected.connect(self._jump_to_asm_target)
-        dlg.exec()
-
-    def _asm_show_cfg_at_cursor(self) -> None:
-        kind, key, _ = self._resolve_symbol_at_asm_cursor()
-        target = ""
-        if kind == "function" and key in self.analysis_db.functions:
-            target = self.analysis_db.functions[key].address_hex
-        if not target:
-            addr_hex = extract_asm_line_address(self.asm_editor.textCursor().block().text())
-            if addr_hex:
-                addr_int, _ = normalize_address(addr_hex)
-                best = None
-                for fn in self.analysis_db.functions.values():
-                    if fn.address <= addr_int:
-                        if best is None or fn.address > best.address:
-                            best = fn
-                target = best.address_hex if best is not None else addr_hex
-        if not target:
-            self.statusBar().showMessage("Не удалось определить функцию для построения CFG.")
-            return
-        self.graph_widget.set_data(self.analysis_db, self._raw_asm_cache)
-        self.graph_widget.show_function_cfg(target)
-        self.left_tabs.setCurrentWidget(self.graph_widget)
-
     def action_rizin_import(self) -> None:
         orig_fw = self.pm.get_original_firmware_path() if self.current_project_dir else None
         if orig_fw is None or not orig_fw.is_file():
@@ -2185,51 +1766,6 @@ class MainWindow(QMainWindow):
             include_decompile=(ans == QMessageBox.StandardButton.Yes),
             custom_rizin_path=config.get("custom_rizin_path") or None,
         )
-
-    def _asm_decompile_at_cursor(self) -> None:
-        orig_fw = self.pm.get_original_firmware_path() if self.current_project_dir else None
-        if orig_fw is None or not orig_fw.is_file():
-            QMessageBox.warning(self, "Внимание", "Сначала откройте проект с оригинальной прошивкой.")
-            return
-        kind, key, _ = self._resolve_symbol_at_asm_cursor()
-        addr_hex = None
-        if kind == "function" and key in self.analysis_db.functions:
-            addr_hex = self.analysis_db.functions[key].address_hex
-        if not addr_hex:
-            addr_hex = extract_asm_line_address(self.asm_editor.textCursor().block().text())
-        if not addr_hex:
-            self.statusBar().showMessage("Не удалось определить адрес функции для декомпиляции.")
-            return
-        addr_int, _ = normalize_address(addr_hex)
-        self._start_worker(
-            "rizin_decompile",
-            f"Декомпиляция {addr_hex} через Rizin + rz-ghidra...",
-            firmware_path=orig_fw,
-            address=addr_int,
-            mcu_type=self.current_mcu,
-            custom_rizin_path=config.get("custom_rizin_path") or None,
-        )
-
-    def action_export_renamed_asm(self) -> None:
-        raw = self._get_raw_asm()
-        if not raw.strip():
-            QMessageBox.warning(self, "Внимание", "Нет ASM для экспорта.")
-            return
-        rendered = self._render_asm_overlay(raw) if self._overlay_enabled else self.analysis_db.export_renamed_asm(raw)[0]
-        default_dir = str(self.current_project_dir) if self.current_project_dir else ""
-        out_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Экспортировать аннотированный ASM",
-            os.path.join(default_dir, "firmware_annotated.asm") if default_dir else "firmware_annotated.asm",
-            "Assembly (*.asm *.S *.s);;All (*.*)",
-        )
-        if not out_path:
-            return
-        try:
-            Path(out_path).write_text(rendered, encoding="utf-8")
-            self.statusBar().showMessage(f"ASM экспортирован: {out_path}")
-        except Exception as exc:
-            QMessageBox.critical(self, "Ошибка экспорта", str(exc))
 
     def _refresh_cpp_outline(self) -> None:
         items = extract_cpp_outline(self.cpp_editor.toPlainText())
@@ -2295,12 +1831,28 @@ class MainWindow(QMainWindow):
         )
         self.cpp_editor.setPlainText(skeleton)
         self._refresh_cpp_outline()
-        self.statusBar().showMessage("Оффлайн C/C++ скелет сгенерирован из AnalysisDB.")
+        done = "Оффлайн C/C++ скелет сгенерирован из AnalysisDB."
+        self.statusBar().showMessage(done)
+        self._request_pin_list(note=done)
 
     def action_compile_cpp(self):
         code = self.cpp_editor.toPlainText()
         if not code.strip():
             return
+
+        if is_analysis_skeleton_source(code):
+            answer = QMessageBox.warning(
+                self,
+                "Компиляция каркаса анализа",
+                "Этот файл — автоматически созданный каркас: тела функций содержат TODO, "
+                "а точка входа может быть технической заглушкой. Успешная компиляция даст HEX, "
+                "но не восстановленную прошивку и не подтверждение её поведения.\n\n"
+                "Продолжить только для проверки компилятора/каркаса?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
         if not self.current_project_dir:
             QMessageBox.warning(self, "Внимание", "Сначала создайте или откройте проект.")
             return
@@ -2331,6 +1883,160 @@ class MainWindow(QMainWindow):
             f_cpu=self.current_f_cpu,
         )
 
+    def action_show_picsimlab_io(self):
+        """Fetch PICSimLab's declared board/part objects and physical pin listing."""
+        self._start_worker(
+            "picsimlab_io_inventory",
+            "Чтение списка объектов I/O из PICSimLab…",
+        )
+
+    def action_compare_io_picsimlab(self):
+        """Run the same declared I/O scenario against original and reconstructed HEX."""
+        profile = get_mcu_profile(self.current_mcu) or {}
+        if profile.get("architecture") != "avr":
+            QMessageBox.information(self, "PICSimLab I/O", "Сравнение через этот адаптер пока ограничено AVR-профилями.")
+            return
+        if not self.current_project_dir:
+            QMessageBox.warning(self, "PICSimLab I/O", "Сначала откройте проект.")
+            return
+        original_hex = self.pm.get_original_firmware_path()
+        reconstructed_hex, stale_reason = self._reconstructed_build_state()
+        if not original_hex:
+            QMessageBox.warning(self, "PICSimLab I/O", "Нужен исходный HEX проекта.")
+            return
+        if stale_reason is not None:
+            QMessageBox.warning(self, "PICSimLab I/O", stale_reason)
+            return
+
+        from core.emulator.picsimlab_controller import PICSimLabController, PICSimLabError
+        controller = PICSimLabController(timeout=1.0)
+        try:
+            inventory = controller.get_io_inventory()
+        except PICSimLabError as exc:
+            QMessageBox.warning(
+                self, "PICSimLab недоступен",
+                "Сначала запустите PICSimLab и убедитесь, что доступен локальный интерфейс управления.\n\n" + str(exc),
+            )
+            return
+        processor = ""
+        for line in inventory["objects"].splitlines():
+            if line.strip().lower().startswith("processor:"):
+                processor = line.split(":", 1)[1].strip().lower()
+                break
+        if processor and processor != self.current_mcu.lower():
+            QMessageBox.warning(
+                self, "MCU не совпадает",
+                f"PICSimLab сообщает {processor}, а в IDE выбран {self.current_mcu}. "
+                "Выберите правильную плату в PICSimLab; IDE не будет угадывать MCU.",
+            )
+            return
+        options = controller.io_options(inventory)
+        if not options["outputs"]:
+            QMessageBox.warning(self, "PICSimLab I/O", "PICSimLab не сообщил ни одного доступного выходного объекта.")
+            return
+
+        scenario_path = self.current_project_dir / "verification" / "picsimlab_io_tests.json"
+        initial_steps = []
+        if scenario_path.is_file():
+            try:
+                saved = json.loads(scenario_path.read_text(encoding="utf-8"))
+                initial_steps = saved.get("steps", []) if isinstance(saved, dict) else []
+                if not isinstance(initial_steps, list):
+                    raise ValueError("Поле steps должно быть списком.")
+            except Exception as exc:
+                QMessageBox.warning(self, "Сценарий I/O", f"Не удалось прочитать сохранённый сценарий: {exc}")
+                return
+
+        dialog = PICSimLabScenarioDialog(
+            options["inputs"], options["outputs"], initial_steps=initial_steps, parent=self
+        )
+        if dialog.exec() != 1:
+            return
+        try:
+            steps = dialog.get_steps()
+            scenario_path.parent.mkdir(parents=True, exist_ok=True)
+            scenario_path.write_text(
+                json.dumps({"steps": steps}, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Сценарий I/O", str(exc))
+            return
+
+        executable = str(config.get("custom_picsimlab_path", "") or "").strip()
+        if not executable or not Path(executable).is_file():
+            executable, _ = QFileDialog.getOpenFileName(
+                self, "Выберите PICSimLab", "", "PICSimLab executable (PICSimLab.exe picsimlab.exe);;All files (*.*)"
+            )
+            if not executable:
+                return
+            config.update({"custom_picsimlab_path": executable})
+
+        self._start_worker(
+            "picsimlab_compare_io",
+            "Сравнение I/O в PICSimLab: исходный и восстановленный HEX…",
+            executable=executable,
+            original_hex=original_hex,
+            reconstructed_hex=reconstructed_hex,
+            mcu_type=self.current_mcu,
+            steps=steps,
+        )
+
+    def action_run_picsimlab(self):
+        """Load a selected firmware in the user's external PICSimLab workspace."""
+        profile = get_mcu_profile(self.current_mcu) or {}
+        if profile.get("architecture") != "avr":
+            QMessageBox.information(self, "PICSimLab", "Запуск через этот адаптер пока ограничен AVR-профилями.")
+            return
+
+        default_hex = ""
+        rec_hex, stale_reason = None, None
+        if self.current_project_dir:
+            rec_hex, stale_reason = self._reconstructed_build_state()
+            if stale_reason is None:
+                default_hex = str(rec_hex)
+            else:
+                original = self.pm.get_original_firmware_path()
+                if original:
+                    default_hex = str(original)
+        firmware_path, _ = QFileDialog.getOpenFileName(
+            self, "Выберите HEX для PICSimLab", default_hex,
+            "Firmware (*.hex *.ihx *.bin);;All files (*.*)",
+        )
+        if not firmware_path:
+            return
+        if stale_reason is not None and Path(firmware_path).resolve() == rec_hex.resolve():
+            answer = QMessageBox.question(
+                self, "PICSimLab", f"{stale_reason}\n\nВсё равно запустить этот HEX?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+
+        executable = str(config.get("custom_picsimlab_path", "") or "").strip()
+        if not executable or not Path(executable).is_file():
+            executable, _ = QFileDialog.getOpenFileName(
+                self, "Выберите PICSimLab", "", "PICSimLab executable (PICSimLab.exe picsimlab.exe);;All files (*.*)"
+            )
+            if not executable:
+                return
+            config.update({"custom_picsimlab_path": executable})
+
+        self._start_worker(
+            "picsimlab_run",
+            "Подключение к PICSimLab, загрузка HEX и запуск…",
+            executable=executable,
+            firmware_path=firmware_path,
+            mcu_type=self.current_mcu,
+        )
+
+    def _reconstructed_build_state(self) -> tuple[Path, str | None]:
+        """Путь к reconstructed.hex и причина, по которой он не соответствует коду C++."""
+        hex_path = self.current_project_dir / "reconstructed_src" / "reconstructed.hex"
+        source = self.cpp_editor.toPlainText()
+        return hex_path, stale_build_reason(hex_path, source if source.strip() else None)
+
     def action_verify_io(self):
         if not self.current_project_dir:
             QMessageBox.warning(self, "Внимание", "Сначала создайте или откройте проект.")
@@ -2341,9 +2047,9 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Внимание", "В проекте не найден оригинал прошивки.")
             return
 
-        rec_hex = self.current_project_dir / "reconstructed_src" / "reconstructed.hex"
-        if not rec_hex.is_file():
-            QMessageBox.warning(self, "Внимание", "Сначала скомпилируйте C++ код.")
+        rec_hex, stale_reason = self._reconstructed_build_state()
+        if stale_reason is not None:
+            QMessageBox.warning(self, "Внимание", stale_reason)
             return
 
         self._start_worker(
@@ -2353,383 +2059,8 @@ class MainWindow(QMainWindow):
             orig_hex=orig_fw,
             rec_hex=rec_hex,
             mcu_type=self.current_mcu,
+            f_cpu=self.current_f_cpu,
         )
-
-    def _on_worker_finished(self, data: dict):
-        w_type = data.get("type")
-        res = data.get("result") or {}
-
-        if w_type in ("disasm_verify", "reasm_verify"):
-            disasm = res.get("disassembly")
-            if isinstance(disasm, dict) and "asm_text" in disasm:
-                self.disasm_meta = disasm
-                prof = get_mcu_profile(self.current_mcu) or {}
-                self.analysis_db.sync_from_disassembly(
-                    disasm,
-                    mcu_type=self.current_mcu,
-                    architecture=str(prof.get("architecture", "unknown")),
-                )
-                self._persist_analysis_db()
-                self._set_raw_asm(disasm["asm_text"])
-                self._refresh_analysis_views()
-
-            if res.get("success") and res.get("read_only"):
-                bname = str(data.get("backend_name") or self.backend.backend_id)
-                note = str(res.get("note", ""))
-                self.ai_dock.set_v1_read_only(bname, note)
-                self._auto_commit(f"Disassemble firmware ({bname})")
-                self.statusBar().showMessage(note or f"Дизассемблирование завершено ({bname}, read-only).")
-            elif res.get("success") and res.get("verification"):
-                v = res["verification"]
-                is_exact = bool(v["is_exact_match"])
-                self.ai_dock.set_v1_status(
-                    is_exact, v["match_percent_bits"], v["sha256_original"]
-                )
-                try:
-                    self.pm.update_verification_status(asm_bit_exact=is_exact)
-                except Exception:
-                    pass
-                commit_label = "Disassemble & verify ASM" if w_type == "disasm_verify" else "Reassemble & verify ASM"
-                self._auto_commit(f"{commit_label} ({v['match_percent_bits']:.2f}%)")
-                if is_exact:
-                    self.statusBar().showMessage(tr("msg_v1_ok"))
-                else:
-                    self.statusBar().showMessage(
-                        f"{tr('msg_v1_fail')} ({v['match_percent_bits']:.2f}%)"
-                    )
-            else:
-                self.statusBar().showMessage("Ошибка дизассемблирования / сборки.")
-                QMessageBox.critical(self, "Ошибка", str(res.get("error", "Неизвестная ошибка.")))
-
-        elif w_type == "agent_run":
-            run_res = res.get("run")
-            if run_res is None:
-                return
-            self.ai_dock.append_agent_log(run_res.format_trace())
-            review_mode = bool(res.get("review", False))
-            if run_res.success:
-                self.agent_history = list(run_res.updated_history or [])
-
-            if run_res.success and not run_res.read_only and res.get("db_dict"):
-                proposed = list(run_res.proposed_changes or [])
-                if review_mode and proposed:
-                    dlg = AgentReviewDialog(proposed, self)
-                    if dlg.exec():
-                        selected = dlg.selected_changes()
-                        target_layer = "user" if dlg.promote_to_user() else "ai"
-                        goal_short = str(res.get("goal") or "")[:50]
-                        applied_info = apply_proposed_changes(
-                            self.analysis_db,
-                            selected,
-                            target_layer=target_layer,
-                            label=f"AI Agent (reviewed): {goal_short}",
-                        )
-                        self._persist_analysis_db()
-                        self._refresh_analysis_views()
-                        self._auto_commit(f"AI Agent: {applied_info['applied']} changes ({target_layer})")
-                        self.ai_dock.append_agent_log(
-                            f"[Ревью] Применено {applied_info['applied']} из {len(proposed)} правок (слой {target_layer})."
-                        )
-                        self.statusBar().showMessage(
-                            f"Применено {applied_info['applied']} правок агента после ревью."
-                        )
-                    else:
-                        self.ai_dock.append_agent_log("[Ревью] Все предложенные правки отклонены.")
-                        self.statusBar().showMessage("Правки AI-агента отклонены пользователем.")
-                else:
-                    self.analysis_db = AnalysisDB.from_dict(res["db_dict"])
-                    self._persist_analysis_db()
-                    self._refresh_analysis_views()
-                    if run_res.changes_count > 0:
-                        self._auto_commit(f"AI Agent: {run_res.changes_count} changes")
-                    self.statusBar().showMessage(
-                        f"Агент завершил работу: шагов {run_res.steps_used}, "
-                        f"изменений {run_res.changes_count} (перекрыто: {run_res.shadowed_count})."
-                    )
-            elif run_res.success:
-                self.statusBar().showMessage(f"Агент завершил анализ (шагов: {run_res.steps_used}).")
-            elif run_res.cancelled:
-                self.statusBar().showMessage("Запуск агента отменён; изменения откачены.")
-            else:
-                self.statusBar().showMessage(f"Ошибка агента: {run_res.error}")
-                QMessageBox.warning(self, "Ошибка AI-агента", run_res.error)
-
-        elif w_type == "compile_cpp":
-            if res.get("success"):
-                self._auto_commit("Compile reconstructed C++ OK")
-                self.statusBar().showMessage("C++ успешно скомпилирован!")
-                QMessageBox.information(self, "Build OK", "Реконструированный C++ успешно собран в .HEX!")
-            else:
-                self.statusBar().showMessage("Ошибка компиляции C++.")
-                QMessageBox.critical(self, "Build Error", f"Ошибка компиляции:\n{res.get('error')}")
-
-        elif w_type == "dump_mcu":
-            tmp_path = Path(res["temp_output"]) if res.get("temp_output") else None
-            tmp_eeprom = Path(res["temp_eeprom"]) if res.get("temp_eeprom") else None
-            dump_res = res.get("dump") or {}
-            sec_res = res.get("security")
-            eeprom_res = res.get("eeprom")
-            touch_warnings = list(res.get("touch_warnings") or [])
-            try:
-                if dump_res.get("success") and tmp_path and tmp_path.is_file():
-                    saved_path, sha256 = self.pm.save_original_firmware(tmp_path)
-                    self.current_mcu = str(res.get("mcu_type", self.current_mcu))
-                    self._set_mcu_selector(self.current_mcu)
-                    if res.get("board_id"):
-                        bid = str(res["board_id"])
-                        self.current_board_id = None if bid == "custom_avr" else bid
-                    if res.get("f_cpu"):
-                        self.current_f_cpu = int(res["f_cpu"])
-                    else:
-                        prof = get_mcu_profile(self.current_mcu) or {}
-                        self.current_f_cpu = int(prof.get("f_cpu", self.current_f_cpu))
-                    try:
-                        self.pm.update_board_settings(
-                            mcu_type=self.current_mcu,
-                            board_id=self.current_board_id,
-                            f_cpu=self.current_f_cpu,
-                        )
-                    except Exception:
-                        pass
-                    self._update_backend_status_label()
-                    self.analysis_db.firmware_sha256 = sha256
-                    self._persist_analysis_db()
-                    self.disasm_meta = None
-                    self._reload_binary_inspector()
-                    lines = [f"{tr('msg_backup_ok')}\n{sha256}", f"Файл: {saved_path.name}"]
-                    if isinstance(sec_res, dict) and sec_res.get("success"):
-                        sinfo = sec_res.get("security_info") or {}
-                        lines.append(f"Lock-биты: {sinfo.get('raw_value')} — {sinfo.get('description')}")
-                        fuses = sec_res.get("fuses") or {}
-                        if fuses:
-                            fuse_str = ", ".join(f"{k}={v}" for k, v in fuses.items())
-                            lines.append(f"Fuse-биты: {fuse_str}")
-                        for w in sec_res.get("warnings") or []:
-                            lines.append(f"⚠ {w}")
-                    elif isinstance(sec_res, dict) and sec_res.get("error"):
-                        lines.append(f"⚠ Lock/Fuse: {sec_res['error']}")
-                    if isinstance(eeprom_res, dict):
-                        if eeprom_res.get("success") and tmp_eeprom and tmp_eeprom.is_file():
-                            ee_saved, ee_sha = self.pm.save_eeprom_dump(tmp_eeprom)
-                            ee_note = "пуста (всё 0xFF)" if eeprom_res.get("is_all_ff") else f"занято {eeprom_res.get('used_bytes')} / {eeprom_res.get('total_bytes')} Б"
-                            lines.append(f"EEPROM: сохранена в {ee_saved.name} ({ee_note}), SHA-256: {ee_sha[:16]}...")
-                        elif eeprom_res.get("error"):
-                            lines.append(f"⚠ EEPROM: {eeprom_res['error']}")
-                    for w in touch_warnings + list(dump_res.get("warnings") or []):
-                        lines.append(f"⚠ {w}")
-                    self.statusBar().showMessage(f"Дамп считан и заблокирован: {saved_path.name}")
-                    QMessageBox.information(self, "Dump OK", "\n\n".join(lines))
-                else:
-                    err = str(dump_res.get("error", "Не удалось считать Flash."))
-                    if isinstance(sec_res, dict) and sec_res.get("success"):
-                        sinfo = sec_res.get("security_info") or {}
-                        if sinfo.get("is_read_protected"):
-                            err += f"\n\nLock-биты: {sinfo.get('description')}"
-                        for w in sec_res.get("warnings") or []:
-                            err += f"\n⚠ {w}"
-                    for w in touch_warnings:
-                        err += f"\n⚠ {w}"
-                    self.statusBar().showMessage("Ошибка чтения прошивки с платы.")
-                    QMessageBox.critical(self, "Ошибка чтения МК", err)
-            except Exception as exc:
-                QMessageBox.critical(self, "Ошибка сохранения дампа", str(exc))
-            finally:
-                for tp in (tmp_path, tmp_eeprom):
-                    if tp is not None:
-                        try:
-                            tp.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-
-        elif w_type == "flash_mcu":
-            f_res = res.get("flash") or {}
-            fname = str(res.get("firmware_name") or "firmware")
-            mcu = str(res.get("mcu_type") or self.current_mcu)
-            if f_res.get("success"):
-                ver_txt = "и верифицирована" if f_res.get("verified") else "(без верификации)"
-                lines = [
-                    f"Прошивка «{fname}» успешно записана {ver_txt} в {mcu}!",
-                    f"Записано байт: {f_res.get('bytes_written', 0)} · порт: {f_res.get('resolved_port')}",
-                ]
-                for w in f_res.get("warnings") or []:
-                    lines.append(f"⚠ {w}")
-                self.statusBar().showMessage(f"Прошивка {fname} записана в {mcu}.")
-                QMessageBox.information(self, "Flash OK", "\n\n".join(lines))
-            else:
-                self.statusBar().showMessage("Ошибка записи прошивки во Flash.")
-                QMessageBox.critical(self, "Ошибка прошивки МК", str(f_res.get("error", "Неизвестная ошибка.")))
-
-        elif w_type == "ai_reconstruct":
-            annotated = res.get("annotated_functions") or []
-            if annotated and self.current_project_dir:
-                try:
-                    self.pm.save_ai_annotations(annotated)
-                except Exception:
-                    pass
-                try:
-                    self.analysis_db.import_orchestrator_annotations(annotated)
-                    self._persist_analysis_db()
-                    self._refresh_analysis_views()
-                except Exception:
-                    pass
-
-            all_bugs = []
-            for f in annotated:
-                analysis = f.get("analysis", {})
-                if isinstance(analysis, dict):
-                    all_bugs.extend(analysis.get("vulnerabilities_and_bugs") or [])
-            if all_bugs:
-                self.ai_dock.set_bugs(all_bugs)
-
-            cpp_res = res.get("reconstructed_cpp") or {}
-            notes_parts = []
-            if isinstance(cpp_res, dict) and cpp_res.get("reconstruction_notes"):
-                notes_parts.append(str(cpp_res["reconstruction_notes"]))
-            summary_txt = res.get("annotations_summary") or ""
-            if summary_txt:
-                notes_parts.append("=== Аннотации функций и переменных ===\n" + summary_txt)
-            if notes_parts:
-                self.ai_dock.set_notes("\n\n".join(notes_parts))
-
-            if res.get("success"):
-                c_code = cpp_res.get("c_code", "") if isinstance(cpp_res, dict) else ""
-                if c_code:
-                    self.cpp_editor.setPlainText(c_code)
-                    if self.current_project_dir:
-                        try:
-                            self.pm.save_reconstructed_cpp(c_code)
-                        except Exception:
-                            pass
-                self._auto_commit("AI C++ reconstruction")
-                self.statusBar().showMessage("AI Реконструкция завершена!")
-            else:
-                err = str(res.get("error", "Ошибка AI-реконструкции."))
-                self.statusBar().showMessage(f"Ошибка AI: {err}")
-                QMessageBox.warning(self, "Ошибка AI-реконструкции", err)
-
-        elif w_type == "static_analyze":
-            report = res.get("report")
-            db_dict = res.get("db_dict")
-            if isinstance(db_dict, dict):
-                self.analysis_db = AnalysisDB.from_dict(db_dict)
-                self._persist_analysis_db()
-            if not self.chk_overlay.isChecked():
-                self.chk_overlay.blockSignals(True)
-                self.chk_overlay.setChecked(True)
-                self.chk_overlay.blockSignals(False)
-                self._raw_asm_cache = self.asm_editor.toPlainText()
-                self._overlay_enabled = True
-                self.asm_editor.setReadOnly(True)
-                self.cmb_verbosity.setEnabled(True)
-                self.chk_substitute.setEnabled(True)
-                self.chk_hide_auto.setEnabled(True)
-            self._refresh_analysis_views()
-            if report is not None:
-                self.ai_dock.set_notes(report.format_summary())
-                self.ai_dock.tabs.setCurrentIndex(0)
-                if report.cancelled:
-                    self.statusBar().showMessage("Статический автоанализ отменён пользователем.")
-                else:
-                    extras = []
-                    if report.signatures_matched:
-                        extras.append(f"сиг={report.signatures_matched}")
-                    if report.prototypes_inferred:
-                        extras.append(f"прото={report.prototypes_inferred}")
-                    if report.switches_found:
-                        extras.append(f"switch={report.switches_found}")
-                    if report.structs_found:
-                        extras.append(f"struct={report.structs_found}")
-                    if report.progmem_tables_found:
-                        extras.append(f"PROGMEM={report.progmem_tables_found}")
-                    extra_s = f", {', '.join(extras)}" if extras else ""
-                    self.statusBar().showMessage(
-                        f"Автоанализ завершён за {report.elapsed_s:.2f} с: "
-                        f"SFR={report.sfr_hits}, ф-ций={report.functions_renamed}"
-                        f"{extra_s}, Xrefs={report.xrefs_total}, находок={report.findings_added}."
-                    )
-                    self._auto_commit("Static auto-analysis [auto]")
-
-        elif w_type == "check_syntax":
-            if res.get("success"):
-                warns = [d for d in (res.get("diagnostics") or []) if d.get("severity") == "warning"]
-                extra = f" (предупреждений: {len(warns)})" if warns else ""
-                self.statusBar().showMessage(f"✓ Синтаксис C++ корректен{extra}.")
-                if warns:
-                    msg = "\n".join(f"Строка {d['line']}: {d['message']}" for d in warns[:20])
-                    QMessageBox.information(self, "Проверка синтаксиса OK", f"Ошибок нет.{extra}\n\n{msg}")
-            else:
-                diags = res.get("diagnostics") or []
-                first_err = next((d for d in diags if d.get("severity") == "error" and d.get("line", 0) > 0), None)
-                if first_err:
-                    self.cpp_editor.goto_line(int(first_err["line"]))
-                err_txt = str(res.get("error") or "Ошибки синтаксиса")
-                self.statusBar().showMessage("✗ Найдены ошибки синтаксиса C++.")
-                QMessageBox.warning(self, "Ошибки синтаксиса C++", err_txt[:3000])
-
-        elif w_type == "rizin_import":
-            if res.get("success"):
-                rep = apply_rizin_analysis(self.analysis_db, res, layer="imported")
-                self._refresh_analysis_views()
-                self._persist_analysis_db()
-                if data.get("include_decompile"):
-                    bundle = build_decompiled_bundle(res, db=self.analysis_db)
-                    if bundle.strip():
-                        existing = self.cpp_editor.toPlainText()
-                        if not existing.strip():
-                            self.cpp_editor.setPlainText(bundle)
-                        else:
-                            self.cpp_editor.setPlainText(existing.rstrip() + "\n\n" + bundle)
-                        self._refresh_cpp_outline()
-                self.statusBar().showMessage(
-                    f"Rizin импортирован: ф-ций {rep.functions_registered}, имён {rep.functions_renamed}, "
-                    f"переменных {rep.vars_added}, xrefs {rep.xrefs_added}."
-                )
-                QMessageBox.information(self, "Импорт анализа Rizin", rep.format_summary())
-            else:
-                QMessageBox.warning(self, "Rizin", str(res.get("error") or "Ошибка анализа Rizin."))
-
-        elif w_type == "rizin_decompile":
-            if res.get("success"):
-                code = str(res.get("code") or "").strip()
-                if code:
-                    header = f"\n// === Декомпиляция Rizin + rz-ghidra @ {res.get('address_hex')} ===\n"
-                    existing = self.cpp_editor.toPlainText()
-                    self.cpp_editor.setPlainText((existing.rstrip() + "\n" + header + code + "\n") if existing.strip() else (header + code + "\n"))
-                    self._refresh_cpp_outline()
-                    self.statusBar().showMessage(f"Декомпиляция {res.get('address_hex')} добавлена в редактор C++.")
-                else:
-                    QMessageBox.information(self, "Декомпиляция", "rz-ghidra вернул пустой результат.")
-            else:
-                QMessageBox.warning(self, "Rizin / rz-ghidra", str(res.get("error") or "Ошибка декомпиляции."))
-
-        elif w_type == "verify_io":
-            is_match = bool(res.get("is_io_match", False))
-            match_pct = float(res.get("match_percent", 0.0))
-            is_mock = bool(res.get("is_mock", False))
-            inconclusive = bool(res.get("inconclusive", False))
-            reason = str(res.get("reason", ""))
-
-            self.ai_dock.set_v2_status(
-                is_match,
-                match_pct,
-                is_mock=is_mock,
-                inconclusive=inconclusive,
-                reason=reason,
-            )
-            try:
-                self.pm.update_verification_status(io_behavioral=is_match)
-            except Exception:
-                pass
-
-            if is_mock:
-                self.statusBar().showMessage(tr("msg_v2_unavailable"))
-                QMessageBox.warning(self, "Эмулятор недоступен", reason or tr("msg_v2_unavailable"))
-            elif is_match:
-                self.statusBar().showMessage(tr("msg_v2_ok"))
-            else:
-                self.statusBar().showMessage(
-                    f"I/O Верификация: {match_pct:.1f}% ({reason or 'есть расхождения'})."
-                )
 
     def _toggle_terminal_dock(self):
         if self.dock_terminal.isVisible():
@@ -2745,10 +2076,6 @@ class MainWindow(QMainWindow):
             self.dock_ai.show()
             self.dock_ai.raise_()
 
-    def _on_worker_error(self, err_msg: str):
-        self.statusBar().showMessage(f"Ошибка: {err_msg}")
-        QMessageBox.critical(self, "Ошибка исполнения", err_msg)
-
     def closeEvent(self, event):
         """Останавливает фоновые потоки и закрывает COM-порт до уничтожения окна."""
         try:
@@ -2761,6 +2088,7 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+        self._pending_pin_list = None
         if self.worker is not None and self.worker.isRunning():
             self.worker.request_cancel()
             if not self.worker.wait(2000):

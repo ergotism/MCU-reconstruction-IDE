@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 import struct
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from core.analysis.analysis_db import normalize_address
 from core.analysis.dataflow import (
@@ -24,7 +24,6 @@ from core.analysis.dataflow import (
     analyze_function_dataflow,
     get_pair_const,
     infer_function_signature,
-    is_cond_branch,
     parse_disp_operand,
     parse_imm,
     parse_reg,
@@ -53,14 +52,6 @@ def _label_addr_ints(ctx: AnalysisContext) -> Dict[str, int]:
         except ValueError:
             pass
     return out
-
-
-def _is_special_func(name: str) -> bool:
-    return (
-        name == "reset_handler"
-        or name == "main"
-        or name.startswith(("ISR_", "__vector_", "__do_", "__ctors", "__dtors", "__bad_interrupt", "__tablejump"))
-    )
 
 
 def _fmt_const_arg(val: int, width: int, string_by_addr: Dict[int, str]) -> str:
@@ -325,8 +316,6 @@ class DataFlowAndAbiPass(AnalysisPass):
                 r2 = parse_reg(insns[i + 2].operands[0])
                 tgt = resolve_branch_target(insns[i + 3], lbl_ints)
                 if r0 is not None and r1 is not None and r2 is not None and tgt == ins.addr and i > 0:
-                    # Берём значения из состояния перед циклом (i-1 или i если нет другого входа)
-                    pre = df.regs_before[max(0, i - 1)]
                     # После `ldi` перед циклом значения видны напрямую в предшественниках
                     vals = self._lookup_loop_init_regs(insns, i, (r0, r1, r2))
                     if vals is not None:
@@ -336,7 +325,6 @@ class DataFlowAndAbiPass(AnalysisPass):
                             txt = f"_delay_ms: {cnt} итер. ≈ {ms:.1f} мс" if ms >= 1.0 else f"_delay_us: {cnt} итер. ≈ {ms * 1000:.0f} мкс"
                             ctx.add_comment(ins.addr_hex, txt, kind="eol", verbosity="compact")
                             ctx.func_df_delay_ms.setdefault(fn_addr, ms)
-                    _ = pre
                 continue
 
             # Паттерн `sbiw r24, 1; brne .-4` внутри внешнего `dec r18; brne ...`
@@ -390,7 +378,6 @@ class DataFlowAndAbiPass(AnalysisPass):
         hw = ctx.hw_defs
         addr_to_idx = {ins.addr: i for i, ins in enumerate(insns)}
         reported_loops: Set[str] = set()
-        n = len(insns)
 
         for i, ins in enumerate(insns):
             if ins.mnemonic not in ("rjmp", "jmp", "brne", "breq"):
@@ -515,7 +502,6 @@ class StructuresAndTablesPass(AnalysisPass):
         lbl_ints: Dict[str, int],
         raw_byte_map: Dict[int, int],
     ) -> None:
-        n = len(insns)
         for i, ins in enumerate(insns):
             is_tablejump = ins.mnemonic in ("ijmp", "eijmp")
             if not is_tablejump and ins.mnemonic in ("rcall", "call", "jmp", "rjmp") and ins.operands:

@@ -42,6 +42,12 @@ class ExecutionResult:
     engine: str = "simavr"
     is_mock: bool = False
     timed_out: bool = False
+    # Stock simavr CLI wrapper currently does not drive UART/GPIO inputs or collect
+    # GPIO output traces. Keep these capabilities explicit so empty outputs cannot
+    # be mistaken for equivalent behavior.
+    unsupported_inputs: List[str] = field(default_factory=list)
+    gpio_output_observed: bool = False
+    cycles_observed: bool = False
 
 
 @dataclass
@@ -88,7 +94,11 @@ class EmulatorEngine:
             return self.profile
         return str(getattr(self.profile, "gcc_mcu", None) or getattr(self.profile, "mcu", None) or "atmega328p")
 
-    def _get_f_cpu(self) -> str:
+    def _get_f_cpu(self, mcu_type: Optional[str] = None, f_cpu: Optional[int] = None) -> str:
+        if f_cpu:
+            return str(int(f_cpu))
+        if mcu_type and MCU_PROFILES.get(mcu_type, {}).get("f_cpu"):
+            return str(MCU_PROFILES[mcu_type]["f_cpu"])
         if isinstance(self.profile, dict):
             return str(self.profile.get("f_cpu") or self.profile.get("clock_hz") or 16000000)
         return str(getattr(self.profile, "f_cpu", None) or getattr(self.profile, "clock_hz", None) or 16000000)
@@ -98,6 +108,7 @@ class EmulatorEngine:
         firmware_path: Union[str, Path],
         stimulus: Optional[StimulusSequence] = None,
         mcu_type: Optional[str] = None,
+        f_cpu: Optional[int] = None,
     ) -> ExecutionResult:
         """Запускает прошивку в эмуляторе с заданными входными стимулами."""
         if stimulus is None:
@@ -113,7 +124,7 @@ class EmulatorEngine:
 
         simavr_path = self._get_simavr_path()
         if simavr_path is not None:
-            return self._run_simavr(simavr_path, fw_path, stimulus, mcu_type=mcu_type)
+            return self._run_simavr(simavr_path, fw_path, stimulus, mcu_type=mcu_type, f_cpu=f_cpu)
 
         return self._run_unavailable(fw_path)
 
@@ -123,20 +134,24 @@ class EmulatorEngine:
         firmware_path: Path,
         stimulus: StimulusSequence,
         mcu_type: Optional[str] = None,
+        f_cpu: Optional[int] = None,
     ) -> ExecutionResult:
         """Запуск через внешний simavr."""
         cmd = [
             str(simavr_path),
             "-m", self._get_gcc_mcu(mcu_type),
-            "-f", self._get_f_cpu(),
+            "-f", self._get_f_cpu(mcu_type, f_cpu),
             str(firmware_path),
         ]
 
-        stdin_data = b"".join(stimulus.uart_inputs) if stimulus.uart_inputs else None
+        unsupported_inputs: List[str] = []
+        if stimulus.uart_inputs:
+            unsupported_inputs.append("UART RX input is not driven by this simavr CLI wrapper.")
+        if stimulus.gpio_steps:
+            unsupported_inputs.append("GPIO input steps are not driven by this simavr CLI wrapper.")
         try:
             proc = subprocess.run(
                 cmd,
-                input=stdin_data,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 creationflags=_win_creation_flags(),
@@ -146,11 +161,14 @@ class EmulatorEngine:
                 success=(proc.returncode == 0),
                 uart_output=proc.stdout or b"",
                 raw_logs=(proc.stderr or b"").decode("utf-8", errors="replace"),
-                cycles_executed=stimulus.timeout_cycles,
+                cycles_executed=0,
                 exit_code=proc.returncode,
                 engine="simavr",
                 is_mock=False,
                 timed_out=False,
+                unsupported_inputs=unsupported_inputs,
+                gpio_output_observed=False,
+                cycles_observed=False,
                 error_message="" if proc.returncode == 0 else f"simavr завершился с кодом {proc.returncode}",
             )
         except subprocess.TimeoutExpired as exc:
@@ -161,10 +179,13 @@ class EmulatorEngine:
                 success=True,
                 uart_output=raw_out,
                 raw_logs=raw_err.decode("utf-8", errors="replace"),
-                cycles_executed=stimulus.timeout_cycles,
+                cycles_executed=0,
                 engine="simavr",
                 is_mock=False,
                 timed_out=True,
+                unsupported_inputs=unsupported_inputs,
+                gpio_output_observed=False,
+                cycles_observed=False,
                 error_message="Таймаут эмуляции simavr (типично для бесконечного цикла).",
             )
         except Exception as e:
@@ -250,7 +271,10 @@ class EmulatorEngine:
                 "uart_output": res.uart_output,
                 "gpio_trace": res.gpio_trace,
                 "cycles_executed": res.cycles_executed,
+                "cycles_observed": res.cycles_observed,
                 "timed_out": res.timed_out,
+                "unsupported_inputs": list(res.unsupported_inputs),
+                "gpio_output_observed": res.gpio_output_observed,
                 "error": res.error_message,
             })
 

@@ -81,7 +81,7 @@ class StringsWidget(QWidget):
 
         bar2.addStretch()
         self.count_label = QLabel("Строк: 0")
-        self.count_label.setStyleSheet("color: #9e9e9e; font-size: 11px;")
+        self.count_label.setObjectName("stringsCountLabel")
         bar2.addWidget(self.count_label)
         layout.addLayout(bar2)
 
@@ -106,7 +106,7 @@ class StringsWidget(QWidget):
         layout.addWidget(self.tree, stretch=1)
 
         hint = QLabel("Двойной клик по строке откроет её адрес во вкладке Hex & Энтропия.")
-        hint.setStyleSheet("color: #888; font-size: 11px;")
+        hint.setObjectName("stringsHintLabel")
         hint.setWordWrap(True)
         hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout.addWidget(hint)

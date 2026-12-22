@@ -16,6 +16,7 @@ from core.analysis.analysis_db import (
     normalize_address,
 )
 from core.analysis.avr_hardware_defs import HardwareDefs, RegisterInfo, get_hardware_defs
+from core.analysis.asm_reachability import AsmReachabilityReport, analyze_asm_reachability
 from core.analysis.binary_inspector import (
     BinaryInspector,
     EntropyBlock,
@@ -104,6 +105,7 @@ __all__ = [
     "AnalysisCancelled",
     "AnalysisContext",
     "AnalysisDB",
+    "AsmReachabilityReport",
     "AnalysisPass",
     "AnnotationLayer",
     "BinaryDiffReport",
@@ -145,6 +147,7 @@ __all__ = [
     "StructuresAndTablesPass",
     "SymbolAnnotation",
     "SymbolImportReport",
+    "analyze_asm_reachability",
     "analyze_function_dataflow",
     "apply_imported_symbols",
     "apply_rizin_analysis",

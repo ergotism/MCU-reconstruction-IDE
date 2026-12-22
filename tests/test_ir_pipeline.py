@@ -1,0 +1,193 @@
+"""IR-модель, ASM/IR-скелеты и генерация C++ из IR.
+
+Фикстура ``ir_timer_table.asm`` — дизассемблер приложения на сборке
+``ir_timer_table.cpp``; тесты генератора не требуют установленного avr-gcc.
+"""
+import os
+import re
+import subprocess
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from intelhex import IntelHex
+
+from core.analysis.asm_reachability import analyze_asm_reachability
+from core.analysis.code_tools import extract_cpp_outline
+from core.analysis.ir_cpp_emitter import emit_cpp
+from core.analysis.ir_listing import render_asm_skeleton, render_ir_listing
+from core.analysis.ir_program import build_ir_program
+from core.cpp_compiler import CppCompiler, stale_build_reason
+from core.toolchain_finder import ToolchainPaths
+
+FIXTURE = Path(__file__).parent / "fixtures" / "ir_timer_table.asm"
+RESET, ISR, PICK, MAIN = 0x006C, 0x0094, 0x00B6, 0x00C4
+
+
+def _asm(*replacements: tuple[str, str]) -> str:
+    text = FIXTURE.read_text(encoding="utf-8")
+    for old, new in replacements:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    return text
+
+
+def _program(raw_asm: str | None = None, **kwargs):
+    return build_ir_program(raw_asm or _asm(), mcu_type="atmega328p", f_cpu=16_000_000, **kwargs)
+
+
+def test_ir_program_follows_vectors_and_calls_only():
+    program = _program()
+    assert not program.problems
+    assert program.reset_address == RESET
+    # пустые векторы ведут на __bad_interrupt и обработчиками не считаются
+    assert [(v.name, v.handler) for v in program.vectors] == [("TIMER2_COMPA", ISR)]
+    assert set(program.functions) == {RESET, ISR, PICK, MAIN}
+    assert program.functions[PICK].callers == {MAIN}
+    assert program.functions[ISR].is_isr
+    assert 0x0068 not in program.records  # таблица PROGMEM — не код
+
+
+def test_ir_function_names_are_identifiers_and_unique():
+    program = _program(function_names={MAIN: "pick", PICK: "pick"})
+    assert program.functions[MAIN].name == "pick"
+    assert program.functions[PICK].name == "pick_00b6"
+    assert _program(function_names={PICK: "не имя"}).functions[PICK].name == "sub_00b6"
+
+
+def test_cpp_keeps_interrupt_table_and_loops():
+    result = emit_cpp(_program())
+    assert result.ok and not result.unsupported and not result.problems
+    code = result.code
+    assert "ISR(__vector_7)" in code
+    assert "pgm_read_byte" in code and "0x01, 0x02, 0x04, 0x08" in code
+    # прерывание сохраняет всё, что трогает: регистры не volatile, циклы синхронизируются
+    assert "static uint8_t r[32];" in code
+    assert "loop_sync();" in code
+
+
+@pytest.mark.parametrize("replacements", [
+    # регистр r24 не сохраняется
+    (("push r24  ; 0x009E: 8f 93", "nop  ; 0x009E: 00 00"), ("pop r24  ; 0x00AA: 8f 91", "nop  ; 0x00AA: 00 00")),
+    # флаги меняются, а SREG не восстанавливается
+    (("out 0x3f, r0  ; 0x00AE: 0f be", "nop  ; 0x00AE: 00 00"),),
+])
+def test_cpp_keeps_registers_volatile_when_isr_leaves_state_visible(replacements):
+    result = emit_cpp(_program(_asm(*replacements)))
+    assert result.ok
+    assert "static volatile uint8_t r[32];" in result.code
+
+
+@pytest.mark.parametrize("old,new,reason", [
+    ("ret  ; 0x00C2: 08 95", "ijmp  ; 0x00C2: 09 94", "косвенный"),
+    ("sts 0x0070, r24  ; 0x00D4: 80 93 70 00", "sts 0x0060, r24  ; 0x00D4: 80 93 60 00", "WDTCSR"),
+])
+def test_untranslatable_instruction_fails_closed(old, new, reason):
+    program = _program(_asm((old, new)))
+    result = emit_cpp(program)
+    assert not result.ok and result.code is None
+    assert any(reason in why for why in result.unsupported.values())
+    listing = render_ir_listing(program, result.unsupported, result.problems)
+    assert "частично реконструировано" in listing
+    assert re.search(rf"0x{min(result.unsupported):04X} .*!! ", listing)
+    assert ("косвенные переходы, здесь не показан" in listing) == (reason == "косвенный")
+
+
+def test_recursion_is_reported_as_a_problem():
+    program = _program(_asm(("lpm r24, Z  ; 0x00C0: 84 91", "rcall sub_00b6  ; 0x00C0: fa df")))
+    result = emit_cpp(program)
+    assert not result.ok
+    assert any("Рекурсивные" in problem for problem in result.problems)
+
+
+def test_skeletons_cover_every_function_with_status():
+    program = _program()
+    skeleton = render_asm_skeleton(program, {PICK: "timer_guess"})
+    for entry in program.functions:
+        assert f"@ 0x{entry:04X}" in skeleton
+    assert skeleton.count("статус: инвентаризировано") >= len(program.functions)
+    assert "гипотеза [AUTO]: timer_guess" in skeleton
+    assert "циклы (заголовок ← замыкающий блок): L_0082 ← 0x0080" in skeleton
+    assert "косвенные переходы, здесь не показан" not in skeleton
+    listing = render_ir_listing(program, {})
+    for expected in ("r30:u8 = r24", "r24:u8 = flash[Z]", "if C goto L_00EA", "call sub_00b6"):
+        assert expected in listing
+
+
+def test_reachability_reads_vector_table_without_function_label():
+    report = analyze_asm_reachability(_asm(), [0], mcu_type="atmega328p", f_cpu=16_000_000)
+    addresses = {int(record["address"], 16) for record in report.instruction_records}
+    assert {0x0000, RESET, MAIN} <= addresses
+
+
+def test_generated_cpp_compiles_for_the_target(tmp_path):
+    compiler = CppCompiler()
+    if not (compiler.gpp_path and compiler.objcopy_path):
+        pytest.skip("avr-g++ / avr-objcopy не установлены")
+    built = compiler.compile_cpp(emit_cpp(_program()).code, tmp_path / "ir.hex")
+    assert built["success"], built.get("error")
+    assert 0 < built["flash_used"] <= built["flash_size"] == 32 * 1024
+
+
+def test_image_larger_than_flash_is_a_failed_build(tmp_path):
+    gpp, objcopy = tmp_path / "avr-g++", tmp_path / "avr-objcopy"
+    gpp.write_text("")
+    objcopy.write_text("")
+    compiler = CppCompiler(toolchain=ToolchainPaths(avr_gpp=gpp, avr_objcopy=objcopy))
+
+    def fake_run(cmd, **_kwargs):
+        if cmd[0] == str(objcopy):
+            image = IntelHex()
+            image[32 * 1024] = 0
+            image.write_hex_file(cmd[-1])
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with patch("core.cpp_compiler.subprocess.run", side_effect=fake_run):
+        built = compiler.compile_cpp("int main(){}", tmp_path / "big.hex")
+    assert not built["success"] and built["stage"] == "size"
+    assert "не помещается" in built["error"]
+    assert stale_build_reason(tmp_path / "big.hex", "int main(){}")
+
+
+def test_outline_skips_attributes_and_macro_bodies():
+    code = (
+        "#define FN(name) \\\n  static int name(int a) { \\\n    return a; \\\n  }\n"
+        "static __attribute__((noinline)) void trap(int at) {\n}\n"
+    )
+    assert [item["name"] for item in extract_cpp_outline(code)] == ["trap"]
+
+
+def test_gui_builds_skeletons_and_fills_cpp_tab(tmp_path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    from core.i18n import tr
+    from gui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow(workspace_dir=tmp_path)
+    try:
+        win.current_mcu = "atmega328p"
+        win._set_raw_asm(_asm())
+        win.action_build_skeletons()
+        assert "sub_00b6" in win.asm_skeleton_editor.toPlainText()
+        assert "flash[Z]" in win.ir_skeleton_editor.toPlainText()
+        assert win.lbl_asm_skeleton.text() == tr("lbl_skeleton_current")
+
+        win.cpp_editor.setPlainText("// мой код")
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+            win.action_generate_cpp_from_ir()
+        assert win.cpp_editor.toPlainText() == "// мой код"
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            win.action_generate_cpp_from_ir()
+        assert "ISR(__vector_7)" in win.cpp_editor.toPlainText()
+        assert win.right_tabs.currentIndex() == 2
+
+        win.asm_editor.appendPlainText("    nop  ; 0x00FE: 00 00")
+        win._update_skeleton_status()
+        assert win.lbl_ir_skeleton.text() == tr("lbl_skeleton_stale")
+        win._clear_skeletons()
+        assert not win.asm_skeleton_editor.toPlainText()
+    finally:
+        win.close()
+        app.processEvents()

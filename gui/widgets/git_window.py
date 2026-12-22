@@ -11,6 +11,7 @@ Git доступен независимо от режима AI (как в offlin
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -46,6 +47,12 @@ _SHORT_GIT_SUBCMDS = frozenset({
     "reset", "mv", "switch", "grep", "help",
 })
 _BLOCKED_GLOBAL_FLAGS = ("--git-dir", "--work-tree", "--exec-path", "--upload-pack", "--receive-pack")
+# Глобальные опции, допустимые перед подкомандой. Остальные (в частности `-c` и
+# `--config-env`, задающие alias с `!shell`) меняют смысл команды и запрещены.
+_SAFE_LEADING_FLAGS = frozenset({
+    "--no-pager", "-p", "-P", "--paginate", "--no-optional-locks",
+    "--literal-pathspecs", "--version", "-v", "--help", "-h",
+})
 
 
 def _win_creation_flags() -> int:
@@ -94,8 +101,11 @@ def parse_and_validate_git_command(raw_command: str) -> Tuple[Optional[List[str]
     for a in args:
         if a == "-C" or any(a.lower().startswith(fl) for fl in _BLOCKED_GLOBAL_FLAGS):
             return None, f"Флаг {a!r} заблокирован: встроенный Git-терминал ограничен каталогом текущего проекта."
-        if not a.startswith("-") and not subcmd:
-            subcmd = a.lower()
+        if not subcmd:
+            if not a.startswith("-"):
+                subcmd = a.lower()
+            elif a not in _SAFE_LEADING_FLAGS:
+                return None, f"Глобальный флаг {a!r} перед подкомандой заблокирован."
 
     # Защита backup/ (Read-Only оригинал прошивки), обхода каталога и разрушительного git clean -x
     if subcmd == "clean" and any(a.startswith("-") and "x" in a.lower() for a in args):
@@ -118,6 +128,8 @@ def parse_and_validate_git_command(raw_command: str) -> Tuple[Optional[List[str]
                     f"Операция `{subcmd}` над каталогом `backup/` заблокирована для защиты "
                     "оригинальной прошивки (Read-Only).",
                 )
+    if subcmd == "stash" and any(a == "--all" or (re.fullmatch(r"-[a-z]*a[a-z]*", a) is not None) for a in args):
+        return None, "`git stash --all` уберёт из рабочего каталога игнорируемый `backup/` и заблокирован."
     if subcmd == "add" and any(a in ("-f", "--force") for a in args):
         return None, "Флаг `git add --force` заблокирован (защита игнорируемого каталога `backup/`)."
 

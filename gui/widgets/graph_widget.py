@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QWheelEvent
@@ -50,7 +50,6 @@ class _GraphView(QGraphicsView):
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
-        self._zoom_factor = 1.0
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         delta = event.angleDelta().y()
@@ -60,14 +59,16 @@ class _GraphView(QGraphicsView):
         self.apply_zoom(factor)
 
     def apply_zoom(self, factor: float) -> None:
-        new_z = self._zoom_factor * factor
-        if 0.12 <= new_z <= 4.5:
-            self._zoom_factor = new_z
+        # Clamp the absolute view scale, not a separate multiplier. fitInView() can
+        # make a large graph start far below 1.0; a relative 4.5x cap made it
+        # impossible to zoom that graph back to readable size.
+        current = abs(float(self.transform().m11())) or 1.0
+        new_scale = current * factor
+        if 0.015 <= new_scale <= 30.0:
             self.scale(factor, factor)
 
     def reset_zoom(self) -> None:
         self.resetTransform()
-        self._zoom_factor = 1.0
 
 
 class _NodeItem(QGraphicsRectItem):
@@ -165,6 +166,14 @@ class GraphWidget(QWidget):
         self.btn_fit = QPushButton("Вписать")
         self.btn_fit.setStyleSheet(_btn_css)
         self.btn_fit.clicked.connect(self.fit_graph)
+        self.btn_zoom_out = QPushButton("−")
+        self.btn_zoom_out.setStyleSheet(_btn_css)
+        self.btn_zoom_out.setToolTip("Уменьшить граф")
+        self.btn_zoom_out.clicked.connect(lambda: self.view.apply_zoom(1.0 / 1.2))
+        self.btn_zoom_in = QPushButton("+")
+        self.btn_zoom_in.setStyleSheet(_btn_css)
+        self.btn_zoom_in.setToolTip("Увеличить граф")
+        self.btn_zoom_in.clicked.connect(lambda: self.view.apply_zoom(1.2))
         self.btn_dot = QPushButton(".dot")
         self.btn_dot.setStyleSheet(_btn_css)
         self.btn_dot.setToolTip("Экспортировать в Graphviz DOT")
@@ -177,6 +186,8 @@ class GraphWidget(QWidget):
         bar2.addWidget(self.cmb_depth)
         bar2.addWidget(self.chk_hide_iso)
         bar2.addStretch()
+        bar2.addWidget(self.btn_zoom_out)
+        bar2.addWidget(self.btn_zoom_in)
         bar2.addWidget(self.btn_refresh)
         bar2.addWidget(self.btn_fit)
         bar2.addWidget(self.btn_dot)
@@ -298,9 +309,9 @@ class GraphWidget(QWidget):
             self.lbl_status.setText("Нет узлов для отображения.")
             return
 
-        title_font = QFont("Consolas", 9, QFont.Weight.Bold)
-        sub_font = QFont("Consolas", 8)
-        body_font = QFont("Consolas", 8)
+        title_font = QFont("Consolas", 10, QFont.Weight.Bold)
+        sub_font = QFont("Consolas", 9)
+        body_font = QFont("Consolas", 9)
 
         # 1) Рёбра
         for ed in gd.edges:
@@ -370,8 +381,9 @@ class GraphWidget(QWidget):
         }.get(ed.kind, self._pal["text_muted"])
         col = QColor(col_hex)
         if not highlighted and self._selected_node_id:
-            col.setAlpha(65)
-        pen = QPen(col, 2.4 if highlighted else 1.3)
+            col.setAlpha(110)
+        pen = QPen(col, 3.2 if highlighted else 2.0)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         if ed.is_back_edge:
             pen.setStyle(Qt.PenStyle.DashLine)
         return pen

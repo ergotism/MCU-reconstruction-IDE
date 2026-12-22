@@ -472,9 +472,22 @@ class HardwareManager:
                             fuses[fname] = f"0x{int(tok, 16):02X}"
 
                 if is_bootloader_programmer(programmer) and lock_val == 0 and not profile.get("is_updi"):
+                    # Serial bootloaders commonly return a placeholder 0x00 for lock/fuse
+                    # reads. Do not decode that placeholder as confirmed chip protection.
+                    security_info = dict(security_info)
+                    security_info.update({
+                        "description": (
+                            "НЕИЗВЕСТНО: загрузчик вернул 0x00; это не подтверждает "
+                            "аппаратную защиту. Для точного чтения нужен ISP-программатор."
+                        ),
+                        "is_read_protected": None,
+                        "is_write_protected": None,
+                        "readback_unverified": True,
+                    })
                     warnings.append(
                         f"Бутлоадер '{programmer}' (Optiboot/Caterina/Wiring) часто возвращает 0x00 вместо "
-                        "реальных lock/fuse-битов. Для точной проверки защиты используйте ISP-программатор."
+                        "реальных lock/fuse-битов. Значение не считается подтверждённой защитой; "
+                        "для точной проверки используйте ISP-программатор."
                     )
 
                 out: dict[str, Any] = {
@@ -484,6 +497,11 @@ class HardwareManager:
                 }
                 if include_fuses:
                     out["fuses"] = fuses
+                    out["fuses_unverified"] = bool(
+                        is_bootloader_programmer(programmer)
+                        and lock_val == 0
+                        and not profile.get("is_updi")
+                    )
                 if warnings:
                     out["warnings"] = warnings
                 return out

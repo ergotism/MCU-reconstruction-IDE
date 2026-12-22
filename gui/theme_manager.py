@@ -3,7 +3,7 @@ gui/theme_manager.py
 Global QSS themes and theme-aware editor/highlighter palettes.
 """
 
-from typing import Dict, List
+from typing import Dict
 
 THEMES = {
     "dark": "Ultra Charcoal (Тёмная)",
@@ -325,6 +325,18 @@ def _build_qss(p: Dict[str, str], font_family: str) -> str:
         border-radius: 4px;
         font-family: 'Cascadia Code', 'Consolas', 'DejaVu Sans Mono', monospace;
     }}
+    QTreeWidget {{
+        alternate-background-color: {p['surface']};
+        selection-background-color: {p['accent_strong']};
+        selection-color: #FFFFFF;
+    }}
+    QTreeWidget::item {{
+        padding: 3px 4px;
+    }}
+    QLabel#stringsCountLabel, QLabel#stringsHintLabel {{
+        color: {p['text_muted']};
+        font-size: 11px;
+    }}
     QHeaderView::section {{
         background-color: {p['surface']};
         color: {p['text']};
@@ -369,10 +381,6 @@ def _build_qss(p: Dict[str, str], font_family: str) -> str:
 
 
 class ThemeManager:
-    @classmethod
-    def get_names(cls) -> List[str]:
-        return list(THEMES.keys())
-
     @classmethod
     def get_stylesheet(cls, theme_name: str = "dark") -> str:
         norm = normalize_theme_name(theme_name)

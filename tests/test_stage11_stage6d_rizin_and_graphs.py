@@ -382,6 +382,9 @@ def test_call_graph_cfg_and_layout():
         row.sort(key=lambda n: n.x)
         for a, b in zip(row, row[1:]):
             assert a.x + a.width <= b.x
+    rows = sorted(by_y.items())
+    for (_y_a, row_a), (y_b, _row_b) in zip(rows, rows[1:]):
+        assert y_b >= max(n.y + n.height for n in row_a) + 88
 
     sub = filter_call_graph_neighborhood(cg, "0x0010", depth=1)
     assert set(sub.nodes.keys()) == {"0x0000", "0x0010", "0x0028", "0x0040"}
@@ -468,6 +471,14 @@ def test_gui_xrefs_graph_and_mainwindow(tmp_path: Path):
     assert gw.cmb_mode.currentData() == "cfg"
     assert gw._current_graph.kind == "cfg"
     assert len(gw._current_graph.nodes) >= 3
+    assert gw.btn_zoom_in is not None
+    before_zoom = abs(gw.view.transform().m11())
+    gw.btn_zoom_in.click()
+    assert abs(gw.view.transform().m11()) > before_zoom
+    for _ in range(80):
+        gw.view.apply_zoom(1.2)
+    assert abs(gw.view.transform().m11()) <= 30.0
+    assert gw._edge_pen(gw._current_graph.edges[0], highlighted=False).widthF() >= 2.0
     dot_path = tmp_path / "g.dot"
     png_path = tmp_path / "g.png"
     with patch("PySide6.QtWidgets.QFileDialog.getSaveFileName", return_value=(str(dot_path), "")):
@@ -547,3 +558,17 @@ def test_gui_xrefs_graph_and_mainwindow(tmp_path: Path):
     finally:
         config.config_path = orig_path
         config.settings = orig_settings
+
+
+def test_unreliable_is_entry_flag_does_not_promote_generic_function():
+    db = AnalysisDB(mcu_type="atmega328p", architecture="avr")
+    db.functions["0x0000"] = FunctionRecord(
+        address=0, address_hex="0x0000", original_name="reset_handler", is_entry=True
+    )
+    db.functions["0x0100"] = FunctionRecord(
+        address=0x0100, address_hex="0x0100", original_name="sub_0100", is_entry=True
+    )
+
+    graph = build_call_graph(db)
+    assert graph.nodes["0x0000"].role == "entry"
+    assert graph.nodes["0x0100"].role == "normal"

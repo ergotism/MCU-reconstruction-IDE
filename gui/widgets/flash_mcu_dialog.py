@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+
 
 from PySide6.QtGui import QIntValidator
 from PySide6.QtWidgets import (

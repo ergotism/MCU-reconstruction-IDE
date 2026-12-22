@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -137,20 +138,27 @@ class GhidraHeadlessBackend(BaseBackend):
             (script_dir / "ExportMcuIde.py").write_text(_GHIDRA_EXPORT_SCRIPT, encoding="utf-8")
             export_json = tmp_p / "export.json"
 
-            # Передаём исходный файл (.hex поддерживается IntelHexLoader, .bin — BinaryLoader)
+            # На Windows analyzeHeadless — это .bat, и cmd.exe разбирает метасимволы
+            # (`&`, `^`, `%`) в аргументах. Поэтому передаём копию с нейтральным
+            # именем, а не путь пользователя.
+            suffix = p.suffix.lower() if re.fullmatch(r"\.[a-z0-9]{1,5}", p.suffix.lower()) else ".bin"
+            safe_input = tmp_p / f"firmware{suffix}"
+            shutil.copyfile(p, safe_input)
+
+            # .hex поддерживается IntelHexLoader, .bin — BinaryLoader
             cmd = [
                 str(headless),
                 str(proj_dir),
                 "McuTmp",
-                "-import", str(p),
+                "-import", str(safe_input),
                 "-processor", ghidra_lang,
                 "-readOnly",
                 "-deleteProject",
                 "-scriptPath", str(script_dir),
                 "-postScript", "ExportMcuIde.py", str(export_json),
             ]
-            if p.suffix.lower() == ".bin":
-                cmd.extend(["-loader", "BinaryLoader", f"-loader-baseAddr", f"0x{base_addr:x}"])
+            if suffix == ".bin":
+                cmd.extend(["-loader", "BinaryLoader", "-loader-baseAddr", f"0x{base_addr:x}"])
 
             try:
                 proc = subprocess.run(
