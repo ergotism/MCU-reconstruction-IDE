@@ -68,6 +68,59 @@ def should_skip_next(
     return is_set if op in {"sbis", "sbrs"} else not is_set
 
 
+@dataclass
+class AVRDataSpace:
+    """Byte-addressed AVR data space; register/IO/SRAM share one address array.
+
+    This models address mapping only. Timer, ADC, UART, pin and interrupt side
+    effects of particular SFRs are deliberately not simulated.
+    """
+
+    size: int = 0x900  # ATmega328P data-space extent: 0x000..0x8FF
+
+    def __post_init__(self) -> None:
+        if self.size <= 0 or self.size > 0x10000:
+            raise ValueError("data-space size must be in [1, 65536]")
+        self.bytes = bytearray(self.size)
+
+    def read(self, address: int) -> int:
+        if not (0 <= address < self.size):
+            raise ValueError(f"data-space address 0x{address:04X} out of range")
+        return self.bytes[address]
+
+    def write(self, address: int, value: int) -> None:
+        if not (0 <= address < self.size) or not (0 <= value <= 0xFF):
+            raise ValueError("data-space write requires an in-range address and byte value")
+        self.bytes[address] = value
+
+    @staticmethod
+    def io_data_address(io_address: int) -> int:
+        if not (0 <= io_address <= 0x3F):
+            raise ValueError("IN/OUT I/O address must be in [0, 0x3F]")
+        return io_address + 0x20
+
+    def in_io(self, io_address: int) -> int:
+        return self.read(self.io_data_address(io_address))
+
+    def out_io(self, io_address: int, value: int) -> None:
+        self.write(self.io_data_address(io_address), value)
+
+    def set_clear_io_bit(self, mnemonic: str, io_address: int, bit_index: int) -> int:
+        op = (mnemonic or "").strip().lower()
+        if op not in {"sbi", "cbi"}:
+            raise NotImplementedError(f"I/O bit operation not implemented for {mnemonic!r}")
+        if not (0 <= io_address <= 0x1F):
+            raise ValueError("SBI/CBI I/O address must be in [0, 0x1F]")
+        if not (0 <= bit_index <= 7):
+            raise ValueError("I/O bit index must be in [0, 7]")
+        data_address = io_address + 0x20
+        current = self.read(data_address)
+        mask = 1 << bit_index
+        updated = current | mask if op == "sbi" else current & ~mask
+        self.write(data_address, updated)
+        return updated
+
+
 @dataclass(frozen=True)
 class PointerAddress:
     effective_address: int
