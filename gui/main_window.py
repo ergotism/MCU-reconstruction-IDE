@@ -1756,6 +1756,15 @@ class MainWindow(QMainWindow):
                 f_cpu=self.current_f_cpu,
             )
             lines.append(f"{root_name} @ 0x{root_addr:04X}: {len(report.reachable_addresses)} инструкций")
+            if report.control_flow_edges:
+                edge_counts: Dict[str, int] = {}
+                for _source, _target, edge_kind in report.control_flow_edges:
+                    edge_counts[edge_kind] = edge_counts.get(edge_kind, 0) + 1
+                lines.append(
+                    "  CFG-переходы: " + ", ".join(
+                        f"{kind}×{count}" for kind, count in sorted(edge_counts.items())
+                    )
+                )
             if report.mnemonic_counts:
                 profile_text = ", ".join(
                     f"{mnemonic}×{count}"

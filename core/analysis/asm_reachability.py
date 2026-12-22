@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from collections import Counter, deque
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, Set
+from typing import Dict, Iterable, List, Set, Tuple
 
 from core.analysis.analysis_db import AnalysisDB
 from core.analysis.avr_hardware_defs import HardwareDefs, get_hardware_defs
@@ -275,6 +275,7 @@ class AsmReachabilityReport:
     entry_addresses: Set[int] = field(default_factory=set)
     reachable_addresses: Set[int] = field(default_factory=set)
     reachable_function_entries: Set[int] = field(default_factory=set)
+    control_flow_edges: List[Tuple[int, int, str]] = field(default_factory=list)
     function_names: Dict[int, str] = field(default_factory=dict)
     resolved_branches: Dict[int, str] = field(default_factory=dict)
     nonreturning_calls: Dict[int, int] = field(default_factory=dict)
@@ -489,6 +490,13 @@ def analyze_asm_reachability(
             roots.add(root)
     report.entry_addresses = set(roots)
     pending = deque(roots)
+    control_flow_edges: Set[Tuple[int, int, str]] = set()
+
+    def queue_edge(source: int, target: int | None, kind: str) -> None:
+        if target is None or target not in by_address:
+            return
+        control_flow_edges.add((source, target, kind))
+        pending.append(target)
 
     while pending:
         address = pending.popleft()
@@ -509,51 +517,52 @@ def analyze_asm_reachability(
         if mnemonic in _UNCOND_MNEMS:
             target = resolve_branch_target(insn, labels)
             if target in by_address:
-                pending.append(target)
+                queue_edge(address, target, "jump")
             else:
                 report.unresolved_transfers[address] = mnemonic
             continue
         if mnemonic in _CALL_MNEMS:
             target = resolve_branch_target(insn, labels)
             if target in by_address:
-                pending.append(target)
+                queue_edge(address, target, "call")
                 if may_return(target):
                     if fallthrough is not None:
-                        pending.append(fallthrough)
+                        queue_edge(address, fallthrough, "return-site")
                 else:
                     report.nonreturning_calls[address] = target
             else:
                 report.unresolved_transfers[address] = mnemonic
                 # Unknown target: do not assume it is non-returning.
                 if fallthrough is not None:
-                    pending.append(fallthrough)
+                    queue_edge(address, fallthrough, "unknown-call-return-site")
             continue
         if mnemonic in _INDIRECT_CALL_MNEMS:
             report.unresolved_transfers[address] = mnemonic
             if fallthrough is not None:
-                pending.append(fallthrough)
+                queue_edge(address, fallthrough, "indirect-call-return-site")
             continue
         if is_cond_branch(mnemonic):
             decision = known_branch(address)
             target = resolve_branch_target(insn, labels)
             if decision is not False:
                 if target in by_address:
-                    pending.append(target)
+                    queue_edge(address, target, "branch-taken")
                 else:
                     report.unresolved_transfers[address] = mnemonic
             if decision is not True and fallthrough is not None:
-                pending.append(fallthrough)
+                queue_edge(address, fallthrough, "branch-not-taken")
             continue
         if mnemonic in _SKIP_MNEMS:
             if fallthrough is not None:
-                pending.append(fallthrough)
+                queue_edge(address, fallthrough, "skip-not-taken")
                 skipped_instruction_end = next_address.get(fallthrough)
                 if skipped_instruction_end is not None:
-                    pending.append(skipped_instruction_end)
+                    queue_edge(address, skipped_instruction_end, "skip-taken")
             continue
         if fallthrough is not None:
-            pending.append(fallthrough)
+            queue_edge(address, fallthrough, "fallthrough")
 
+    report.control_flow_edges = sorted(control_flow_edges)
     report.reachable_function_entries = {
         int(fn_addr, 16)
         for fn_addr in ctx.func_insns
