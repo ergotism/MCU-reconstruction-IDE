@@ -192,6 +192,49 @@ def execute_data_memory(
     return MemoryAccessResult(resolved.effective_address, resolved.updated_pointer, result_value, resolved.mode)
 
 
+def execute_register_transfer(
+    mnemonic: str,
+    registers: Sequence[int],
+    *,
+    rd: int | None = None,
+    operand: int | None = None,
+) -> list[int]:
+    """Execute NOP/LDI/MOV/MOVW/SWAP/SER register effects, without SREG changes."""
+    op = (mnemonic or "").strip().lower()
+    if len(registers) != 32 or any(not (0 <= item <= 0xFF) for item in registers):
+        raise ValueError("register file must contain exactly 32 byte values")
+    result = list(registers)
+    if op == "nop":
+        if rd is not None or operand is not None:
+            raise ValueError("NOP takes no operands")
+        return result
+    if op == "ldi":
+        if rd is None or not (16 <= rd <= 31) or operand is None or not (0 <= operand <= 0xFF):
+            raise ValueError("LDI requires r16..r31 and an 8-bit immediate")
+        result[rd] = operand
+    elif op == "mov":
+        if rd is None or not (0 <= rd <= 31) or operand is None or not (0 <= operand <= 31):
+            raise ValueError("MOV requires destination and source register indices")
+        result[rd] = registers[operand]
+    elif op == "movw":
+        if rd is None or operand is None or rd % 2 or operand % 2 or not (0 <= rd <= 30 and 0 <= operand <= 30):
+            raise ValueError("MOVW requires even low-register indices for two register pairs")
+        low, high = registers[operand], registers[operand + 1]
+        result[rd], result[rd + 1] = low, high
+    elif op == "swap":
+        if rd is None or not (0 <= rd <= 31) or operand is not None:
+            raise ValueError("SWAP requires one register")
+        value = registers[rd]
+        result[rd] = ((value << 4) | (value >> 4)) & 0xFF
+    elif op == "ser":
+        if rd is None or not (16 <= rd <= 31) or operand is not None:
+            raise ValueError("SER requires r16..r31")
+        result[rd] = 0xFF
+    else:
+        raise NotImplementedError(f"AVR register transfer not implemented for {mnemonic!r}")
+    return result
+
+
 def execute_lpm(
     flash: Sequence[int] | Mapping[int, int],
     z: int,
