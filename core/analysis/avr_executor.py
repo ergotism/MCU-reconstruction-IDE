@@ -96,12 +96,18 @@ class AVRExecutionState:
 
     def _read_data(self, address: int) -> int:
         if address == 0x5F:
-            return self.sreg
-        if address == 0x5D:
-            return self.sp & 0xFF
-        if address == 0x5E:
-            return (self.sp >> 8) & 0xFF
-        return self.data.read(address)
+            value = self.sreg
+        elif address == 0x5D:
+            value = self.sp & 0xFF
+        elif address == 0x5E:
+            value = (self.sp >> 8) & 0xFF
+        else:
+            return self.data.read(address)
+        # These architectural aliases bypass AVRDataSpace.read(), so record
+        # them explicitly when tracing is enabled.
+        if self.data.trace_enabled:
+            self.data.access_log.append({"kind": "read", "address": address, "value": value})
+        return value
 
     def _write_data(self, address: int, value: int) -> None:
         self.data.write(address, value)
@@ -245,7 +251,7 @@ class AVRExecutionState:
                 rd, io_address = _reg(ops[0]), _addr(ops[1])
                 if rd is None:
                     raise ValueError("invalid IN destination")
-                self.registers[rd] = self.sreg if io_address == 0x3F else self.data.in_io(io_address)
+                self.registers[rd] = self._read_data(self.data.io_data_address(io_address))
             elif mnemonic == "out" and len(ops) == 2:
                 io_address, rr = _addr(ops[0]), _reg(ops[1])
                 if rr is None:
