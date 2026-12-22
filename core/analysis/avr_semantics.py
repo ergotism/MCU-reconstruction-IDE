@@ -6,6 +6,7 @@ AVR emulator, timing model, peripheral model, or firmware translator.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Dict, FrozenSet, MutableMapping, Tuple
 
 
@@ -65,6 +66,39 @@ def should_skip_next(
         raise ValueError("bit_index must be in [0, 7]")
     is_set = bool(value & (1 << bit_index))
     return is_set if op in {"sbis", "sbrs"} else not is_set
+
+
+@dataclass(frozen=True)
+class PointerAddress:
+    effective_address: int
+    updated_pointer: int
+    mode: str
+
+
+def resolve_avr_pointer(base: int, operand: str) -> PointerAddress:
+    """Resolve AVR X/Y/Z direct, pre-decrement, post-increment, or Y/Z+q access."""
+    if not (0 <= base <= 0xFFFF):
+        raise ValueError("pointer base must be 16-bit")
+    token = (operand or "").strip().upper().replace(" ", "")
+    simple = re.fullmatch(r"(-?)([XYZ])(\+?)", token)
+    if simple:
+        predec, pointer_name, postinc = simple.groups()
+        if predec and postinc:
+            raise ValueError("AVR pointer operand cannot combine pre-decrement and post-increment")
+        if predec:
+            updated = (base - 1) & 0xFFFF
+            return PointerAddress(updated, updated, "pre-decrement")
+        if postinc:
+            return PointerAddress(base, (base + 1) & 0xFFFF, "post-increment")
+        return PointerAddress(base, base, "direct")
+    disp = re.fullmatch(r"([YZ])\+((?:0X[0-9A-F]+)|(?:[0-9]+))", token)
+    if disp:
+        raw = disp.group(2)
+        offset = int(raw, 16) if raw.startswith("0X") else int(raw, 10)
+        if offset > 63:
+            raise ValueError("AVR displacement q must be in [0, 63]")
+        return PointerAddress((base + offset) & 0xFFFF, base, "displacement")
+    raise ValueError(f"unsupported AVR pointer operand {operand!r}")
 
 
 def skip_target_pc(pc: int, skipped_instruction_size: int) -> int:
