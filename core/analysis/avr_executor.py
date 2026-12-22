@@ -29,6 +29,19 @@ _REG = re.compile(r"^r([0-9]|[12][0-9]|3[01])$", re.IGNORECASE)
 _NUM = re.compile(r"^(?:0x[0-9a-f]+|0b[01]+|[0-9]+)$", re.IGNORECASE)
 _FLAG_BIT = {"C": 0, "Z": 1, "N": 2, "V": 3, "S": 4, "H": 5, "T": 6, "I": 7}
 
+# Exact normalized forms implemented by AVRExecutionState.step (not a claim of
+# complete MCU/peripheral semantics).
+SUPPORTED_INSTRUCTION_FORMS = frozenset({
+    "adc reg, reg", "add reg, reg", "adiw reg, imm", "and reg, reg",
+    "brcc label", "brcs label", "breq label", "brne label", "call label",
+    "cli", "com reg", "cp reg, reg", "cpc reg, reg", "cpi reg, imm", "cpse reg, reg",
+    "dec reg", "eor reg, reg", "in reg, imm", "ld reg, X", "ldi reg, imm",
+    "lds reg, imm", "lpm reg, Z", "lpm reg, Z+", "mov reg, reg", "movw reg, reg",
+    "or reg, reg", "ori reg, imm", "out imm, reg", "pop reg", "push reg", "ret", "reti",
+    "rjmp label", "sbc reg, reg", "sbci reg, imm", "sbis imm, imm", "sbiw reg, imm",
+    "sei", "st X+, reg", "st X, reg", "sts imm, reg", "sub reg, reg", "subi reg, imm",
+})
+
 
 def _reg(token: str) -> int | None:
     match = _REG.fullmatch(token.strip())
