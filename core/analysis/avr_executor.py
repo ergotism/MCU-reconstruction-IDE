@@ -88,11 +88,13 @@ class AVRExecutionState:
         self._sync_sreg()
 
     def _sync_sp(self) -> None:
-        self.data.write(0x5D, self.sp & 0xFF)
-        self.data.write(0x5E, (self.sp >> 8) & 0xFF)
+        # Keep backing bytes coherent without logging implementation-internal
+        # mirror updates as additional architectural bus writes.
+        self.data.bytes[0x5D] = self.sp & 0xFF
+        self.data.bytes[0x5E] = (self.sp >> 8) & 0xFF
 
     def _sync_sreg(self) -> None:
-        self.data.write(0x5F, self.sreg)
+        self.data.bytes[0x5F] = self.sreg
 
     def _read_data(self, address: int) -> int:
         if address == 0x5F:
