@@ -125,9 +125,8 @@ class IrTabsMixin:
         self.lbl_asm_skeleton.setText(text)
         self.lbl_ir_skeleton.setText(text)
 
-    def _build_ir(self) -> tuple[IRProgram, CppEmitResult] | None:
-        """Строит IR из текущего ASM и обновляет обе вкладки скелетов."""
-        raw_asm = self._get_raw_asm()
+    def _function_names_for_analysis(self) -> tuple[dict, dict]:
+        """Имена функций для кода и отдельно гипотезы слоя [AUTO] для скелетов."""
         # Эвристические имена слоя [AUTO] в код не попадают, только пометкой в скелетах.
         names, hypotheses = {}, {}
         for address in self.analysis_db.functions:
@@ -139,6 +138,12 @@ class IrTabsMixin:
             resolved = self.analysis_db.resolve_function_name(address)
             if resolved["layer"] == "auto":
                 hypotheses[key] = str(resolved["name"])
+        return names, hypotheses
+
+    def _build_ir(self) -> tuple[IRProgram, CppEmitResult] | None:
+        """Строит IR из текущего ASM и обновляет обе вкладки скелетов."""
+        raw_asm = self._get_raw_asm()
+        names, hypotheses = self._function_names_for_analysis()
         try:
             program = build_ir_program(
                 raw_asm, mcu_type=self.current_mcu, f_cpu=self.current_f_cpu, function_names=names
@@ -187,7 +192,8 @@ class IrTabsMixin:
                 f"C++ не сгенерирован: часть прошивки нельзя перевести без изменения поведения.\n\n{shown}",
             )
             return
-        if self.cpp_editor.toPlainText().strip() and self.cpp_editor.toPlainText() != result.code:
+        current = self.cpp_editor.toPlainText()
+        if current.strip() and self._without_inserted_pins(current) != result.code:
             answer = QMessageBox.question(
                 self, "Заменить код в редакторе C++?",
                 f"В редакторе C++ уже есть код. Заменить его кодом из IR?\n{self._cpp_backup_hint('ir')}",
@@ -208,3 +214,4 @@ class IrTabsMixin:
         self._show_cpp_tab()
         note = f" Прежний код: {backup}." if backup else ""
         self.statusBar().showMessage(tr("status_cpp_from_ir") + note)
+        self._request_pin_list(note=tr("status_cpp_from_ir") + note)

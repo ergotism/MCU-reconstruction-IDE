@@ -8,6 +8,7 @@ from PySide6.QtCore import QThread, Signal
 
 from core.ai.firmware_agent import FirmwareAgent
 from core.analysis.analysis_db import AnalysisDB
+from core.analysis.pin_usage import build_pin_block
 from core.analysis.static_analyzer import StaticAnalysisPipeline
 from core.backends.rizin_backend import RizinBackend
 from core.hardware_manager import HardwareManager
@@ -210,6 +211,9 @@ class PipelineWorker(QThread):
                 )
                 self.result_ready.emit({"type": "verify_io", "result": res})
 
+            elif self.action_name == "pin_usage":
+                self._run_pin_usage()
+
             elif self.action_name == "dump_mcu":
                 hw: HardwareManager = self.kwargs["hardware"]
                 port = self.kwargs["port"]
@@ -316,3 +320,29 @@ class PipelineWorker(QThread):
 
         except Exception as e:
             self.error.emit(str(e))
+
+    def _run_pin_usage(self) -> None:
+        try:
+            block, report = build_pin_block(
+                self.kwargs["raw_asm"],
+                mcu_type=self.kwargs["mcu_type"],
+                f_cpu=self.kwargs["f_cpu"],
+                board_id=self.kwargs.get("board_id", ""),
+                function_names=self.kwargs.get("function_names"),
+                should_stop=self.cancel_event.is_set,
+            )
+            result = {
+                "block": block,
+                "outputs": sum(pin.group != "input" for pin in report.pins),
+                "inputs": sum(pin.group != "output" for pin in report.pins),
+                "unresolved": len(report.unresolved),
+            }
+        except Exception as exc:  # список пинов вспомогательный: без модального окна
+            result = {"error": str(exc)}
+        if not self.cancel_event.is_set():
+            self.result_ready.emit({
+                "type": "pin_usage",
+                "result": result,
+                "note": self.kwargs.get("note", ""),
+                "save": self.kwargs.get("save", False),
+            })

@@ -50,6 +50,7 @@ from gui.highlighters import AsmHighlighter, CppHighlighter
 from gui.asm_view_mixin import AsmViewMixin
 from gui.icons import create_app_icon
 from gui.ir_tabs_mixin import IrTabsMixin
+from gui.pin_list_mixin import PinListMixin
 from gui.pipeline_worker import PipelineWorker
 from gui.theme_manager import get_theme_stylesheet, normalize_theme_name
 from gui.widgets.ai_dock import AIDockWidget
@@ -68,7 +69,7 @@ from gui.widgets.strings_widget import StringsWidget
 from gui.worker_results import WorkerResultsMixin
 
 
-class MainWindow(AsmViewMixin, IrTabsMixin, WorkerResultsMixin, QMainWindow):
+class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QMainWindow):
     def __init__(self, toolchain: ToolchainPaths | None = None, workspace_dir: str | Path | None = None):
         super().__init__()
         self.setWindowTitle(tr("app_title"))
@@ -106,6 +107,7 @@ class MainWindow(AsmViewMixin, IrTabsMixin, WorkerResultsMixin, QMainWindow):
         self.worker: PipelineWorker | None = None
         self._pipeline_actions: list = []
         self._pending_disasm_after_dump = False
+        self._pending_pin_list: tuple[str, bool] | None = None  # (сообщение, сохранить ли C++)
 
         self.toolchain = toolchain or self._discover_toolchain()
         self.backend: BaseBackend
@@ -228,6 +230,7 @@ class MainWindow(AsmViewMixin, IrTabsMixin, WorkerResultsMixin, QMainWindow):
         self.act_m_cpp_from_ir = self.tools_menu.addAction(
             tr("menu_cpp_from_ir"), lambda: self.action_generate_cpp_from_ir()
         )
+        self.act_m_list_pins = self.tools_menu.addAction(tr("menu_list_pins"), self.action_list_pins)
         self.act_m_reasm = self.tools_menu.addAction(tr("btn_reasm_verify"), self.action_reasm_verify)
         self.act_m_ai = self.tools_menu.addAction(tr("btn_ai_reconstruct"), self.action_ai_reconstruct)
         self.act_m_compile = self.tools_menu.addAction(tr("btn_compile_cpp"), self.action_compile_cpp)
@@ -257,6 +260,7 @@ class MainWindow(AsmViewMixin, IrTabsMixin, WorkerResultsMixin, QMainWindow):
             self.act_m_disasm,
             self.act_m_static,
             self.act_m_cpp_from_ir,
+            self.act_m_list_pins,
             self.act_m_reasm,
             self.act_m_ai,
             self.act_m_compile,
@@ -863,6 +867,7 @@ class MainWindow(AsmViewMixin, IrTabsMixin, WorkerResultsMixin, QMainWindow):
         self._retranslate_right_tabs()
         self.act_m_build_skeletons.setText(tr("menu_build_skeletons"))
         self.act_m_cpp_from_ir.setText(tr("menu_cpp_from_ir"))
+        self.act_m_list_pins.setText(tr("menu_list_pins"))
         self.dock_ai.setWindowTitle(tr("dock_ai"))
         self.btn_toggle_terminal.setToolTip(tr("dock_terminal"))
         self.btn_toggle_ai.setToolTip(tr("dock_ai"))
@@ -905,6 +910,8 @@ class MainWindow(AsmViewMixin, IrTabsMixin, WorkerResultsMixin, QMainWindow):
         if self._pending_disasm_after_dump:
             self._pending_disasm_after_dump = False
             self.action_disasm_verify()
+        if self.worker is None:
+            self._start_pending_pin_list()
 
     def apply_theme(self):
         theme_name = normalize_theme_name(str(config.get("theme", "dark")))
@@ -1824,7 +1831,9 @@ class MainWindow(AsmViewMixin, IrTabsMixin, WorkerResultsMixin, QMainWindow):
         )
         self.cpp_editor.setPlainText(skeleton)
         self._refresh_cpp_outline()
-        self.statusBar().showMessage("Оффлайн C/C++ скелет сгенерирован из AnalysisDB.")
+        done = "Оффлайн C/C++ скелет сгенерирован из AnalysisDB."
+        self.statusBar().showMessage(done)
+        self._request_pin_list(note=done)
 
     def action_compile_cpp(self):
         code = self.cpp_editor.toPlainText()
@@ -2079,6 +2088,7 @@ class MainWindow(AsmViewMixin, IrTabsMixin, WorkerResultsMixin, QMainWindow):
         except Exception:
             pass
 
+        self._pending_pin_list = None
         if self.worker is not None and self.worker.isRunning():
             self.worker.request_cancel()
             if not self.worker.wait(2000):

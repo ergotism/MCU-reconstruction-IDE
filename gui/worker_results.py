@@ -32,7 +32,7 @@ class WorkerResultsMixin:
         или None, если копию записать не удалось.
         """
         current = self.cpp_editor.toPlainText()
-        if not current.strip() or current.strip() == new_code.strip():
+        if not current.strip() or self._without_inserted_pins(current).strip() == new_code.strip():
             return ""
         if not self.current_project_dir:
             return ""
@@ -347,6 +347,7 @@ class WorkerResultsMixin:
                             self.pm.save_reconstructed_cpp(c_code)
                         except (OSError, RuntimeError) as exc:
                             done_message += f" Не удалось сохранить reconstructed.cpp: {exc}"
+                    self._request_pin_list(note=done_message, save=True)
                 self._auto_commit("AI C++ reconstruction")
                 self.statusBar().showMessage(done_message)
             else:
@@ -413,6 +414,9 @@ class WorkerResultsMixin:
                 err_txt = str(res.get("error") or "Ошибки синтаксиса")
                 self.statusBar().showMessage("✗ Найдены ошибки синтаксиса C++.")
                 QMessageBox.warning(self, "Ошибки синтаксиса C++", err_txt[:3000])
+
+        elif w_type == "pin_usage":
+            self._apply_pin_list(res, note=str(data.get("note") or ""), save=bool(data.get("save")))
 
         elif w_type == "rizin_import":
             if res.get("success"):
