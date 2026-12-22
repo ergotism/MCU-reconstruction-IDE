@@ -195,7 +195,11 @@ class PICSimLabController:
     @staticmethod
     def _get_value(response: str, obj: str) -> str:
         for line in response.splitlines():
+            # Remote Control responses may include the startup banner/help and
+            # echo the result as `>board.out[01] LD_L=   0`.
             clean = line.strip()
+            if clean.startswith(">"):
+                clean = clean[1:].lstrip()
             if clean.startswith(obj) and "=" in clean:
                 raw_value = clean.split("=", 1)[1].strip().split()[0]
                 try:

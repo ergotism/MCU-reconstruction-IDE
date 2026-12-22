@@ -86,6 +86,16 @@ def test_io_inventory_returns_pic_sim_lab_reported_objects_and_pin_directions():
     assert 'pin[19] D O' in inventory["pins"]
 
 
+def test_get_value_parses_prompt_prefixed_picsimlab_output_with_banner():
+    response = (
+        "PICSimLab Remote Control Interface\n"
+        "Type help to see supported commands\n\n"
+        ">board.out[01] LD_L=   0\n"
+        "Ok\n>"
+    )
+    assert PICSimLabController._get_value(response, "board.out[01]") == "0"
+
+
 def test_io_options_come_only_from_pic_sim_lab_info_and_pin_direction():
     options = PICSimLabController.io_options({
         "objects": (
