@@ -42,8 +42,18 @@ jobs:
           cd "$RUNNER_TEMP/simulide-sr2"
           mkdir build-managed
           cd build-managed
-          qmake ../SimulIDE.pro
-          make -j2
+          if ! qmake ../SimulIDE.pro > "$RUNNER_TEMP/simulide-qmake.log" 2>&1; then
+            tail -n 50 "$RUNNER_TEMP/simulide-qmake.log"
+            echo "::error title=SR2 qmake::$(tail -n 3 "$RUNNER_TEMP/simulide-qmake.log" | tr '\n' ' ' | cut -c1-900)"
+            exit 1
+          fi
+          if ! make -j2 > "$RUNNER_TEMP/simulide-make.log" 2>&1; then
+            tail -n 70 "$RUNNER_TEMP/simulide-make.log"
+            grep -Ei 'error:|fatal error:|Error [0-9]|No rule to make' "$RUNNER_TEMP/simulide-make.log" | tail -n 8 | while IFS= read -r line; do
+              echo "::error title=SR2 compile::${line:0:900}"
+            done
+            exit 1
+          fi
           test -x executables/SimulIDE_1.1.0-SR2/simulide
           test -d executables/SimulIDE_1.1.0-SR2/data
       - uses: actions/setup-python@v5
@@ -66,4 +76,77 @@ jobs:
         with:
           name: sr2-avr-smoke-reports
           path: ${{ runner.temp }}/avr-smoke/**
+          if-no-files-found: ignore
+
+  windows-avr:
+    runs-on: windows-2022
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install isolated UCRT64 Qt 5 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-make
+            mingw-w64-ucrt-x86_64-qt5-base
+            mingw-w64-ucrt-x86_64-qt5-svg
+            mingw-w64-ucrt-x86_64-qt5-serialport
+            mingw-w64-ucrt-x86_64-qt5-multimedia
+            mingw-w64-ucrt-x86_64-qt5-tools
+      - name: Build patched SR2 in temporary directory
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          root="$(cygpath -u "$RUNNER_TEMP")/simulide-sr2"
+          patch="$(cygpath -u "$GITHUB_WORKSPACE")/integrations/simulide_sr2/automation.patch"
+          git clone https://github.com/EvonyMaster/SimulIDE-FreeBSD.git "$root"
+          cd "$root"
+          git checkout --detach f0d26330790b783c2929a01c2f7b10c565af63b9
+          git apply --check "$patch"
+          git apply "$patch"
+          mkdir build-managed
+          cd build-managed
+          if ! qmake ../SimulIDE.pro > qmake.log 2>&1; then
+            tail -n 50 qmake.log
+            echo "::error title=Windows SR2 qmake::$(tail -n 3 qmake.log | tr '\n' ' ' | cut -c1-900)"
+            exit 1
+          fi
+          if ! mingw32-make -j2 > make.log 2>&1; then
+            tail -n 70 make.log
+            grep -Ei 'error:|fatal error:|Error [0-9]|No rule to make' make.log | tail -n 8 | while IFS= read -r line; do
+              echo "::error title=Windows SR2 compile::${line:0:900}"
+            done
+            exit 1
+          fi
+          exe="$root/build-managed/executables/SimulIDE_1.1.0-SR2/simulide.exe"
+          test -f "$exe"
+          test -d "$root/build-managed/executables/SimulIDE_1.1.0-SR2/data"
+          echo "runner=$(cygpath -w "$exe")" >> "$(cygpath -u "$GITHUB_OUTPUT")"
+        id: build
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install Python test dependencies
+        run: python -m pip install intelhex pytest
+      - name: Exercise actual AVR runner on Windows
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          MANAGED_EXE: ${{ steps.build.outputs.runner }}
+        run: |
+          $env:Path = "C:\msys64\ucrt64\bin;$env:Path"
+          python integrations/simulide_sr2/smoke.py `
+            --source-tree "$env:RUNNER_TEMP\simulide-sr2" `
+            --runner "$env:MANAGED_EXE" `
+            --output "$env:RUNNER_TEMP\avr-smoke-windows"
+      - name: Publish reports only (do not distribute an unverified executable)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sr2-windows-avr-smoke-reports
+          path: ${{ runner.temp }}/avr-smoke-windows/**
           if-no-files-found: ignore
