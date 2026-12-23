@@ -79,8 +79,11 @@ class PinListMixin:
         cursor.insertText(block)
         self._inserted_pin_block = block
         self._refresh_cpp_outline()
-        message = tr("status_pins_done").format(
-            outputs=result["outputs"], inputs=result["inputs"], unresolved=result["unresolved"])
+        if result.get("supported", True):
+            message = tr("status_pins_done").format(
+                outputs=result["outputs"], inputs=result["inputs"], unresolved=result["unresolved"])
+        else:
+            message = tr("status_pins_unsupported").format(mcu=self.current_mcu)
         if save and self.current_project_dir:
             try:
                 self.pm.save_reconstructed_cpp(self.cpp_editor.toPlainText())

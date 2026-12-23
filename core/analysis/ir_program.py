@@ -12,9 +12,11 @@ from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 from core.analysis.asm_reachability import (
     AsmReachabilityReport,
     analyze_asm_reachability,
-    parse_flash_byte_map,
+    parsed_listing,
 )
-from core.analysis.avr_hardware_defs import get_hardware_defs
+from core.analysis.avr_code_pointers import (
+    application_end, code_region, data_load_start, immediate_constants, prologue_returns, referenced_addresses,
+)
 from core.analysis.avr_jump_tables import JumpTables, find_jump_tables, parse_instructions
 from core.mcu_profiles import get_mcu_profile
 
@@ -130,6 +132,22 @@ class IRProgram:
     flash: Dict[int, int]
     problems: List[str]
     tables: JumpTables = field(default_factory=JumpTables)
+    # Значение указателя (байтовый адрес) -> функция, которую вызовет icall/ijmp.
+    indirect_targets: Dict[int, int] = field(default_factory=dict)
+
+    def has_indirect(self, function: IRFunction) -> bool:
+        """В функции есть вызов или переход по указателю (не таблица переходов)."""
+        return any(
+            self.records[a]["mnemonic"] in INDIRECT_MNEMS
+            and a not in function.indirect and a not in function.tail_calls
+            for a in function.addresses
+        )
+
+    def callees_of(self, entry: int) -> Set[int]:
+        """Прямые вызовы функции и, если есть вызовы по указателю, все их цели."""
+        function = self.functions[entry]
+        indirect = set(self.indirect_targets.values()) if self.has_indirect(function) else set()
+        return function.callees | indirect
 
     def labels_for(self, function: IRFunction) -> Set[int]:
         """Адреса внутри функции, на которые есть переход (нужны метки)."""
@@ -164,6 +182,45 @@ def _function_body(
             indirect.setdefault(jump, set()).update(cases)
             pending.extend(cases)
     return sorted(seen), {jump: sorted(cases) for jump, cases in indirect.items()}
+
+
+def _register_prologue_returns(insns, tables: JumpTables) -> None:
+    """``-mcall-prologues``: ``ijmp`` в конце ``__prologue_saves__`` возвращается к вызвавшему.
+
+    Для каждой функции это таблица из одной ветви: адрес сразу после ее ``jmp``.
+    """
+    for target, constant in prologue_returns(insns, immediate_constants(insns)).items():
+        jump_at = max(constant.low_at, constant.high_at) + 2
+        address = insns[jump_at].target
+        while address in insns and insns[address].mnemonic not in INDIRECT_MNEMS | RETURN_MNEMS:
+            address += insns[address].size
+        if address in insns and insns[address].mnemonic in ("ijmp", "eijmp"):
+            tables.sites[jump_at] = (address, [target])
+
+
+def _indirect_targets(insns, flash, records, reset: int, table_end: int, flash_size: int, tables) -> Dict[int, int]:
+    """Кандидаты для ``icall``: значение указателя -> вызываемая функция.
+
+    Это адреса функций, встречающиеся в данных или в ``ldi``; трамплин ``jmp``
+    перед reset заменяется функцией, на которую он ведёт.
+    """
+    end = application_end(flash, records, flash_size)[0]
+    data_load, load_refs = data_load_start(insns, table_end, flash_size)
+    code = code_region(insns, reset, data_load or end)
+    symbolic = set(load_refs) | {c.low_at for c in prologue_returns(code, immediate_constants(code)).values()}
+    symbolic |= {c.low_at for c in immediate_constants(code) if code[c.low_at].mnemonic == "subi"}
+    referenced = referenced_addresses(
+        code, {a: v for a, v in flash.items() if a < end},
+        {a: int(r["size_bytes"]) for a, r in records.items()}, table_end, reset, symbolic=symbolic,
+        symbolic_words=tables.words,
+    )
+    targets = {}
+    for value in referenced.functions:
+        insn = insns.get(value)
+        callee = insn.target if value < reset and insn is not None and insn.mnemonic == "jmp" else value
+        if callee is not None and callee > reset:
+            targets[value] = callee
+    return targets
 
 
 def _recursive_functions(functions: Mapping[int, IRFunction]) -> Set[int]:
@@ -209,10 +266,10 @@ def build_ir_program(
     vector_size = ordered_vectors[1] if len(ordered_vectors) > 1 else 2
     problems: List[str] = []
 
-    flash = parse_flash_byte_map(raw_asm)
-    tables = find_jump_tables(
-        parse_instructions(raw_asm, mcu_type, f_cpu, get_hardware_defs(mcu_type)), flash
-    )
+    flash = dict(parsed_listing(raw_asm, mcu_type, int(f_cpu))[1])
+    insns = parse_instructions(raw_asm, mcu_type, f_cpu)
+    tables = find_jump_tables(insns, flash)
+    _register_prologue_returns(insns, tables)
 
     def analyze(entries: List[int]) -> AsmReachabilityReport:
         return analyze_asm_reachability(
@@ -254,6 +311,19 @@ def build_ir_program(
     handlers = [v.handler for v in vectors if v.handler is not None]
     report = analyze([reset, *handlers])
     records = {record_address(r): r for r in report.instruction_records}
+    indirect_targets: Dict[int, int] = {}
+    covered = tables.covered_jumps()
+    if any(r["mnemonic"] in INDIRECT_MNEMS and a not in covered for a, r in records.items()):
+        indirect_targets = _indirect_targets(
+            insns, flash, records, reset, table_end, int(profile.get("flash_size", 0)), tables,
+        )
+        report = analyze([reset, *handlers, *sorted(set(indirect_targets.values()))])
+        records = {record_address(r): r for r in report.instruction_records}
+        # Обычная функция не кончается reti: такой «кандидат» — кусок обработчика.
+        indirect_targets = {
+            value: callee for value, callee in indirect_targets.items()
+            if all(records[a]["mnemonic"] != "reti" for a in _function_body(records, flash, callee, tables)[0])
+        }
     for root in [reset, *handlers]:
         if root not in records:
             problems.append(f"Точка входа 0x{root:04X} не является инструкцией ASM.")
@@ -262,7 +332,7 @@ def build_ir_program(
     provided = {int(k): str(v) for k, v in (function_names or {}).items()}
     functions: Dict[int, IRFunction] = {}
     used_names: Set[str] = set()
-    pending = [reset, *handlers]
+    pending = [reset, *handlers, *sorted(set(indirect_targets.values()))]
     while pending:
         entry = pending.pop(0)
         if entry in functions or entry not in records:
@@ -299,4 +369,5 @@ def build_ir_program(
     return IRProgram(
         mcu_type=mcu_type, f_cpu=int(f_cpu), reset_address=reset, table_end=table_end, vectors=vectors,
         report=report, records=records, functions=functions, flash=flash, problems=problems, tables=tables,
+        indirect_targets={v: c for v, c in indirect_targets.items() if c in functions},
     )
