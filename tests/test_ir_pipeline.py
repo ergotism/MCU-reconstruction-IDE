@@ -22,6 +22,9 @@ from core.toolchain_finder import ToolchainPaths
 
 FIXTURE = Path(__file__).parent / "fixtures" / "ir_timer_table.asm"
 RESET, ISR, PICK, MAIN = 0x006C, 0x0094, 0x00B6, 0x00C4
+# ir_mega_switch.cpp: switch через eijmp, конструктор через __tablejump2__, elpm
+MEGA_FIXTURE = FIXTURE.with_name("ir_mega_switch.asm")
+MEGA_SWITCH, MEGA_CTOR, MEGA_TABLEJUMP, EIJMP = 0x0156, 0x01BE, 0x01CC, 0x01DA
 
 
 def _asm(*replacements: tuple[str, str]) -> str:
@@ -34,6 +37,35 @@ def _asm(*replacements: tuple[str, str]) -> str:
 
 def _program(raw_asm: str | None = None, **kwargs):
     return build_ir_program(raw_asm or _asm(), mcu_type="atmega328p", f_cpu=16_000_000, **kwargs)
+
+
+def _mega_program():
+    return build_ir_program(MEGA_FIXTURE.read_text(encoding="utf-8"), mcu_type="atmega2560", f_cpu=16_000_000)
+
+
+def test_ir_program_resolves_switch_tables_and_constructors_on_mega():
+    program = _mega_program()
+    assert not program.problems and not program.report.unresolved_transfers
+    cases = [0x018C, 0x0190, 0x0194, 0x0198, 0x019C, 0x01A0, 0x01B8]
+    assert program.functions[MEGA_SWITCH].indirect == {EIJMP: cases}
+    assert set(cases) <= set(program.functions[MEGA_SWITCH].addresses)
+    assert program.functions[MEGA_TABLEJUMP].tail_calls == {EIJMP: [MEGA_CTOR]}
+    assert program.functions[MEGA_CTOR].callers == {MEGA_TABLEJUMP}
+    listing = render_ir_listing(program, {})
+    for expected in ("switch: L_018C, L_0190", "call sub_01be", "flash[RAMPZ:Z+]"):
+        assert expected in listing
+    assert "switch: L_018C, L_0190" in render_asm_skeleton(program)
+
+
+def test_cpp_for_mega_uses_eind_three_byte_pc_and_far_flash():
+    result = emit_cpp(_mega_program())
+    assert result.ok and not result.unsupported and not result.problems
+    code = result.code
+    assert "switch (((uint32_t)g_eind << 16) | pair(30)) {" in code
+    assert "case 0x00C6: goto L_018C;" in code  # слово 0x00C6 = байт 0x018C
+    assert "case 0x00DF: return fn_sub_01be();" in code
+    assert "push24(" in code and "push16(" not in code
+    assert "fw_lpm(far_z()" in code and "g_rampz = " in code
 
 
 def test_ir_program_follows_vectors_and_calls_only():
@@ -127,6 +159,14 @@ def test_generated_cpp_compiles_for_the_target(tmp_path):
     built = compiler.compile_cpp(emit_cpp(_program()).code, tmp_path / "ir.hex")
     assert built["success"], built.get("error")
     assert 0 < built["flash_used"] <= built["flash_size"] == 32 * 1024
+
+
+def test_generated_mega_cpp_compiles_for_the_target(tmp_path):
+    compiler = CppCompiler()
+    if not (compiler.gpp_path and compiler.objcopy_path):
+        pytest.skip("avr-g++ / avr-objcopy не установлены")
+    built = compiler.compile_cpp(emit_cpp(_mega_program()).code, tmp_path / "ir.hex", mcu_type="atmega2560")
+    assert built["success"], built.get("error")
 
 
 def test_image_larger_than_flash_is_a_failed_build(tmp_path):

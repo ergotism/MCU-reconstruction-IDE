@@ -111,6 +111,60 @@ FW_NOINLINE __attribute__((noreturn)) void restart() {
 }
 """
 
+def _swap(text: str, old: str, new: str) -> str:
+    assert old in text, old
+    return text.replace(old, new)
+
+
+def core_runtime(register_qualifier: str, far_flash: bool, wide_pc: bool) -> str:
+    """Базовая поддержка под конкретный МК.
+
+    ``far_flash`` — flash больше 64 КБ: адреса инструкций 32-битные, есть RAMPZ и ``elpm``.
+    ``wide_pc`` — flash больше 128 КБ: адрес возврата 3 байта, есть EIND.
+    Регистры RAMPZ и EIND эмулируются: настоящие нужны самой сгенерированной программе.
+    """
+    text = CORE_RUNTIME.replace("FW_REG ", register_qualifier)
+    if far_flash:
+        text = _swap(text, "uint16_t at", "uint32_t at")
+        text = _swap(text, "static volatile uint16_t trap_address;        // где произошла явная остановка\n",
+                     "static volatile uint32_t trap_address;        // где произошла явная остановка\n"
+                     "static volatile uint8_t g_rampz;              // RAMPZ прошивки: банк 64 КБ для elpm\n")
+        text = _swap(text, "  r[lo + 1] = (uint8_t)(v >> 8);\n}\n",
+                     "  r[lo + 1] = (uint8_t)(v >> 8);\n}\n"
+                     "FW_INLINE uint32_t far_z() { return ((uint32_t)g_rampz << 16) | pair(30); }\n"
+                     "FW_INLINE void set_far_z(uint32_t v) {\n"
+                     "  g_rampz = (uint8_t)(v >> 16);\n"
+                     "  set_pair(30, (uint16_t)v);\n"
+                     "}\n")
+    virtual = ([(0x5B, "g_rampz")] if far_flash else []) + ([(0x5C, "g_eind")] if wide_pc else [])
+    if virtual:
+        text = _swap(text, "    if (a == 0x5F) return sreg_get();\n", "    if (a == 0x5F) return sreg_get();\n"
+                     + "".join(f"    if (a == 0x{a:02X}) return {name};\n" for a, name in virtual))
+        text = _swap(text, "  else if (a == 0x5F) sreg_set(v);\n", "  else if (a == 0x5F) sreg_set(v);\n"
+                     + "".join(f"  else if (a == 0x{a:02X}) {name} = v;\n" for a, name in virtual))
+    if wide_pc:
+        text = _swap(text, "g_rampz;              // RAMPZ прошивки: банк 64 КБ для elpm\n",
+                     "g_rampz;              // RAMPZ прошивки: банк 64 КБ для elpm\n"
+                     "static volatile uint8_t g_eind;               // EIND прошивки: для eijmp\n")
+        start, end = text.index("FW_NOINLINE void push16("), text.index("// Переход на адрес 0")
+        text = text[:start] + _PC24 + text[end:]
+    return text
+
+
+_PC24 = """FW_NOINLINE void push24(uint32_t v, uint32_t at) {
+  push8((uint8_t)v, at);
+  push8((uint8_t)(v >> 8), at);
+  push8((uint8_t)(v >> 16), at);
+}
+FW_NOINLINE uint32_t pop24(uint32_t at) {
+  const uint8_t top = pop8(at);
+  const uint8_t hi = pop8(at);
+  const uint8_t lo = pop8(at);
+  return ((uint32_t)top << 16) | ((uint16_t)hi << 8) | lo;
+}
+
+"""
+
 ALU_RUNTIME = r"""
 // Двухоперандные операции без входного переноса.
 #define FW_BINARY(name, op)                                                        \

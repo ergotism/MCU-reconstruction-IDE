@@ -13,7 +13,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from core.analysis.avr_hardware_defs import get_hardware_defs
 from core.analysis.dataflow import parse_disp_operand, parse_imm, parse_ptr_operand, parse_reg
-from core.analysis.ir_cpp_runtime import ALU_RUNTIME, CORE_RUNTIME
+from core.analysis.ir_cpp_runtime import ALU_RUNTIME, core_runtime
 from core.analysis.ir_program import (
     CALL_MNEMS,
     INDIRECT_MNEMS,
@@ -46,7 +46,9 @@ _FLAG_OPS = {
 _FLAG_OPS.update({"set": (T, 1), "clt": (T, 0)})
 # Регистры с жёстким окном в несколько тактов: построчный перевод его не сохранит.
 _TIMED_REGISTERS = {"WDTCSR", "WDTCR", "CLKPR", "SPMCSR", "SPMCR"}
-_MAX_PC_FLASH = 128 * 1024  # выше — трёхбайтный адрес возврата
+_MAX_PC_FLASH = 128 * 1024  # выше — трёхбайтный адрес возврата и регистр EIND
+_NEAR_FLASH = 64 * 1024     # выше — 32-битные адреса flash, RAMPZ и elpm
+_FLASH_CHUNK = 0x4000       # массивы на дальней flash режутся: объект не длиннее 32 КБ
 _CPP_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -145,12 +147,17 @@ class _Translator:
         self.bootloader_size = int(profile.get("bootloader_size", 0))
         self.hw = get_hardware_defs(program.mcu_type)
         ram_start = next((a for a in range(0x40, 0x1000) if self.hw and self.hw.is_sram(a)), None)
+        self.far_flash = self.flash_size > _NEAR_FLASH
+        self.wide_pc = self.flash_size > _MAX_PC_FLASH
+        self.push, self.pop = ("push24", "pop24") if self.wide_pc else ("push16", "pop16")
+        # Эти регистры нужны и самой сгенерированной программе, поэтому прошивке даются копии.
+        self.virtual = {**({0x5B: "g_rampz"} if self.far_flash else {}),
+                        **({0x5C: "g_eind"} if self.wide_pc else {})}
         self.problems: List[str] = list(program.problems)
         self.unsupported: Dict[int, str] = {}
-        if not ram_start or not self.sram_size or self.flash_size > _MAX_PC_FLASH:
+        if not ram_start or not self.sram_size:
             self.problems.append(
-                f"MCU {program.mcu_type} не поддерживается генератором "
-                "(нужен классический AVR с двухбайтным адресом возврата)."
+                f"MCU {program.mcu_type} не поддерживается генератором (нужен классический AVR)."
             )
             ram_start = ram_start or 0x100
         if program.report.truncated:
@@ -191,7 +198,7 @@ class _Translator:
         raise _Unsupported(f"адрес данных 0x{address:04X} вне отображённой SRAM")
 
     def _read(self, address: int) -> str:
-        special = {0x5D: "(uint8_t)vsp", 0x5E: "(uint8_t)(vsp >> 8)", 0x5F: "sreg_get()"}
+        special = {0x5D: "(uint8_t)vsp", 0x5E: "(uint8_t)(vsp >> 8)", 0x5F: "sreg_get()", **self.virtual}
         return special.get(address) or self._cell(address)
 
     def _check_timed(self, address: int) -> None:
@@ -206,16 +213,18 @@ class _Translator:
             return f"vsp_set((uint16_t)((vsp & 0x00FF) | ((uint16_t){value} << 8)));"
         if address == 0x5F:
             return f"sreg_set({value});"
+        if address in self.virtual:
+            return f"{self.virtual[address]} = {value};"
         self._check_timed(address)
         return f"{self._cell(address)} = {value};"
 
     def _io_read(self, io: int) -> str:
-        if io >= 0x3D:
+        if io >= 0x3D or io + 0x20 in self.virtual:
             return self._read(io + 0x20)
         return f"_SFR_IO8(0x{io:02X})"
 
     def _io_write(self, io: int, value: str) -> str:
-        if io >= 0x3D:
+        if io >= 0x3D or io + 0x20 in self.virtual:
             return self._write(io + 0x20, value)
         self._check_timed(io + 0x20)
         return f"_SFR_IO8(0x{io:02X}) = {value};"
@@ -238,7 +247,8 @@ class _Translator:
         """Маска флагов, используемых после каждой инструкции функции."""
         records, flash = self.program.records, self.program.flash
         body = set(function.addresses)
-        successors = {a: [s for s in successor_addresses(a, records, flash) if s in body] for a in body}
+        successors = {a: [s for s in successor_addresses(a, records, flash, function.indirect) if s in body]
+                      for a in body}
         live_in = {a: 0 for a in body}
         live_out = {a: 0 for a in body}
         changed = True
@@ -250,7 +260,7 @@ class _Translator:
                 out = 0
                 for successor in successors[address]:
                     out |= live_in[successor]
-                if mnemonic in RETURN_MNEMS or is_restart(record):
+                if mnemonic in RETURN_MNEMS or is_restart(record) or address in function.tail_calls:
                     out = ALL_FLAGS
                 value = _flags_read(mnemonic, ops) | (out & ~_flags_written(mnemonic, ops))
                 if value != live_in[address] or out != live_out[address]:
@@ -288,7 +298,7 @@ class _Translator:
             if any(
                 successor in inner
                 for a in function.addresses if a not in body and a != branch
-                for successor in successor_addresses(a, records, flash)
+                for successor in successor_addresses(a, records, flash, function.indirect)
             ) or function.entry in inner:
                 continue
             loops[start] = (body, branch)
@@ -374,6 +384,17 @@ class _Translator:
             self.uses_alu = True
             return [text]
 
+        if address in self.program.tables.unresolved:
+            raise _Unsupported("таблица переходов не распознана: цели неизвестны")
+        if mnemonic in {"ijmp", "eijmp"} and (address in function.indirect or address in function.tail_calls):
+            cases = [f"  case 0x{t // 2:04X}: goto {label(t)};" for t in function.indirect.get(address, [])]
+            for target in function.tail_calls.get(address, []):  # конструктор вернётся вызвавшему
+                callee = self.program.functions.get(target)
+                if callee is None:
+                    raise _Unsupported(f"вызываемая функция 0x{target:04X} не разобрана")
+                cases.append(f"  case 0x{target // 2:04X}: return {cpp_function_name(callee)}();")
+            z = "((uint32_t)g_eind << 16) | pair(30)" if mnemonic == "eijmp" else "pair(30)"
+            return [f"switch ({z}) {{", *cases, f"  default: trap({at});", "}"]
         if mnemonic in INDIRECT_MNEMS:
             raise _Unsupported("косвенный переход/вызов: цель неизвестна статически")
         if mnemonic in CALL_MNEMS:
@@ -382,13 +403,14 @@ class _Translator:
             target = call_target(record)
             if target is None:
                 if record_target(record) == following:
-                    return [f"push16(0x{following // 2:04X}, {at});  // резервирование 2 байт стека"]
+                    size_note = "3 байт" if self.wide_pc else "2 байт"
+                    return [f"{self.push}(0x{following // 2:04X}, {at});  // резервирование {size_note} стека"]
                 raise _Unsupported("цель вызова не определена")
             callee = self.program.functions.get(target)
             if callee is None:
                 raise _Unsupported(f"вызываемая функция 0x{target:04X} не разобрана")
             word = f"0x{following // 2:04X}"
-            return [f"push16({word}, {at});", f"if ({cpp_function_name(callee)}() != {word}) trap({at});"]
+            return [f"{self.push}({word}, {at});", f"if ({cpp_function_name(callee)}() != {word}) trap({at});"]
         if mnemonic in JUMP_MNEMS:
             if is_restart(record):
                 return ["restart();"]
@@ -398,12 +420,12 @@ class _Translator:
         if mnemonic == "ret":
             if function.is_isr:
                 raise _Unsupported("ret в обработчике прерывания (не переводится)")
-            return [f"return pop16({at});"]
+            return [f"return {self.pop}({at});"]
         if mnemonic == "reti":
             if not function.is_isr:
                 raise _Unsupported("reti вне обработчика прерывания")
-            # Снимает 2 байта, зарезервированные при входе в прерывание (I ставит reti из ISR()).
-            return ["vsp_set((uint16_t)(vsp + 2));", "return 0;"]
+            # Снимает адрес, зарезервированный при входе в прерывание (I ставит reti из ISR()).
+            return [f"vsp_set((uint16_t)(vsp + {3 if self.wide_pc else 2}));", "return 0;"]
         if mnemonic in _BRANCHES:
             bit, expected = _BRANCHES[mnemonic]
             test = f"sr & 0x{bit:02X}"
@@ -496,17 +518,20 @@ class _Translator:
             return [self._write(_data_address(ops[0]), f"r[{reg(1)}]")]
         if mnemonic in {"ld", "ldd", "st", "std"}:
             return self._pointer_access(mnemonic, ops, at)
-        if mnemonic == "lpm":
+        if mnemonic == "lpm" or mnemonic == "elpm" and self.far_flash:
             self.uses_lpm = True
+            z = "far_z()" if mnemonic == "elpm" else "pair(30)"  # elpm читает по RAMPZ:Z
             if not ops:
-                return [f"r[0] = fw_lpm(pair(30), {at});"]
+                return [f"r[0] = fw_lpm({z}, {at});"]
             d = reg(0)
             pointer = parse_ptr_operand(ops[1])
             if pointer is None or pointer[0] != 30 or pointer[1] == "-":
-                raise _Unsupported("неподдерживаемая форма lpm")
+                raise _Unsupported(f"неподдерживаемая форма {mnemonic}")
+            if pointer[1] == "+" and mnemonic == "elpm":
+                return [f"{{ const uint32_t p = far_z(); r[{d}] = fw_lpm(p, {at}); set_far_z(p + 1); }}"]
             if pointer[1] == "+":
                 return [f"{{ const uint16_t p = pair(30); r[{d}] = fw_lpm(p, {at}); set_pair(30, p + 1); }}"]
-            return [f"r[{d}] = fw_lpm(pair(30), {at});"]
+            return [f"r[{d}] = fw_lpm({z}, {at});"]
         if mnemonic == "push":
             return [f"push8(r[{reg(0)}], {at});"]
         if mnemonic == "pop":
@@ -552,9 +577,6 @@ class _Translator:
                 for address in self.program.functions[entry].addresses:
                     record = self.program.records[address]
                     if record["mnemonic"] in CALL_MNEMS:  # регистры вызова — из тела функции
-                        target = call_target(record)
-                        if target in self.program.functions:
-                            used |= exposed(target)
                         continue
                     used.update(record.get("register_reads", []))
                     used.update(record.get("register_writes", []))
@@ -562,6 +584,9 @@ class _Translator:
                         pushed.update(record["operands"][:1])
                     elif record["mnemonic"] == "pop":
                         popped.update(record["operands"][:1])
+                for target in self.program.functions[entry].callees:
+                    if target in self.program.functions:
+                        used |= exposed(target)
                 memo[entry] = used - (pushed & popped)
             return memo[entry]
 
@@ -571,13 +596,11 @@ class _Translator:
             seen.add(entry)
             for address in self.program.functions[entry].addresses:
                 record = self.program.records[address]
-                if record["mnemonic"] in CALL_MNEMS:
-                    target = call_target(record)
-                    if target in self.program.functions and writes_flags(target, seen):
-                        return True
-                elif record["mnemonic"] != "reti" and _flags_written(record["mnemonic"], record["operands"]):
+                if record["mnemonic"] not in CALL_MNEMS | {"reti"} \
+                        and _flags_written(record["mnemonic"], record["operands"]):
                     return True
-            return False
+            return any(target in self.program.functions and writes_flags(target, seen)
+                       for target in self.program.functions[entry].callees)
 
         def restores_sreg(entry: int) -> bool:
             """`in rS, SREG` раньше первого изменения флагов и `out SREG, rS` в обработчике."""
@@ -652,7 +675,8 @@ class _Translator:
                 self.unsupported[address] = str(exc) or "некорректные операнды"
                 code, following = [], address + record["size_bytes"]
             if address not in loops and any(
-                target <= address for target in successor_addresses(address, records, program.flash)
+                target <= address
+                for target in successor_addresses(address, records, program.flash, function.indirect)
             ):
                 lines.append("  loop_sync();")
             if code:
@@ -668,7 +692,7 @@ class _Translator:
                 next_index += 1
             next_emitted = order[next_index] if next_index < len(order) else None
             falls = not (
-                record["mnemonic"] in RETURN_MNEMS or record["mnemonic"] in JUMP_MNEMS
+                record["mnemonic"] in RETURN_MNEMS | JUMP_MNEMS | {"ijmp", "eijmp"}
                 or is_restart(record)
             )
             if falls:
@@ -683,7 +707,7 @@ class _Translator:
         return self._ensure_labels(lines, function, order)
 
     def _ensure_labels(self, lines: List[str], function: IRFunction, order: List[int]) -> List[str]:
-        referenced = set(re.findall(r"goto (L_[0-9A-F]{4});", "\n".join(lines)))
+        referenced = set(re.findall(r"goto (L_[0-9A-F]{4,6});", "\n".join(lines)))
         defined = {line[:-1] for line in lines if line.startswith("L_") and line.endswith(":")}
         missing = referenced - defined
         for name in sorted(missing):
@@ -698,7 +722,7 @@ class _Translator:
     # --- данные flash -------------------------------------------------------
 
     def flash_segments(self) -> List[Tuple[int, bytes]]:
-        """Байты flash, которые может прочитать ``lpm``."""
+        """Байты flash, которые может прочитать ``lpm``/``elpm``."""
         records, flash = self.program.records, self.program.flash
         ranges: List[Tuple[int, int]] = []
         dynamic = False
@@ -706,15 +730,15 @@ class _Translator:
             body = set(function.addresses)
             for address in function.addresses:
                 record = records[address]
-                if record["mnemonic"] != "lpm":
+                if record["mnemonic"] not in {"lpm", "elpm"}:
                     continue
-                pending = list(successor_addresses(address, records, flash))
+                pending = list(successor_addresses(address, records, flash, function.indirect))
                 seen: Set[int] = set()
                 while pending:
                     current = pending.pop()
                     if current in body and current not in seen:
                         seen.add(current)
-                        pending.extend(successor_addresses(current, records, flash))
+                        pending.extend(successor_addresses(current, records, flash, function.indirect))
                 effects = [e for e in record.get("memory_effects", []) if e.get("space") == "flash"]
                 if address in seen or not effects or not all(
                     e.get("resolved") and "address" in e for e in effects
@@ -743,19 +767,23 @@ class _Translator:
         return segments
 
 
-def _flash_code(segments: List[Tuple[int, bytes]]) -> List[str]:
+def _flash_code(segments: List[Tuple[int, bytes]], far: bool) -> List[str]:
     lines = ["// Байты исходной прошивки, читаемые через lpm (таблицы PROGMEM, начальные значения .data)."]
+    if far:
+        segments = [(start + i, data[i:i + _FLASH_CHUNK])
+                    for start, data in segments for i in range(0, len(data), _FLASH_CHUNK)]
     for start, data in segments:
         lines.append(f"static const uint8_t flash_{start:04X}[] PROGMEM = {{")
         for offset in range(0, len(data), 16):
             lines.append("  " + ", ".join(f"0x{b:02X}" for b in data[offset:offset + 16]) + ",")
         lines.append("};")
-    lines.append("FW_NOINLINE uint8_t fw_lpm(uint16_t a, uint16_t at) {")
+    bits = "uint32_t" if far else "uint16_t"
+    lines.append(f"FW_NOINLINE uint8_t fw_lpm({bits} a, {bits} at) {{")
     for start, data in segments:
-        lines.append(
-            f"  if ((uint16_t)(a - 0x{start:04X}) < 0x{len(data):04X}) "
-            f"return pgm_read_byte(&flash_{start:04X}[(uint16_t)(a - 0x{start:04X})]);"
-        )
+        offset = f"({bits})(a - 0x{start:04X})"
+        read = (f"pgm_read_byte_far(pgm_get_far_address(flash_{start:04X}) + {offset})" if far
+                else f"pgm_read_byte(&flash_{start:04X}[{offset}])")
+        lines.append(f"  if ({offset} < 0x{len(data):04X}) return {read};")
     lines += ["  trap(at);", "}"]
     return lines
 
@@ -774,13 +802,15 @@ def emit_cpp(program: IRProgram) -> CppEmitResult:
         return CppEmitResult(None, problems, dict(sorted(translator.unsupported.items())))
 
     register_qualifier = "volatile " if translator.isr_leaves_state_visible() else ""
+    pc_type = "uint32_t" if translator.wide_pc else "uint16_t"
     handlers = ", ".join(v.name for v in program.vectors if v.handler is not None) or "нет"
     lines = [
         "// C++, сгенерированный из IR: статический перевод инструкция-в-инструкцию.",
         "// Это НЕ исходный код прошивки: регистры, флаги, стек и SRAM эмулируются в массивах.",
         f"// MCU {program.mcu_type} · reset 0x{program.reset_address:04X} · прерывания: {handlers}",
         "// Поведение не проверено: соберите и сравните с оригиналом (PICSimLab).",
-        "// Длительности, заданные счётом тактов (кроме простых циклов задержки), не сохраняются.",
+        "// Код в несколько раз медленнее оригинала. Длительности, заданные счётом тактов (кроме простых",
+        "// циклов задержки), не сохраняются: pulseIn, SoftwareSerial и Servo ведут себя иначе.",
         "// Обращение вне отображённой памяти останавливает МК: адрес в fw::trap_address.",
         "#include <avr/io.h>",
         "#include <avr/interrupt.h>",
@@ -798,20 +828,20 @@ def emit_cpp(program: IRProgram) -> CppEmitResult:
         f"constexpr uint16_t kDataSize = 0x{translator.data_size:04X};",
         f"constexpr uint16_t kStackSize = 0x{translator.stack_size:04X};",
         f"constexpr uint16_t kStackBase = 0x{translator.ram_end - translator.stack_size + 1:04X};",
-        CORE_RUNTIME.replace("FW_REG ", register_qualifier).rstrip(),
+        core_runtime(register_qualifier, translator.far_flash, translator.wide_pc).rstrip(),
     ]
     if translator.uses_alu:
         lines.append(ALU_RUNTIME.rstrip())
     if segments:
-        lines += ["", *_flash_code(segments)]
+        lines += ["", *_flash_code(segments, translator.far_flash)]
     lines.append("")
-    lines += [f"static uint16_t {cpp_function_name(f)}();" for f in functions]
+    lines += [f"static {pc_type} {cpp_function_name(f)}();" for f in functions]
     for function in functions:
         callers = ", ".join(program.functions[a].name for a in sorted(function.callers))
         lines += [
             "",
             f"// {function.name} @ 0x{function.entry:04X}" + (f", вызывается из: {callers}" if callers else ""),
-            f"static uint16_t {cpp_function_name(function)}() {{",
+            f"static {pc_type} {cpp_function_name(function)}() {{",
             *bodies[function.entry],
             "}",
         ]
@@ -822,7 +852,7 @@ def emit_cpp(program: IRProgram) -> CppEmitResult:
             continue
         lines += [
             f"ISR(__vector_{vector.number}) {{  // {vector.name}",
-            "  fw::vsp_set((uint16_t)(fw::vsp - 2));  // место адреса прерванного кода",
+            f"  fw::vsp_set((uint16_t)(fw::vsp - {3 if translator.wide_pc else 2}));  // место адреса прерванного кода",
             f"  (void)fw::{cpp_function_name(program.functions[vector.handler])}();",
             "}",
             "",

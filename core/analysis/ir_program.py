@@ -7,13 +7,15 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Set
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from core.analysis.asm_reachability import (
     AsmReachabilityReport,
     analyze_asm_reachability,
     parse_flash_byte_map,
 )
+from core.analysis.avr_hardware_defs import get_hardware_defs
+from core.analysis.avr_jump_tables import JumpTables, find_jump_tables, parse_instructions
 from core.mcu_profiles import get_mcu_profile
 
 SKIP_MNEMS = frozenset({"cpse", "sbic", "sbis", "sbrc", "sbrs"})
@@ -70,14 +72,20 @@ def instruction_size_at(address: int, records: Mapping[int, Mapping[str, Any]], 
 
 
 def successor_addresses(
-    address: int, records: Mapping[int, Mapping[str, Any]], flash: Mapping[int, int]
+    address: int, records: Mapping[int, Mapping[str, Any]], flash: Mapping[int, int],
+    indirect: Optional[Mapping[int, List[int]]] = None,
 ) -> List[int]:
-    """Преемники инструкции внутри функции (вызовы не раскрываются)."""
+    """Преемники инструкции внутри функции (вызовы не раскрываются).
+
+    ``indirect`` — ветви таблиц переходов этой функции (``IRFunction.indirect``).
+    """
     record = records[address]
     mnemonic = record["mnemonic"]
     following = address + int(record["size_bytes"])
     target = record_target(record)
-    if mnemonic in RETURN_MNEMS or mnemonic in {"ijmp", "eijmp"} or is_restart(record):
+    if mnemonic in {"ijmp", "eijmp"}:
+        return list((indirect or {}).get(address, ()))
+    if mnemonic in RETURN_MNEMS or is_restart(record):
         return []
     if mnemonic in JUMP_MNEMS:
         return [] if target is None else [target]
@@ -97,6 +105,8 @@ class IRFunction:
     callers: Set[int] = field(default_factory=set)
     is_isr: bool = False
     is_reset: bool = False
+    indirect: Dict[int, List[int]] = field(default_factory=dict)    # ijmp/eijmp -> ветви switch
+    tail_calls: Dict[int, List[int]] = field(default_factory=dict)  # ijmp/eijmp -> конструкторы
 
 
 @dataclass
@@ -119,6 +129,7 @@ class IRProgram:
     functions: Dict[int, IRFunction]
     flash: Dict[int, int]
     problems: List[str]
+    tables: JumpTables = field(default_factory=JumpTables)
 
     def labels_for(self, function: IRFunction) -> Set[int]:
         """Адреса внутри функции, на которые есть переход (нужны метки)."""
@@ -126,7 +137,7 @@ class IRProgram:
         body = set(function.addresses)
         for index, address in enumerate(function.addresses):
             following = function.addresses[index + 1] if index + 1 < len(function.addresses) else None
-            for successor in successor_addresses(address, self.records, self.flash):
+            for successor in successor_addresses(address, self.records, self.flash, function.indirect):
                 is_fallthrough = successor == following == address + int(self.records[address]["size_bytes"])
                 if successor in body and not is_fallthrough:
                     labels.add(successor)
@@ -135,8 +146,12 @@ class IRProgram:
         return labels
 
 
-def _function_body(records: Mapping[int, Mapping[str, Any]], flash: Mapping[int, int], entry: int) -> List[int]:
+def _function_body(
+    records: Mapping[int, Mapping[str, Any]], flash: Mapping[int, int], entry: int, tables: JumpTables
+) -> Tuple[List[int], Dict[int, List[int]]]:
+    """Адреса функции и ветви её таблиц переходов: цели зависят от того, какие switch в ней есть."""
     seen: Set[int] = set()
+    indirect: Dict[int, Set[int]] = {}
     pending = [entry]
     while pending:
         address = pending.pop()
@@ -144,7 +159,11 @@ def _function_body(records: Mapping[int, Mapping[str, Any]], flash: Mapping[int,
             continue
         seen.add(address)
         pending.extend(successor_addresses(address, records, flash))
-    return sorted(seen)
+        if address in tables.sites:
+            jump, cases = tables.sites[address]
+            indirect.setdefault(jump, set()).update(cases)
+            pending.extend(cases)
+    return sorted(seen), {jump: sorted(cases) for jump, cases in indirect.items()}
 
 
 def _recursive_functions(functions: Mapping[int, IRFunction]) -> Set[int]:
@@ -190,9 +209,15 @@ def build_ir_program(
     vector_size = ordered_vectors[1] if len(ordered_vectors) > 1 else 2
     problems: List[str] = []
 
+    flash = parse_flash_byte_map(raw_asm)
+    tables = find_jump_tables(
+        parse_instructions(raw_asm, mcu_type, f_cpu, get_hardware_defs(mcu_type)), flash
+    )
+
     def analyze(entries: List[int]) -> AsmReachabilityReport:
         return analyze_asm_reachability(
-            raw_asm, entries, mcu_type=mcu_type, f_cpu=f_cpu, prune_constant_branches=False
+            raw_asm, entries, mcu_type=mcu_type, f_cpu=f_cpu, prune_constant_branches=False,
+            table_targets=tables.edges(), table_jumps=tables.covered_jumps(),
         )
 
     probe = {record_address(r): r for r in analyze(ordered_vectors or [0]).instruction_records}
@@ -229,7 +254,6 @@ def build_ir_program(
     handlers = [v.handler for v in vectors if v.handler is not None]
     report = analyze([reset, *handlers])
     records = {record_address(r): r for r in report.instruction_records}
-    flash = parse_flash_byte_map(raw_asm)
     for root in [reset, *handlers]:
         if root not in records:
             problems.append(f"Точка входа 0x{root:04X} не является инструкцией ASM.")
@@ -250,12 +274,18 @@ def build_ir_program(
         if name in used_names:
             name = f"{name}_{entry:04x}"
         used_names.add(name)
+        addresses, indirect = _function_body(records, flash, entry, tables)
         function = IRFunction(
-            entry, name, _function_body(records, flash, entry),
-            is_isr=entry in handlers, is_reset=entry == reset,
+            entry, name, addresses, is_isr=entry in handlers, is_reset=entry == reset, indirect=indirect,
         )
         functions[entry] = function
         function.callees.update(t for t in (call_target(records[a]) for a in function.addresses) if t is not None)
+        jump = tables.entries.get(entry)  # функция __tablejump2__: переход на конструктор
+        if jump in function.addresses:
+            targets = sorted({t for start, ctors in tables.calls.values() if start == entry for t in ctors})
+            if targets:
+                function.tail_calls[jump] = targets
+                function.callees.update(targets)
         pending.extend(sorted(function.callees))
     for function in functions.values():
         for target in function.callees:
@@ -268,5 +298,5 @@ def build_ir_program(
 
     return IRProgram(
         mcu_type=mcu_type, f_cpu=int(f_cpu), reset_address=reset, table_end=table_end, vectors=vectors,
-        report=report, records=records, functions=functions, flash=flash, problems=problems,
+        report=report, records=records, functions=functions, flash=flash, problems=problems, tables=tables,
     )
