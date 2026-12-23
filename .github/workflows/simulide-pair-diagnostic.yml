@@ -176,6 +176,12 @@ jobs:
                           for addr, value in image.byte_map.items():
                               if addr < len(expected): expected[addr] = value
                           digest = hashlib.sha256(expected).hexdigest()
+                          reference = load_firmware_image(root / 'reference/convey15.hex')
+                          expected_reference = bytearray(b'\xff') * (2 * words)
+                          for addr, value in reference.byte_map.items():
+                              if addr < len(expected_reference): expected_reference[addr] = value
+                          print('::notice title=Reference Flash identity for exclusion::'
+                                f'expected reference={hashlib.sha256(expected_reference).hexdigest()}')
                           print('::notice title=Loaded candidate Flash identity::'
                                 f'expected={digest}; before={observed.get("flash_sha256_before_sim")}; '
                                 f'after-start={observed.get("flash_sha256_after_start")}; '
