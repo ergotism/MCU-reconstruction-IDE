@@ -161,6 +161,22 @@ jobs:
                   comparison = json.loads(Path(report['report_path']).read_text())
                   mismatch = comparison['mismatches'][:5]
                   detail += '; ' + str(mismatch)[:360]
+                  if 'runs' in comparison:
+                      from core.hex_utils import load_firmware_image
+                      import hashlib
+                      image = load_firmware_image(root / 'candidate/candidate.hex')
+                      observed = comparison['runs'][1]['response']
+                      words = observed.get('flash_size_words', 0)
+                      if 0 < words <= 131072:
+                          expected = bytearray(b'\xff') * (2 * words)
+                          for addr, value in image.byte_map.items():
+                              if addr < len(expected): expected[addr] = value
+                          digest = hashlib.sha256(expected).hexdigest()
+                          print('::notice title=Loaded candidate Flash identity::'
+                                f'expected={digest}; before={observed.get("flash_sha256_before_sim")}; '
+                                f'after-start={observed.get("flash_sha256_after_start")}; '
+                                f'after-run={observed.get("flash_sha256_after_run")}; '
+                                f'words={words}')
                   if 'physical_sp_original' in comparison:
                       for name in ('original', 'reconstructed'):
                           sp = comparison[f'physical_sp_{name}']

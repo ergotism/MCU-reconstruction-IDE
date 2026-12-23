@@ -309,7 +309,7 @@ new file mode 100644
 index 0000000..ef6e2a9
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,398 @@
+@@ -0,0 +1,414 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -344,6 +344,15 @@ index 0000000..ef6e2a9
 +    if (!file.open(QIODevice::ReadOnly)) return {};
 +    QCryptographicHash hash(QCryptographicHash::Sha256);
 +    while (!file.atEnd()) hash.addData(file.read(65536));
++    return QString::fromLatin1(hash.result().toHex());
++}
++QString hashFlash(eMcu* selected) {
++    QCryptographicHash hash(QCryptographicHash::Sha256);
++    for (uint32_t pc = 0; pc < selected->flashSize(); ++pc) {
++        const uint16_t word = selected->getFlashValue(pc);
++        const char bytes[2] = {char(word & 0xFF), char(word >> 8)};
++        hash.addData(bytes, 2);
++    }
 +    return QString::fromLatin1(hash.result().toHex());
 +}
 +int fail(const QString &reason) {
@@ -554,6 +563,7 @@ index 0000000..ef6e2a9
 +    }
 +    auto* sim = Simulator::self();
 +    auto* selected = mcu->automationDataSpace();
++    const QString flashBeforeSim = hashFlash(selected);
 +    const auto spl = selected->getRegAddress("SPL");
 +    const auto sph = selected->getRegAddress("SPH");
 +    const auto ramSize = selected->ramSize();
@@ -619,6 +629,7 @@ index 0000000..ef6e2a9
 +        }
 +    });
 +    sim->startSim(false, true);
++    const QString flashAfterStart = hashFlash(selected);
 +    for (VoltSource* source : sources) source->updateStep();
 +    for (auto it=samples.begin(); it!=samples.end(); ++it) {
 +        if (!it.value()->pin->getEnode()) return fail("Disconnected capture node");
@@ -668,6 +679,7 @@ index 0000000..ef6e2a9
 +        it.value()->record();
 +        if (it.value()->edges.size() > 200000) return fail("Capture overflow");
 +    }
++    const QString flashAfterRun = hashFlash(selected);
 +    if (!spSamples) return fail("No selected AVR instruction was observed");
 +    if (serialOverflow) return fail("UART capture exceeded 64 KiB");
 +    if (hasUart && serialTx.isEmpty()) return fail("No UART response was received");
@@ -679,6 +691,10 @@ index 0000000..ef6e2a9
 +    sim->stopSim();
 +    QJsonObject reply{{"protocol", protocol}, {"circuit_sha256", hashFile(circuit)},
 +        {"firmware_sha256", hashFile(firmware)}, {"mcu", req.value("mcu")},
++        {"flash_size_words", int(selected->flashSize())},
++        {"flash_sha256_before_sim", flashBeforeSim},
++        {"flash_sha256_after_start", flashAfterStart},
++        {"flash_sha256_after_run", flashAfterRun},
 +        {"circ_id", req.value("circ_id")}, {"applied_inputs", applied},
 +        {"simulation_time_s", duration}, {"vcd_path", output}, {"vcd_sha256", hashFile(output)},
 +        {"physical_sp_samples", QJsonObject{{"count", double(spSamples)},
