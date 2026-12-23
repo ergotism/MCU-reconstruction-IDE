@@ -112,7 +112,9 @@ def _select(text: str, circ_id: str, expected_mcu: str) -> tuple[re.Match[str], 
              attrs.get("model", "").lower(), attrs.get("itemtype", "").lower(),
              circ_id.rsplit("-", 1)[0].lower()}
     expected = expected_mcu.lower()
-    allowed = _MCU_NAMES.get(expected, {expected, expected.removesuffix("p")})
+    allowed = _MCU_NAMES.get(expected, {expected, expected.removesuffix("p"),
+                                         expected.removeprefix("at"),
+                                         expected.removeprefix("at").removesuffix("p")})
     if not names & allowed:
         raise SimulIDEError(
             f"В схеме MCU {circ_id!r} ({attrs.get('model') or attrs.get('id') or attrs.get('label')}); "

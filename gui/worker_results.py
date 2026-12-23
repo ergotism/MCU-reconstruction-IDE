@@ -474,11 +474,55 @@ class WorkerResultsMixin:
                 "\n\nСравнение содержимого Flash (не поведения): "
                 + json.dumps(res.get("flash_equal", {}), ensure_ascii=False)
                 + f"\nПротокол подготовки: {res['manifest']}"
-                + "\n\nОткройте каждую схему в SimulIDE, нажмите Play, сравните D13/PB5 "
+                + "\n\nОткройте каждую схему в SimulIDE, нажмите Play, сравните нужные контакты "
                 "при одинаковой частоте, EEPROM, входах и времени симуляции. "
                 "SR2 не предоставляет интерфейс удалённого чтения I/O: совпадение не подтверждено."
                 + ("\n\n" + res["clock_warning"] if res.get("clock_warning") else "")
                 + "".join("\n" + w for r in runs for w in r.get("warnings", [])))
+
+        elif w_type == "simulide_auto_verify":
+            report = res["report"]
+            if report["mismatch_count"]:
+                title = f"SimulIDE I/O: различия ({report['mismatch_count']})"
+                QMessageBox.warning(self, title,
+                    json.dumps(report["mismatches"][:12], ensure_ascii=False, indent=2)
+                    + f"\n\nОтчёт: {res['report_path']}")
+            elif report["inconclusive"]:
+                title = "SimulIDE I/O: неопределённо"
+                QMessageBox.warning(self, title, "Недостаточно наблюдений/есть неопределённые каналы.\n"
+                                    + f"Отчёт: {res['report_path']}")
+            else:
+                title = "SimulIDE I/O: наблюдаемые каналы совпали"
+                QMessageBox.information(self, title,
+                    "Два изолированных запуска выполнили один сценарий; совпали только "
+                    "выбранные цифровые каналы. Это не доказательство полной эквивалентности.\n"
+                    + f"Отчёт: {res['report_path']}")
+            self.statusBar().showMessage(title)
+
+        elif w_type == "simulide_vcd_compare":
+            report = res["report"]
+            mismatches = report["mismatches"]
+            compared = len(report["signal_map"])
+            if mismatches:
+                title = "VCD: различия в наблюдаемых каналах"
+                details = json.dumps(mismatches[:12], ensure_ascii=False, indent=2)
+                if len(mismatches) > 12:
+                    details += f"\n…ещё {len(mismatches) - 12} различий в отчёте."
+                QMessageBox.warning(self, title, details + f"\n\nОтчёт: {res['path']}")
+            elif report["inconclusive"]:
+                title = "VCD: недостаточно данных"
+                QMessageBox.warning(
+                    self, title,
+                    f"Сопоставлено каналов: {compared}. Нет общих/активных каналов, "
+                    "либо есть неопределённые уровни/несопоставленные каналы.\n"
+                    f"Отчёт: {res['path']}")
+            else:
+                title = "VCD: наблюдаемые фронты совпали"
+                QMessageBox.information(
+                    self, title, f"Сопоставлено каналов: {compared}. "
+                    "Временные ряды совпали в выбранном допуске, но это не доказательство "
+                    f"эквивалентности прошивок.\nОтчёт: {res['path']}")
+            self.statusBar().showMessage(title)
 
         elif w_type == "simulide_traces":
             report = res["report"]

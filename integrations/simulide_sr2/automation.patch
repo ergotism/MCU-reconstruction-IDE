@@ -1,0 +1,510 @@
+diff --git a/SimulIDE.pro b/SimulIDE.pro
+index b7d4817..4d570cf 100644
+--- a/SimulIDE.pro
++++ b/SimulIDE.pro
+@@ -16,61 +16,62 @@ SOURCES      = $$files( $$PWD/src/*.cpp, true )
+ HEADERS      = $$files( $$PWD/src/*.h, true )
+ TRANSLATIONS = $$files( $$PWD/resources/translations/*.ts )
+ FORMS       += $$files( $$PWD/src/*.ui, true )
+-RESOURCES    = ../src/application.qrc
+-
+-INCLUDEPATH += ../src \
+-    ../src/gui \
+-    ../src/gui/circuitwidget \
+-    ../src/gui/circuitwidget/components \
+-    ../src/gui/circuitwidget/components/active \
+-    ../src/gui/circuitwidget/components/logic \
+-    ../src/gui/circuitwidget/components/micro \
+-    ../src/gui/circuitwidget/components/meters \
+-    ../src/gui/circuitwidget/components/other \
+-    ../src/gui/circuitwidget/components/outputs \
+-    ../src/gui/circuitwidget/components/outputs/displays \
+-    ../src/gui/circuitwidget/components/outputs/leds \
+-    ../src/gui/circuitwidget/components/outputs/motors \
+-    ../src/gui/circuitwidget/components/passive \
+-    ../src/gui/circuitwidget/components/passive/reactive \
+-    ../src/gui/circuitwidget/components/passive/resistors \
+-    ../src/gui/circuitwidget/components/passive/resist_sensors \
+-    ../src/gui/circuitwidget/components/sources \
+-    ../src/gui/circuitwidget/components/switches \
+-    ../src/gui/circuitwidget/properties \
+-    ../src/gui/circuitwidget/subcircuits \
+-    ../src/gui/dataplotwidget \
+-    ../src/gui/serial \
+-    ../src/gui/componentselector \
+-    ../src/gui/filebrowser \
+-    ../src/gui/editorwidget \
+-    ../src/gui/editorwidget/dialogs \
+-    ../src/gui/editorwidget/debuggers \
+-    ../src/gui/dialogs \
+-    ../src/gui/memory \
+-    ../src/simulator \
+-    ../src/simulator/elements \
+-    ../src/simulator/elements/active \
+-    ../src/simulator/elements/outputs \
+-    ../src/simulator/elements/passive \
+-    ../src/microsim \
+-    ../src/microsim/cores \
+-    ../src/microsim/cores/avr \
+-    ../src/microsim/cores/i51 \
+-    ../src/microsim/cores/pic \
+-    ../src/microsim/cores/mcs65 \
+-    ../src/microsim/cores/z80 \
+-    ../src/microsim/cores/scripted \
+-    ../src/microsim/cores/intmem \
+-    ../src/microsim/modules \
+-    ../src/microsim/modules/memory \
+-    ../src/microsim/modules/usart \
+-    ../src/microsim/modules/twi \
+-    ../src/microsim/modules/spi\
+-    ../src/angel/include \
+-    ../src/angel/JIT \
+-    ../src/angel/src
+-
++RESOURCES    = $$PWD/src/application.qrc
++
++INCLUDEPATH += $$PWD/src \
++    $$PWD/src/gui \
++    $$PWD/src/gui/circuitwidget \
++    $$PWD/src/gui/circuitwidget/components \
++    $$PWD/src/gui/circuitwidget/components/active \
++    $$PWD/src/gui/circuitwidget/components/logic \
++    $$PWD/src/gui/circuitwidget/components/micro \
++    $$PWD/src/gui/circuitwidget/components/meters \
++    $$PWD/src/gui/circuitwidget/components/other \
++    $$PWD/src/gui/circuitwidget/components/outputs \
++    $$PWD/src/gui/circuitwidget/components/outputs/displays \
++    $$PWD/src/gui/circuitwidget/components/outputs/leds \
++    $$PWD/src/gui/circuitwidget/components/outputs/motors \
++    $$PWD/src/gui/circuitwidget/components/passive \
++    $$PWD/src/gui/circuitwidget/components/passive/reactive \
++    $$PWD/src/gui/circuitwidget/components/passive/resistors \
++    $$PWD/src/gui/circuitwidget/components/passive/resist_sensors \
++    $$PWD/src/gui/circuitwidget/components/sources \
++    $$PWD/src/gui/circuitwidget/components/switches \
++    $$PWD/src/gui/circuitwidget/properties \
++    $$PWD/src/gui/circuitwidget/subcircuits \
++    $$PWD/src/gui/dataplotwidget \
++    $$PWD/src/gui/serial \
++    $$PWD/src/gui/componentselector \
++    $$PWD/src/gui/filebrowser \
++    $$PWD/src/gui/editorwidget \
++    $$PWD/src/gui/editorwidget/dialogs \
++    $$PWD/src/gui/editorwidget/debuggers \
++    $$PWD/src/gui/dialogs \
++    $$PWD/src/gui/memory \
++    $$PWD/src/simulator \
++    $$PWD/src/simulator/elements \
++    $$PWD/src/simulator/elements/active \
++    $$PWD/src/simulator/elements/outputs \
++    $$PWD/src/simulator/elements/passive \
++    $$PWD/src/microsim \
++    $$PWD/src/microsim/cores \
++    $$PWD/src/microsim/cores/avr \
++    $$PWD/src/microsim/cores/i51 \
++    $$PWD/src/microsim/cores/pic \
++    $$PWD/src/microsim/cores/mcs65 \
++    $$PWD/src/microsim/cores/z80 \
++    $$PWD/src/microsim/cores/scripted \
++    $$PWD/src/microsim/cores/intmem \
++    $$PWD/src/microsim/modules \
++    $$PWD/src/microsim/modules/memory \
++    $$PWD/src/microsim/modules/usart \
++    $$PWD/src/microsim/modules/twi \
++    $$PWD/src/microsim/modules/spi\
++    $$PWD/src/angel/include \
++    $$PWD/src/angel/JIT \
++    $$PWD/src/angel/src
++
++!win32-msvc {
+ QMAKE_CXXFLAGS += -Wno-unused-parameter
+ QMAKE_CXXFLAGS += -Wno-implicit-fallthrough
+ QMAKE_CXXFLAGS += -fno-strict-aliasing      #AngelScript
+@@ -85,10 +86,13 @@ QMAKE_CXXFLAGS_DEBUG -= -O2
+ QMAKE_CXXFLAGS_DEBUG -= -O3
+ QMAKE_CXXFLAGS_DEBUG += -O0
+ 
++}
++
+ win32 {
++    CONFIG += console  # this separate build must return JSON on stdout on Windows
+     OS = Windows
+     QMAKE_LIBS += -lwsock32
+-    RC_ICONS += ../resources/icons/simulide.ico
++    RC_ICONS += $$PWD/resources/icons/simulide.ico
+ }
+ linux {
+     OS = Linux
+@@ -96,7 +100,7 @@ linux {
+ macx {
+     OS = MacOs
+     QMAKE_LFLAGS += -no-pie
+-    ICON = ../resources/icons/simulide.icns
++    ICON = $$PWD/resources/icons/simulide.icns
+ }
+ 
+ contains( QMAKE_HOST.os, Windows ) {
+@@ -118,7 +122,7 @@ DEFINES += APP_VERSION=\\\"$$VERSION$$RELEASE\\\"
+ DEFINES += BUILDDATE=\\\"$$BUILD_DATE\\\"
+ 
+ TARGET_NAME   = SimulIDE_$$VERSION$$RELEASE
+-TARGET_PREFIX = $$BUILD_DIR/executables/$$TARGET_NAME
++TARGET_PREFIX = $$OUT_PWD/executables/$$TARGET_NAME
+ 
+ OBJECTS_DIR *= $$OUT_PWD/build/objects
+ MOC_DIR     *= $$OUT_PWD/build/moc
+@@ -129,8 +133,8 @@ win32 | linux {
+     mkpath( $$TARGET_PREFIX/data )
+     mkpath( $$TARGET_PREFIX/examples )
+     copy2dest.commands = \
+-        $(COPY_DIR) ../resources/data     $$TARGET_PREFIX; \
+-        $(COPY_DIR) ../resources/examples $$TARGET_PREFIX; \
++        $(COPY_DIR) $$PWD/resources/data     $$TARGET_PREFIX; \
++        $(COPY_DIR) $$PWD/resources/examples $$TARGET_PREFIX; \
+ }
+ macx {
+ # To use gcc in MacOs you must force it.
+@@ -146,14 +150,14 @@ QMAKE_LINK = /usr/local/Cellar/gcc@7/7.5.0_4/bin/g++-7
+     mkpath( $$TARGET_PREFIX/simulide.app/Contents/MacOs/data )
+     mkpath( $$TARGET_PREFIX/simulide.app/Contents/MacOs/examples )
+     copy2dest.commands = \
+-        $(COPY_DIR) ../resources/data     $$TARGET_PREFIX/simulide.app/Contents/MacOs; \
+-        $(COPY_DIR) ../resources/examples $$TARGET_PREFIX/simulide.app/Contents/MacOs;
++        $(COPY_DIR) $$PWD/resources/data     $$TARGET_PREFIX/simulide.app/Contents/MacOs; \
++        $(COPY_DIR) $$PWD/resources/examples $$TARGET_PREFIX/simulide.app/Contents/MacOs;
+ }
+ 
+-runLrelease.commands = lrelease ../resources/translations/*.ts; \
+-                       lrelease ../resources/translations/qt/*.ts; \
+-                        $(MOVE) ../resources/translations/*.qm ../resources/qm; \
+-                        $(MOVE) ../resources/translations/qt/*.qm ../resources/qm;
++runLrelease.commands = lrelease $$PWD/resources/translations/*.ts; \
++                       lrelease $$PWD/resources/translations/qt/*.ts; \
++                        $(MOVE) $$PWD/resources/translations/*.qm $$PWD/resources/qm; \
++                        $(MOVE) $$PWD/resources/translations/qt/*.qm $$PWD/resources/qm;
+ 
+ QMAKE_EXTRA_TARGETS += runLrelease
+ QMAKE_EXTRA_TARGETS += copy2dest
+diff --git a/src/main.cpp b/src/main.cpp
+index d7b8571..ee35201 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -11,6 +11,8 @@
+ #include "mainwindow.h"
+ #include "circuitwidget.h"
+ 
++int mcuIdeRunner(QApplication &app, const QString &mode);
++
+ void myMessageOutput( QtMsgType type, const QMessageLogContext &context, const QString &msg )
+ {
+     QByteArray localMsg = msg.toLocal8Bit();
+@@ -51,6 +53,8 @@ int main( int argc, char *argv[] )
+     qInstallMessageHandler( myMessageOutput );
+ 
+     QApplication app( argc, argv );
++    if (argc == 2 && QString::fromLocal8Bit(argv[1]).startsWith("--mcu-ide-"))
++        return mcuIdeRunner(app, QString::fromLocal8Bit(argv[1]));
+ 
+     QSettings settings( QStandardPaths::standardLocations( QStandardPaths::DataLocation).first()+"/simulide.ini",  QSettings::IniFormat, 0l );
+ 
+diff --git a/src/simulator/simulator.cpp b/src/simulator/simulator.cpp
+index b0c6bf8..20a1f77 100644
+--- a/src/simulator/simulator.cpp
++++ b/src/simulator/simulator.cpp
+@@ -272,7 +272,7 @@ void Simulator::createNodes()
+     /// qDebug() <<"  Created      "<< i << "\teNodes"<<pinList.size()<<"Pins";
+ }
+ 
+-void Simulator::startSim( bool paused )
++void Simulator::startSim( bool paused, bool controlled )
+ {
+     resetSim();
+     setPsPerSec( m_psPerSec );
+@@ -331,7 +331,7 @@ void Simulator::startSim( bool paused )
+     m_loopTime = m_refTime;
+     m_timerTime = m_loopTime;
+     m_realFPS = m_fps;
+-    m_timerId = this->startTimer( m_timerTick_ms, Qt::PreciseTimer ); // Init Timer
++    if( !controlled ) m_timerId = this->startTimer( m_timerTick_ms, Qt::PreciseTimer ); // Init Timer
+ }
+ 
+ void Simulator::stopSim()
+@@ -492,3 +492,18 @@ void Simulator::remFromSocketList( Socket* el )
+ { m_socketList.removeOne(el); }
+ 
+ #include "moc_simulator.cpp"
++
++// Never run the solver concurrently with an injected stimulus or VCD observer.
++bool Simulator::advanceControlled( uint64_t targetPs )
++{
++    if( m_timerId || m_state != SIM_RUNNING || m_error || m_warning > 0
++        || targetPs < m_circTime ) return false;
++    while( m_circTime < targetPs && m_state == SIM_RUNNING && !m_error && m_warning <= 0 )
++    {
++        // Bounded chunks prevent pathological solver calls on long quiet intervals.
++        m_psPF = qMin( targetPs-m_circTime, uint64_t(1000000000) );
++        runCircuit();
++    }
++    return m_state == SIM_RUNNING && !m_error && m_warning <= 0
++        && m_circTime == targetPs;
++}
+diff --git a/src/simulator/simulator.h b/src/simulator/simulator.h
+index c380e1a..cdbb89b 100644
+--- a/src/simulator/simulator.h
++++ b/src/simulator/simulator.h
+@@ -43,7 +43,9 @@ class Simulator : public QObject
+          void addEvent( uint64_t time, eElement* el );
+          void cancelEvents( eElement* el );
+ 
+-        void startSim( bool paused=false );
++        void startSim( bool paused=false, bool controlled=false );
++        // Synchronous, exact simulated-time advance for the external test runner.
++        bool advanceControlled( uint64_t targetPs );
+         void pauseSim();
+         void resumeSim();
+         void stopSim();
+diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
+new file mode 100644
+index 0000000..eab1052
+--- /dev/null
++++ b/src/mcu_ide_runner.cpp
+@@ -0,0 +1,239 @@
++// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
++// SPDX-License-Identifier: AGPL-3.0-or-later
++#include <QApplication>
++#include <QCryptographicHash>
++#include <QFile>
++#include <QFileInfo>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QMap>
++#include <QSet>
++#include <QRegExp>
++#include <QTextStream>
++#include <QTemporaryDir>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <memory>
++#include "circuit.h"
++#include "circuitwidget.h"
++#include "mainwindow.h"
++#include "simulator.h"
++#include "mcu.h"
++#include "voltsource.h"
++
++namespace {
++const char* protocol = "mcu-ide-simulide-runner-v1";
++QString hashFile(const QString &path) {
++    QFile file(path);
++    if (!file.open(QIODevice::ReadOnly)) return {};
++    QCryptographicHash hash(QCryptographicHash::Sha256);
++    while (!file.atEnd()) hash.addData(file.read(65536));
++    return QString::fromLatin1(hash.result().toHex());
++}
++int fail(const QString &reason) {
++    QJsonObject reply{{"protocol", protocol}, {"error", reason}};
++    std::printf("%s\n", QJsonDocument(reply).toJson(QJsonDocument::Compact).constData());
++    std::fflush(stdout);
++    // The SR2 GUI has teardown paths that assume an active Qt event loop. This
++    // one-shot protocol process must not run those destructors on an error.
++    std::_Exit(1);
++}
++Pin* pinById(const QString &id) {
++    for (Component* comp : *Circuit::self()->compList())
++        for (Pin* pin : comp->getPins()) if (pin && pin->pinId() == id) return pin;
++    return nullptr;
++}
++struct Sample : eElement {
++    Sample(const QString &id, Pin* pin) : eElement(id), pin(pin) {}
++    ~Sample() override {
++        // eNode callbacks are non-owning pointers. Remove before the observer
++        // and, later, the circuit are destroyed (also on early failure).
++        if (pin && pin->getEnode()) pin->getEnode()->remFromChangedCallback(this);
++    }
++    Pin* pin;
++    QVector<QPair<quint64,int>> edges;
++    void record() {
++        const auto time = Simulator::self()->circTime() - 1;
++        const int level = pin->getVoltage() >= 2.5 ? 1 : 0;
++        if ((edges.isEmpty() || edges.last().second != level) && edges.size() <= 200000)
++            edges.append({time,level});
++    }
++    void voltChanged() override { record(); }
++};
++// Qt 5 UTF-8 VCD, timestamp in picoseconds. No decimation of digital edges.
++bool writeVcd(const QString &path, const QMap<QString,std::shared_ptr<Sample>> &samples,
++              quint64 durationPs) {
++    QFile file(path);
++    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) return false;
++    QTextStream out(&file);
++    out.setCodec("UTF-8");
++    out << "$timescale 1ps $end\n";
++    QMap<quint64,QStringList> changes;
++    int index = 0;
++    for (auto it=samples.cbegin(); it!=samples.cend(); ++it, ++index) {
++        QString code = "c" + QString::number(index);
++        // VCD identifiers must not contain whitespace; channel names may.
++        QString name = it.key();
++        if (name.contains(QRegExp("\\s"))) return false;
++        out << "$var wire 1 " << code << " " << name << " $end\n";
++        for (auto edge : it.value()->edges) changes[edge.first].append(QString::number(edge.second)+code);
++    }
++    out << "$enddefinitions $end\n#0\n";
++    for (auto it=changes.cbegin(); it!=changes.cend(); ++it) {
++        if (it.key()) out << '#' << it.key() << '\n';
++        for (const auto &change : it.value()) out << change << '\n';
++    }
++    out << '#' << durationPs << '\n';
++    out.flush();
++    return file.error() == QFile::NoError && file.size() <= 8*1024*1024;
++}
++quint64 ps(double seconds) { return quint64(std::llround(seconds * 1e12)); }
++}
++
++// Called before the normal GUI path. Exactly one fresh process per invocation.
++int mcuIdeRunner(QApplication &app, const QString &mode) {
++    // The stock simulator uses QStandardPaths::DataLocation for settings/backup.
++    // A fresh per-run profile avoids touching stock config or showing a stale
++    // backup-recovery dialog from an earlier failed automation process.
++    QTemporaryDir profile;
++    if (!profile.isValid()) return fail("Cannot allocate isolated profile");
++#ifdef Q_OS_WIN
++    qputenv("APPDATA", QFile::encodeName(profile.path()));
++#else
++    qputenv("XDG_DATA_HOME", QFile::encodeName(profile.path()));
++#endif
++    app.setApplicationName("simulide-mcu-ide-managed");
++    if (mode == "--mcu-ide-capabilities") {
++        QJsonObject caps{{"protocol", protocol}, {"fresh_instance", true},
++            {"simulated_time", true}, {"digital_inputs", true}, {"vcd_capture", true},
++            {"mcus", QJsonArray{"atmega328p"}}};
++        std::printf("%s\n", QJsonDocument(caps).toJson(QJsonDocument::Compact).constData());
++        return 0;
++    }
++    if (mode != "--mcu-ide-run") return fail("Unknown mode");
++    QFile input;
++    if (!input.open(stdin, QIODevice::ReadOnly, QFileDevice::DontCloseHandle)) return fail("Cannot read stdin");
++    const QByteArray bytes = input.read(1024*1024 + 1);
++    if (bytes.size() > 1024*1024) return fail("Request too large");
++    QJsonParseError parseError;
++    const QJsonDocument requestDoc = QJsonDocument::fromJson(bytes, &parseError);
++    if (parseError.error != QJsonParseError::NoError || !requestDoc.isObject()) return fail("Invalid JSON");
++    const QJsonObject req = requestDoc.object();
++    if (req.value("protocol").toString() != protocol || req.value("mcu").toString().toLower() != "atmega328p")
++        return fail("Unsupported protocol or MCU");
++    const QString circuit = req.value("circuit").toString();
++    const QString firmware = req.value("firmware").toString();
++    const QString output = req.value("output_vcd").toString();
++    if (!QFileInfo(circuit).isAbsolute() || !QFileInfo(firmware).isAbsolute() || !QFileInfo(output).isAbsolute())
++        return fail("Absolute paths required");
++    if (QFileInfo(output).canonicalFilePath() == QFileInfo(circuit).canonicalFilePath()
++        || QFileInfo(output).canonicalFilePath() == QFileInfo(firmware).canonicalFilePath()
++        || QFileInfo(output).isSymLink()) return fail("Output would overwrite an input");
++    if (hashFile(circuit).isEmpty() || hashFile(circuit) != req.value("circuit_sha256").toString()
++        || hashFile(firmware).isEmpty() || hashFile(firmware) != req.value("firmware_sha256").toString())
++        return fail("Circuit or firmware digest mismatch");
++    const QJsonObject scenario = req.value("scenario").toObject();
++    const double duration = scenario.value("duration_s").toDouble(-1);
++    const auto inputs = scenario.value("inputs").toArray();
++    const auto channels = scenario.value("channels").toObject();
++    if (!std::isfinite(duration) || duration <= 0 || duration > 300 || channels.isEmpty()
++        || channels.size() > 128 || inputs.size() > 1000) return fail("Invalid scenario bounds");
++    const quint64 durationPs = ps(duration);
++    if (durationPs < 2) return fail("Duration below picosecond resolution");
++
++    MainWindow window;
++    CircuitWidget::self()->loadCirc(circuit);
++    if (Circuit::self()->getFilePath() != circuit) return fail("Circuit did not load");
++    auto* mcu = dynamic_cast<Mcu*>(Circuit::self()->getCompById(req.value("circ_id").toString()));
++    if (!mcu || mcu->device().toLower() != "mega328")
++        return fail("This SR2 runner supports only a directly addressable ATmega328P MCU");
++    if (!mcu->load(firmware)) return fail("Firmware did not load");
++
++    QMap<QString,VoltSource*> sources;
++    QJsonArray applied;
++    quint64 last = 0;
++    for (auto value : inputs) {
++        if (!value.isObject()) return fail("Malformed input");
++        QJsonObject event = value.toObject();
++        const double when = event.value("time_s").toDouble(-1);
++        const QString id = event.value("pinid").toString();
++        const int state = event.value("value").toInt(-1);
++        if (!std::isfinite(when) || when < 0 || ps(when) >= durationPs
++            || ps(when) < last || (state != 0 && state != 1)) return fail("Invalid input event");
++        last = ps(when);
++        Pin* pin = pinById(id);
++        // Never force an MCU output or an arbitrary bus. Only a source explicitly
++        // present in the schematic can be driven in this first AVR build.
++        auto* source = pin ? dynamic_cast<VoltSource*>(pin->component()) : nullptr;
++        if (!source || pin->pinId() != source->getUid()+"-outPin" || !pin->connector())
++            return fail("Input must be a connected Voltage Source -outPin: " + id);
++        sources[id] = source;
++    }
++    QMap<QString,std::shared_ptr<Sample>> samples;
++    QSet<QString> names;
++    for (auto it=channels.begin(); it!=channels.end(); ++it) {
++        names.insert(it.key()); names.insert(it.value().toString());
++    }
++    if (names.size() > 128) return fail("Too many unique channels");
++    for (const QString &name : names) {
++        Pin* pin = pinById(name);
++        if (!pin || !pin->connector() || name.contains(QRegExp("\\s")))
++            return fail("Channel must name a connected circuit pin: " + name);
++        samples.insert(name, std::make_shared<Sample>(name,pin));
++    }
++    // Apply zero-time stimuli before reset; each process loads a fresh circuit.
++    int index = 0;
++    while (index < inputs.size() && ps(inputs[index].toObject().value("time_s").toDouble()) == 0) {
++        QJsonObject e = inputs[index++].toObject();
++        auto* source = sources[e.value("pinid").toString()];
++        source->setRunning(true);
++        source->setVal(e.value("value").toInt() ? 5.0 : 0.0);
++        source->updateStep();
++        applied.append(e);
++    }
++    auto* sim = Simulator::self();
++    sim->startSim(false, true);
++    for (VoltSource* source : sources) source->updateStep();
++    for (auto it=samples.begin(); it!=samples.end(); ++it) {
++        if (!it.value()->pin->getEnode()) return fail("Disconnected capture node");
++        it.value()->pin->getEnode()->voltChangedCallback(it.value().get());
++    }
++    if (!sim->advanceControlled(2)) return fail("Simulation failed at reset");
++    for (auto it=samples.begin(); it!=samples.end(); ++it) {
++        it.value()->record();
++        it.value()->edges[0].first = 0;
++    }
++    while (index < inputs.size()) {
++        QJsonObject e = inputs[index++].toObject();
++        if (!sim->advanceControlled(ps(e.value("time_s").toDouble())+1)) return fail("Simulation stopped early");
++        auto* source = sources[e.value("pinid").toString()];
++        source->setRunning(true);
++        source->setVal(e.value("value").toInt() ? 5.0 : 0.0);
++        source->updateStep();
++        applied.append(e);
++    }
++    if (!sim->advanceControlled(durationPs+1)) return fail("Simulation stopped early");
++    for (auto it=samples.begin(); it!=samples.end(); ++it) {
++        it.value()->record();
++        if (it.value()->edges.size() > 200000) return fail("Capture overflow");
++    }
++    if (!writeVcd(output, samples, durationPs)) return fail("VCD write failed or exceeded 8 MiB");
++    for (auto it=samples.begin(); it!=samples.end(); ++it)
++        it.value()->pin->getEnode()->remFromChangedCallback(it.value().get());
++    sim->stopSim();
++    QJsonObject reply{{"protocol", protocol}, {"circuit_sha256", hashFile(circuit)},
++        {"firmware_sha256", hashFile(firmware)}, {"mcu", req.value("mcu")},
++        {"circ_id", req.value("circ_id")}, {"applied_inputs", applied},
++        {"simulation_time_s", duration}, {"vcd_path", output}, {"vcd_sha256", hashFile(output)}};
++    std::printf("%s\n", QJsonDocument(reply).toJson(QJsonDocument::Compact).constData());
++    std::fflush(stdout);
++    // SR2 destroys Circuit's pin registry before QGraphicsScene destroys Pin
++    // items when the GUI is closed without app.exec(). The dedicated runner
++    // does not enter that GUI event loop: release its isolated temp profile,
++    // then exit after flushing the authenticated VCD and JSON. No shared
++    // simulation state exists across runs; the OS reclaims the process.
++    profile.remove();
++    std::_Exit(0);
++}

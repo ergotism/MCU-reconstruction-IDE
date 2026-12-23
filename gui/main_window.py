@@ -243,6 +243,10 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
         self.act_m_simulide_select = self.tools_menu.addAction("Выбрать другую схему SimulIDE…", self.action_select_simulide_circuit)
         self.act_m_simulide_compare = self.tools_menu.addAction("Подготовить схемы для сравнения в SimulIDE…", self.action_compare_simulide)
         self.act_m_simulide_traces = self.tools_menu.addAction("Сравнить цифровые трассы (CSV)…", self.action_compare_simulide_traces)
+        self.act_m_simulide_vcd = self.tools_menu.addAction("Сравнить каналы SimulIDE (VCD)…", self.action_compare_simulide_vcd)
+        self.act_m_simulide_auto = self.tools_menu.addAction("Автотест I/O (управляемая SimulIDE)…", self.action_auto_verify_simulide)
+        self.act_m_simulide_auto_edit = self.tools_menu.addAction(
+            "Изменить сценарий I/O и запустить…", lambda: self.action_auto_verify_simulide(edit=True))
         self.tools_menu.addSeparator()
         self.act_m_import_sym = self.tools_menu.addAction(tr("btn_import_symbols"), self.action_import_symbols)
         self.act_m_load_desc = self.tools_menu.addAction(tr("btn_load_device_desc"), self.action_load_device_desc)
@@ -276,6 +280,9 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
             self.act_m_simulide_select,
             self.act_m_simulide_compare,
             self.act_m_simulide_traces,
+            self.act_m_simulide_vcd,
+            self.act_m_simulide_auto,
+            self.act_m_simulide_auto_edit,
         ])
 
         self.act_m_settings = menu.addAction(tr("menu_settings"), self.open_settings)
@@ -2014,6 +2021,85 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
             reasm_hex=reasm if reasm.is_file() else None,
             output_dir=self.current_project_dir / "verification" / "simulide")
 
+    def action_auto_verify_simulide(self, *, edit: bool = False):
+        """Execute an explicit repeatable scenario with a capable external runner."""
+        if not self.current_project_dir:
+            QMessageBox.warning(self, "SimulIDE I/O", "Сначала откройте проект.")
+            return
+        original = self.pm.get_original_firmware_path()
+        reconstructed, stale_reason = self._reconstructed_build_state()
+        if not original or stale_reason is not None:
+            QMessageBox.warning(self, "SimulIDE I/O", stale_reason or "Нужен исходный HEX проекта.")
+            return
+        setup = self._simulide_setup()
+        if not setup:
+            return
+        runner = str(config.get("simulide_automation_runner", "") or "")
+        if not Path(runner).is_file():
+            QMessageBox.warning(self, "Управляемая SimulIDE не настроена",
+                "Обычная SimulIDE 1.1.0-SR2 не реализует протокол автоматизации IDE. "
+                "Укажите путь к отдельной управляемой сборке в Настройках; "
+                "штатный simulide.exe не является таким runner.")
+            return
+        scenario_path = self.current_project_dir / "verification" / "simulide" / "auto_scenario.json"
+        example = {"duration_s": 2.0, "tolerance_s": 0.01, "inputs": [], "channels": {}}
+        if scenario_path.is_file():
+            try:
+                example = json.loads(scenario_path.read_text(encoding="utf-8"))
+            except (ValueError, OSError) as exc:
+                QMessageBox.warning(self, "SimulIDE I/O", f"Ошибка сценария: {exc}")
+                return
+        if edit or not scenario_path.is_file():
+            text, ok = QInputDialog.getMultiLineText(
+                self, "Сценарий автоматического I/O-теста",
+                "Для SR2-адаптера: вход — подключённый Voltage Source -outPin; "
+                "каналы — точные pinid подключённых выводов (другие сборки могут поддерживать иные сигналы):",
+                json.dumps(example, ensure_ascii=False, indent=2))
+            if not ok:
+                return
+            try:
+                example = json.loads(text)
+            except ValueError as exc:
+                QMessageBox.warning(self, "SimulIDE I/O", f"Некорректный JSON: {exc}")
+                return
+        try:
+            from core.emulator.simulide_inspector import inspect_circuit
+            from core.emulator.simulide_automation import validate_scenario
+            scenario = validate_scenario(example, inspect_circuit(setup[0]), setup[1])
+            if edit or not scenario_path.is_file():
+                scenario_path.parent.mkdir(parents=True, exist_ok=True)
+                scenario_path.write_text(json.dumps(scenario, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, "SimulIDE I/O", f"Некорректный сценарий: {exc}")
+            return
+        self._start_worker(
+            "simulide_auto_verify", "Автоматическая проверка I/O в управляемой SimulIDE…",
+            runner=runner, circuit=setup[0], circ_id=setup[1], mcu_type=self.current_mcu,
+            original_hex=original, reconstructed_hex=reconstructed, scenario=scenario,
+            output_dir=self.current_project_dir / "verification" / "simulide")
+
+    def action_compare_simulide_vcd(self):
+        """Compare recorded channels without assuming pin names or board type."""
+        if not self.current_project_dir:
+            QMessageBox.warning(self, "SimulIDE", "Сначала откройте проект.")
+            return
+        original, _ = QFileDialog.getOpenFileName(self, "VCD исходной прошивки", "", "VCD (*.vcd)")
+        if not original:
+            return
+        reconstructed, _ = QFileDialog.getOpenFileName(self, "VCD восстановленной прошивки", "", "VCD (*.vcd)")
+        if not reconstructed:
+            return
+        tolerance_ms, ok = QInputDialog.getDouble(
+            self, "Допуск по времени", "Допуск для каждого фронта, мс:",
+            10.0, 0.0, 60000.0, 3)
+        if not ok:
+            return
+        self._start_worker(
+            "simulide_vcd_compare", "Сравнение цифровых каналов VCD…",
+            original_vcd=original, reconstructed_vcd=reconstructed,
+            tolerance_s=tolerance_ms / 1000,
+            report_path=self.current_project_dir / "verification" / "simulide" / "vcd_comparison.json")
+
     def action_compare_simulide_traces(self):
         """Compare user-supplied pin captures; never claim to control SR2."""
         if not self.current_project_dir:
@@ -2040,10 +2126,6 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
 
     def action_run_simulide(self):
         """Prepare an isolated circuit and open it in the external simulator."""
-        profile = get_mcu_profile(self.current_mcu) or {}
-        if profile.get("architecture") != "avr":
-            QMessageBox.information(self, "SimulIDE", "Этот адаптер пока ограничен AVR-профилями.")
-            return
         default_hex = ""
         rec_hex, stale_reason = None, None
         if self.current_project_dir:

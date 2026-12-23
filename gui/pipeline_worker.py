@@ -238,6 +238,37 @@ class PipelineWorker(QThread):
                                                    "manifest": str(manifest_path),
                                                    "flash_equal": manifest["flash_equal"]}})
 
+            elif self.action_name == "simulide_auto_verify":
+                from core.emulator.simulide_automation import SimulIDEAutomation
+                res = SimulIDEAutomation(self.kwargs["runner"]).verify(
+                    self.kwargs["circuit"], self.kwargs["circ_id"], self.kwargs["mcu_type"],
+                    self.kwargs["original_hex"], self.kwargs["reconstructed_hex"],
+                    self.kwargs["scenario"], self.kwargs["output_dir"])
+                self.result_ready.emit({"type": "simulide_auto_verify", "result": res})
+
+            elif self.action_name == "simulide_vcd_compare":
+                import json
+                import os
+                import tempfile
+                from datetime import datetime, timezone
+                from core.emulator.simulide_vcd import compare_vcd
+
+                report = compare_vcd(self.kwargs["original_vcd"], self.kwargs["reconstructed_vcd"],
+                                     tolerance_s=self.kwargs["tolerance_s"])
+                target = Path(self.kwargs["report_path"])
+                target.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp = tempfile.mkstemp(prefix=".vcd-", suffix=".json", dir=target.parent)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                        json.dump({"compared_at": datetime.now(timezone.utc).isoformat(), **report},
+                                  stream, ensure_ascii=False, indent=2)
+                        stream.write("\n")
+                    os.replace(tmp, target)
+                finally:
+                    Path(tmp).unlink(missing_ok=True)
+                self.result_ready.emit({"type": "simulide_vcd_compare",
+                                        "result": {"report": report, "path": str(target)}})
+
             elif self.action_name == "simulide_traces":
                 import json
                 import os

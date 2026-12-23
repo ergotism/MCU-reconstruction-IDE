@@ -175,6 +175,15 @@ class SettingsDialog(QDialog):
         h3b.addWidget(btn_browse_simulide)
         tools_lay.addRow("Путь к SimulIDE:", h3b)
 
+        self.simulide_runner = QLineEdit(str(config.get("simulide_automation_runner", "")))
+        self.simulide_runner.setPlaceholderText("Отдельный runner с протоколом mcu-ide-simulide-runner-v1")
+        runner_button = QPushButton("Обзор...")
+        runner_button.clicked.connect(lambda: self._browse_file(self.simulide_runner, "SimulIDE automation runner"))
+        runner_row = QHBoxLayout()
+        runner_row.addWidget(self.simulide_runner)
+        runner_row.addWidget(runner_button)
+        tools_lay.addRow("Управляемая сборка:", runner_row)
+
         self.simulide_circuit = QLineEdit(str(config.get("simulide_circuit_path", "")))
         self.simulide_circuit.setPlaceholderText("Схема с вашим MCU и LED (.sim1/.simu)")
         circuit_button = QPushButton("Обзор...")
@@ -409,6 +418,7 @@ class SettingsDialog(QDialog):
             "custom_avrdude_path": self.avrdude_path.text().strip(),
             "custom_simavr_path": self.simavr_path.text().strip(),
             "custom_simulide_path": self.simulide_path.text().strip(),
+            "simulide_automation_runner": self.simulide_runner.text().strip(),
             "simulide_circuit_path": self.simulide_circuit.text().strip(),
             "custom_arm_toolchain_dir": self.arm_toolchain_dir.text().strip(),
             "custom_rizin_path": self.rizin_path.text().strip(),

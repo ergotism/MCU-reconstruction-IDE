@@ -44,6 +44,8 @@
 - `core/emulator/emulator_engine.py` — запуск `simavr`; при его отсутствии возвращает `is_mock=True, success=False` (запрещены фиктивные 100% PASS).
 - `core/emulator/simulide_controller.py` — файловый адаптер SimulIDE SR2: копии `.sim1/.simu` с указанным HEX, явная проверка MCU, запуск внешнего окна; в SR2 нет удалённого API для автоматического сравнения I/O.
 - `core/emulator/simulide_trace.py` — ограниченное сравнение цифровых трасс CSV (фронты, допуск по времени, без утверждений о происхождении данных).
+- `core/emulator/simulide_vcd.py` — мультиканальное офлайн-сравнение VCD для произвольных цифровых сигналов без предположений о распиновке и без утверждений об автоматическом управлении SimulIDE.
+- `core/emulator/simulide_automation.py` — строгий контракт для отдельного runner управляемой SimulIDE с проверкой capabilities, изоляции и захватов; сам бинарник runner не поставляется (см. `docs/SIMULIDE_AUTOMATION.md`).
 - `core/emulator/simulide_inspector.py` — офлайн-инвентаризация сохранённых схем (компоненты, MCU, параметры, соединения и подсказки для наблюдения); не получает данные запущенного SimulIDE.
 - `core/behavioral_verifier.py` — `BehavioralVerifier` (`compare_executions`, `run_full_verification`, `verify_io_equivalence`).
 - `core/hardware_manager.py` — обёртка над `avrdude` (чтение lock/fuse-битов вкл. UPDI `fuse0..fuse8`, Flash, EEPROM, запись Flash с защитой бутлоадера, 1200-bps touch для 32U4/Nano Every, динамические таймауты).

@@ -1,0 +1,269 @@
+# Experimental source-build validation. Does not install or replace stock SimulIDE.
+name: Managed SimulIDE SR2 AVR smoke
+
+on:
+  push:
+    branches:
+      - arena/7996ce83-mcu-reconstruction-ide
+    paths:
+      - '.github/workflows/simulide-sr2-managed.yml'
+      - 'integrations/simulide_sr2/**'
+      - 'core/emulator/simulide_*.py'
+      - 'core/hex_utils.py'
+      - 'tests/test_simulide_sr2_smoke.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-avr:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Qt 5 build dependencies
+        run: |
+          timeout 180s sudo apt-get update
+          timeout 240s sudo apt-get install -y --no-install-recommends \
+            build-essential gdb qtbase5-dev qt5-qmake qttools5-dev-tools \
+            libqt5svg5-dev libqt5serialport5-dev qtmultimedia5-dev libgl1-mesa-dev
+      - name: Prepare SR2 source and patch
+        shell: bash
+        run: |
+          git clone https://github.com/EvonyMaster/SimulIDE-FreeBSD.git "$RUNNER_TEMP/simulide-sr2"
+          cd "$RUNNER_TEMP/simulide-sr2"
+          git checkout --detach f0d26330790b783c2929a01c2f7b10c565af63b9
+          git apply --check "$GITHUB_WORKSPACE/integrations/simulide_sr2/automation.patch"
+          git apply "$GITHUB_WORKSPACE/integrations/simulide_sr2/automation.patch"
+      - name: Compile separate managed executable
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/simulide-sr2"
+          mkdir build-managed
+          cd build-managed
+          if ! qmake ../SimulIDE.pro > "$RUNNER_TEMP/simulide-qmake.log" 2>&1; then
+            tail -n 50 "$RUNNER_TEMP/simulide-qmake.log"
+            echo "::error title=SR2 qmake::$(tail -n 3 "$RUNNER_TEMP/simulide-qmake.log" | tr '\n' ' ' | cut -c1-900)"
+            exit 1
+          fi
+          if ! make -j2 > "$RUNNER_TEMP/simulide-make.log" 2>&1; then
+            tail -n 70 "$RUNNER_TEMP/simulide-make.log"
+            grep -Ei 'error:|fatal error:|Error [0-9]|No rule to make' "$RUNNER_TEMP/simulide-make.log" | tail -n 8 | while IFS= read -r line; do
+              echo "::error title=SR2 compile::${line:0:900}"
+            done
+            exit 1
+          fi
+          test -x executables/SimulIDE_1.1.0-SR2/simulide
+          test -d executables/SimulIDE_1.1.0-SR2/data
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Prepare Python harness
+        run: python -m pip install intelhex pytest
+      - name: AVR two-channel real simulator smoke
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          if ! python integrations/simulide_sr2/smoke.py \
+            --source-tree "$RUNNER_TEMP/simulide-sr2" \
+            --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+            --output "$RUNNER_TEMP/avr-smoke" > "$RUNNER_TEMP/simulide-smoke.log" 2>&1; then
+            cat "$RUNNER_TEMP/simulide-smoke.log"
+            echo "::error title=Linux AVR smoke::$(tail -n 9 "$RUNNER_TEMP/simulide-smoke.log" | tr '\n' ' ' | cut -c1-1300)"
+            python - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'avr-smoke'
+          circuits = list(root.glob('same/*/original/circuit.sim1'))
+          if circuits:
+              circuit = circuits[0].resolve()
+              firmware = (root / 'normal.hex').resolve()
+              request = dict(protocol='mcu-ide-simulide-runner-v1', circuit=str(circuit),
+                  circuit_sha256=hashlib.sha256(circuit.read_bytes()).hexdigest(),
+                  firmware=str(firmware), firmware_sha256=hashlib.sha256(firmware.read_bytes()).hexdigest(),
+                  mcu='atmega328p', circ_id='mega328-109',
+                  output_vcd=str(circuit.parent / 'capture.vcd'),
+                  scenario=dict(duration_s=.006, tolerance_s=.00002,
+                      inputs=[dict(time_s=t, pinid='Voltage Source-900-outPin', value=v)
+                              for t,v in ((0,0),(.002,1),(.004,0))],
+                      channels={name:name for name in ('mega328-109-PORTB0','mega328-109-PORTB1')}))
+              (Path(os.environ['RUNNER_TEMP']) / 'debug_request.json').write_text(json.dumps(request))
+          PY
+            if test -f "$RUNNER_TEMP/debug_request.json"; then
+              timeout 30s gdb -batch -ex 'set pagination off' -ex run -ex 'bt 25' \
+                --args "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+                --mcu-ide-run < "$RUNNER_TEMP/debug_request.json" > "$RUNNER_TEMP/simulide-gdb.log" 2>&1 || true
+              tail -n 50 "$RUNNER_TEMP/simulide-gdb.log"
+              echo "::error title=Linux runner backtrace::$(grep -E '^#[0-9]+' "$RUNNER_TEMP/simulide-gdb.log" | head -n 10 | tr '\n' ' ' | cut -c1-1300)"
+            fi
+            exit 1
+          fi
+      - name: Publish smoke reports (not firmware equivalence proof)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sr2-avr-smoke-reports
+          path: ${{ runner.temp }}/avr-smoke/**
+          if-no-files-found: ignore
+
+  windows-avr:
+    runs-on: windows-2022
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install isolated UCRT64 Qt 5 toolchain
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-make
+            mingw-w64-ucrt-x86_64-qt5-base
+            mingw-w64-ucrt-x86_64-qt5-svg
+            mingw-w64-ucrt-x86_64-qt5-serialport
+            mingw-w64-ucrt-x86_64-qt5-multimedia
+            mingw-w64-ucrt-x86_64-qt5-tools
+      - name: Build patched SR2 in temporary directory
+        shell: msys2 {0}
+        run: |
+          set -Eeuo pipefail
+          trap 'echo "::error title=Windows SR2 command::line $LINENO: $BASH_COMMAND"' ERR
+          root="$(cygpath -u "$RUNNER_TEMP")/simulide-sr2"
+          patch="$(cygpath -u "$GITHUB_WORKSPACE")/integrations/simulide_sr2/automation.patch"
+          git -c core.autocrlf=false clone https://github.com/EvonyMaster/SimulIDE-FreeBSD.git "$root"
+          cd "$root"
+          git config core.autocrlf false
+          git checkout --detach f0d26330790b783c2929a01c2f7b10c565af63b9
+          # GitHub's Windows checkout may convert the patch itself to CRLF.
+          sed -i 's/\r$//' "$patch"
+          if ! git apply --check "$patch" > apply.log 2>&1; then
+            cat apply.log
+            echo "::error title=Windows SR2 patch::$(tail -n 7 apply.log | tr '\n' ' ' | cut -c1-1300)"
+            exit 1
+          fi
+          git apply "$patch"
+          mkdir build-managed
+          cd build-managed
+          # MSYS2 names Qt 5 tools with a -qt5 suffix to coexist with Qt 6.
+          if ! command -v lrelease > /dev/null; then
+            cp "$(command -v lrelease-qt5)" /ucrt64/bin/lrelease.exe
+          fi
+          if ! qmake-qt5 ../SimulIDE.pro > qmake.log 2>&1; then
+            tail -n 50 qmake.log
+            echo "::error title=Windows SR2 qmake::$(tail -n 3 qmake.log | tr '\n' ' ' | cut -c1-900)"
+            exit 1
+          fi
+          if ! mingw32-make -j2 > make.log 2>&1; then
+            tail -n 70 make.log
+            echo "::error title=Windows SR2 build tail::$(tail -n 5 make.log | tr '\n' ' ' | cut -c1-900)"
+            grep -Ei 'error:|fatal error:|Error [0-9]|No rule to make' make.log | tail -n 8 | while IFS= read -r line; do
+              echo "::error title=Windows SR2 compile::${line:0:900}"
+            done || true
+            exit 1
+          fi
+          exe="$root/build-managed/executables/SimulIDE_1.1.0-SR2/simulide.exe"
+          test -f "$exe"
+          test -d "$root/build-managed/executables/SimulIDE_1.1.0-SR2/data"
+          echo "runner=$(cygpath -w "$exe")" >> "$(cygpath -u "$GITHUB_OUTPUT")"
+        id: build
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install Python test dependencies
+        run: python -m pip install intelhex pytest
+      - name: Exercise actual AVR runner on Windows
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          MANAGED_EXE: ${{ steps.build.outputs.runner }}
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          $env:Path = "$env:MSYS2_LOCATION\ucrt64\bin;$env:Path"
+          python integrations/simulide_sr2/smoke.py `
+            --source-tree "$env:RUNNER_TEMP\simulide-sr2" `
+            --runner "$env:MANAGED_EXE" `
+            --output "$env:RUNNER_TEMP\avr-smoke-windows" 2>&1 | Tee-Object "$env:RUNNER_TEMP\windows-smoke.log"
+          if ($LASTEXITCODE -ne 0) {
+            $tail = (Get-Content "$env:RUNNER_TEMP\windows-smoke.log" -Tail 9) -join ' '
+            Write-Output "::error title=Windows AVR smoke::$tail"
+            exit 1
+          }
+      - name: Assemble portable candidate with Qt runtime
+        shell: msys2 {0}
+        run: |
+          set -Eeuo pipefail
+          trap 'echo "::error title=Windows packaging::line $LINENO: $BASH_COMMAND"' ERR
+          root="$(cygpath -u "$RUNNER_TEMP")/simulide-sr2"
+          bundle="$(cygpath -u "$RUNNER_TEMP")/simulide-sr2-managed"
+          mkdir -p "$bundle"
+          cp -R "$root/build-managed/executables/SimulIDE_1.1.0-SR2/." "$bundle/"
+          if ! windeployqt-qt5 --release --no-translations --no-compiler-runtime "$bundle/simulide.exe" > "$bundle/deploy.log" 2>&1; then
+            echo "::warning title=Qt deployment fallback::$(tail -n 4 "$bundle/deploy.log" | tr '\n' ' ' | cut -c1-900)"
+          fi
+          offscreen="$(find /ucrt64 -path '*/platforms/qoffscreen.dll' -print -quit)"
+          test -n "$offscreen"
+          plugin_root="$(dirname "$(dirname "$offscreen")")"
+          for plugins in platforms imageformats iconengines styles sqldrivers multimedia mediaservice audio position printsupport; do
+            if test -d "$plugin_root/$plugins"; then
+              mkdir -p "$bundle/$plugins"
+              cp "$plugin_root/$plugins/"*.dll "$bundle/$plugins/" 2>/dev/null || true
+            fi
+          done
+          # Copy only DLLs actually imported by the exe, Qt libraries or plugins.
+          # No MSYS2 runtime path should be required on the user's machine.
+          for round in $(seq 1 20); do
+            copied=0
+            while IFS= read -r binary; do
+              while IFS= read -r dep; do
+                if test -f "$bundle/$dep"; then continue; fi
+                available="$(find /ucrt64/bin -maxdepth 1 -type f -iname "$dep" -print -quit)"
+                if test -n "$available"; then
+                  cp "$available" "$bundle/"
+                  copied=1
+                fi
+              done < <(objdump -p "$binary" 2>/dev/null | sed -n 's/^[[:space:]]*DLL Name: //p')
+            done < <(find "$bundle" -type f \( -iname '*.exe' -o -iname '*.dll' \))
+            if test "$copied" -eq 0; then break; fi
+          done
+          cp "$root/COPYING" "$bundle/COPYING"
+          cp "$(cygpath -u "$GITHUB_WORKSPACE")/integrations/simulide_sr2/automation.patch" "$bundle/source-changes.patch"
+          cp "$(cygpath -u "$GITHUB_WORKSPACE")/integrations/simulide_sr2/README.md" "$bundle/BUILD-AND-SOURCE.md"
+          test -f "$bundle/platforms/qoffscreen.dll"
+      - name: Verify packaged Windows runner without Qt on PATH
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $python = (Get-Command python).Source
+          $bundle = "$env:RUNNER_TEMP\simulide-sr2-managed"
+          $env:Path = "$bundle;$env:SystemRoot\System32;$env:SystemRoot"
+          & $python integrations/simulide_sr2/smoke.py `
+            --source-tree "$env:RUNNER_TEMP\simulide-sr2" `
+            --runner "$bundle\simulide.exe" `
+            --output "$env:RUNNER_TEMP\avr-smoke-portable" 2>&1 | Tee-Object "$env:RUNNER_TEMP\portable-smoke.log"
+          if ($LASTEXITCODE -ne 0) {
+            $tail = (Get-Content "$env:RUNNER_TEMP\portable-smoke.log" -Tail 9) -join ' '
+            Write-Output "::error title=Portable Windows AVR smoke::$tail"
+            exit 1
+          }
+      - name: Publish Windows AVR smoke reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sr2-windows-avr-smoke-reports
+          path: |
+            ${{ runner.temp }}/avr-smoke-windows/**
+            ${{ runner.temp }}/avr-smoke-portable/**
+          if-no-files-found: ignore
+      - name: Publish managed Windows candidate only after portable smoke passes
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: simulide-sr2-managed-windows-avr-experimental
+          path: ${{ runner.temp }}/simulide-sr2-managed/**
+          if-no-files-found: error

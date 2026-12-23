@@ -1,0 +1,2 @@
+# Unified diff context lines contain one mandatory prefix space.
+automation.patch -whitespace
