@@ -290,11 +290,14 @@ jobs:
           MANAGED_EXE: ${{ steps.build.outputs.runner }}
           MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
         run: |
-          $sourceHash = (Get-FileHash convey15.ino -Algorithm SHA256).Hash.ToLower()
-          if ($sourceHash -ne '582b1f7b6bc0a127c8511026fe260550dbf19a8a2a87d306463b948677cde395') { throw 'Pinned convey15 source changed' }
+          # Linux verifies the pinned source hash. Windows checkout may convert
+          # .ino line endings to CRLF, changing its byte hash without changing code.
           $reference = "$env:RUNNER_TEMP\convey15-reference"
           $expected = ((Get-Content "$reference\SHA256SUMS.txt" -Raw).Split(' ')[0]).ToLower()
-          if ((Get-FileHash "$reference\convey15.hex" -Algorithm SHA256).Hash.ToLower() -ne $expected) { throw 'Reference HEX digest mismatch' }
+          if ((Get-FileHash "$reference\convey15.hex" -Algorithm SHA256).Hash.ToLower() -ne $expected) {
+            Write-Output '::error title=Reference HEX::Digest mismatch'
+            exit 1
+          }
           $env:Path = "$env:MSYS2_LOCATION\ucrt64\bin;$env:Path"
           python integrations/simulide_sr2/convey15_smoke.py `
             --source-tree "$env:RUNNER_TEMP\simulide-sr2" `
