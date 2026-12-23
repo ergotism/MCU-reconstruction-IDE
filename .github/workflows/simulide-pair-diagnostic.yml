@@ -758,6 +758,28 @@ jobs:
           import json, os
           from pathlib import Path
           root = Path(os.environ['RUNNER_TEMP'])
+          # Probe where a dense RX burst disappears: MCU decoder/FIFO vs CPU read.
+          for label, mode in (('arduino-uart', 'extended'), ('arduino-poll', 'extended'),
+                              ('arduino-poll', 'paced')):
+              manifest = root / label / f'{mode}-compare/comparison.json'
+              if not manifest.is_file():
+                  continue
+              summary = json.loads(manifest.read_text())
+              if not summary.get('report_path'):
+                  continue
+              report = json.loads(Path(summary['report_path']).read_text())
+              parts = []
+              for side in ('original', 'reconstructed'):
+                  rx = report.get(f'uart_rx_{side}', {})
+                  events = rx.get('events', [])
+                  decoded = bytes(e['byte'] for e in events if e['event'] == 'decoded')
+                  reads = bytes(e['byte'] for e in events if e['event'] == 'read')
+                  first_overrun = next((e['time_ps'] for e in events if e['overrun']), None)
+                  parts.append(f'{side}: decoder={rx.get("decoded_count")}, CPU-reads='
+                               f'{rx.get("read_count")}, FIFO-overruns={rx.get("overrun_count")}, '
+                               f'first-overrun-ps={first_overrun}, decoded={decoded[:24]!r}, '
+                               f'reads={reads[:24]!r}, truncated={rx.get("truncated")}')
+              print(f'::notice title=RX stages {label} {mode}::' + '; '.join(parts)[:1400])
           paths = {'echo': 'ir-uart/compare', 'data': 'ir-data/compare',
                    'tx-irq': 'ir-irq/compare', 'rx-irq': 'ir-rx-irq/compare',
                    'arduino-string': 'arduino-uart/compare',

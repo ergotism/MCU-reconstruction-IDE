@@ -334,7 +334,7 @@ new file mode 100644
 index 0000000..ef6e2a9
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,454 @@
+@@ -0,0 +1,471 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -494,7 +494,7 @@ index 0000000..ef6e2a9
 +    if (mode == "--mcu-ide-capabilities") {
 +        QJsonObject caps{{"protocol", protocol}, {"fresh_instance", true},
 +            {"simulated_time", true}, {"digital_inputs", true}, {"vcd_capture", true},
-+            {"serial_uart", true}, {"serial_timestamps", true},
++            {"serial_uart", true}, {"serial_timestamps", true}, {"uart_rx_trace", true},
 +            {"physical_sp_samples", true}, {"flash_identity", true},
 +            {"mcus", QJsonArray{"atmega328p", "atmega2560"}}};
 +        std::printf("%s\n", QJsonDocument(caps).toJson(QJsonDocument::Compact).constData());
@@ -626,6 +626,18 @@ index 0000000..ef6e2a9
 +    }
 +    auto* sim = Simulator::self();
 +    auto* selected = mcu->automationDataSpace();
++    QJsonArray uartRxEvents;
++    quint64 uartDecoded = 0, uartRead = 0, uartOverruns = 0;
++    if (hasUart) selected->setUartRxObserver([&](const QString& name, bool decoded,
++                                                 uint8_t byte, bool overrun, int pending) {
++        if (decoded) { ++uartDecoded; if (overrun) ++uartOverruns; }
++        else ++uartRead;
++        if (uartRxEvents.size() >= 512) return; // counts remain complete
++        const quint64 tick = sim->circTime();
++        uartRxEvents.append(QJsonObject{{"module", name}, {"event", decoded ? "decoded" : "read"},
++            {"byte", int(byte)}, {"overrun", overrun}, {"pending", pending},
++            {"time_ps", double(tick ? tick - 1 : 0)}});
++    });
 +    const QString flashBeforeSim = hashFlash(selected);
 +    const QJsonObject flashComparison = compareLoadedHex(selected, firmware);
 +    const auto spl = selected->getRegAddress("SPL");
@@ -752,6 +764,7 @@ index 0000000..ef6e2a9
 +        it.value()->pin->getEnode()->remFromChangedCallback(it.value().get());
 +    if (terminal) terminal->setCapture({});
 +    selected->setStepObserver({});
++    selected->setUartRxObserver({});
 +    sim->stopSim();
 +    QJsonObject reply{{"protocol", protocol}, {"circuit_sha256", hashFile(circuit)},
 +        {"firmware_sha256", hashFile(firmware)}, {"mcu", req.value("mcu")},
@@ -773,6 +786,10 @@ index 0000000..ef6e2a9
 +            {"first_outside_time_ps", outsideCount ? QJsonValue(double(firstOutsideAtPs)) : QJsonValue::Null},
 +            {"scope", "selected AVR SP after step; PC before, after instruction and after interrupts; bounded history, not a call stack; heap and writes not measured"}}}};
 +    if (hasUart) {
++        reply.insert("uart_rx_trace", QJsonObject{{"decoded_count", double(uartDecoded)},
++            {"read_count", double(uartRead)}, {"overrun_count", double(uartOverruns)},
++            {"truncated", uartDecoded + uartRead > 512}, {"events", uartRxEvents},
++            {"scope", "Selected MCU USART receiver FIFO only; decoded, CPU read and FIFO overrun; not Arduino software ring buffer"}});
 +        reply.insert("applied_serial", appliedSerial);
 +        reply.insert("serial_terminal_id", uart.value("terminal_id"));
 +        reply.insert("serial_baudrate", uart.value("baudrate"));
@@ -814,20 +831,26 @@ index 923100d..566d1e1 100644
  #include "e_iou.h"
  #include "mcutimer.h"
  #include "mcuuart.h"
-@@ -60,6 +61,8 @@ class eMcu : public DataSpace, public eIou
+@@ -60,6 +61,13 @@ class eMcu : public DataSpace, public eIou
          inline int sleepMode() { return m_sleepModule->mode(); }
  
          void stepCpu();
 +        // Optional managed-runner hook, after each instruction and interrupt.
 +        void setStepObserver( std::function<void(uint32_t)> callback ) { m_stepObserver = callback; }
++        // Optional selected-device USART observer; never changes AVR execution.
++        void setUartRxObserver( std::function<void(const QString&,bool,uint8_t,bool,int)> cb ) { m_uartRxObserver = cb; }
++        void observeUartRx( const QString& name, bool decoded, uint8_t byte, bool overrun, int pending ) {
++            if( m_uartRxObserver ) m_uartRxObserver(name, decoded, byte, overrun, pending);
++        }
  
          void setDebugger( BaseDebugger* deb );
          void setDebugging( bool d );
-@@ -158,6 +161,7 @@ class eMcu : public DataSpace, public eIou
+@@ -158,6 +166,8 @@ class eMcu : public DataSpace, public eIou
          // Debugger:
          BaseDebugger* m_debugger;
          bool          m_debugging;
 +        std::function<void(uint32_t)> m_stepObserver;
++        std::function<void(const QString&,bool,uint8_t,bool,int)> m_uartRxObserver;
  };
  
  #endif
@@ -844,3 +867,31 @@ index 1e79369..45ae822 100644
  
          void reset() { m_eMcu.hardReset( true ); }
          void crash( bool c) { m_crashed = c; update(); }
+diff --git a/src/microsim/modules/usart/usartrx.cpp b/src/microsim/modules/usart/usartrx.cpp
+--- a/src/microsim/modules/usart/usartrx.cpp
++++ b/src/microsim/modules/usart/usartrx.cpp
+@@ -4,6 +4,7 @@
+  ***( see copyright.txt file at root folder )*******************************/
+ 
+ #include "usartrx.h"
++#include "e_mcu.h"
+ #include "mcuinterrupts.h"
+ #include "iopin.h"
+ #include "simulator.h"
+@@ -112,6 +113,8 @@
+     if( m_fifoP == 0 ) setRxFlags();                    // First byte received
+ 
+     m_usart->byteReceived( frame & mDATAMASK );
++    if( m_mcu ) m_mcu->observeUartRx( m_name, true, frame & mDATAMASK,
++                                     frame & dataOverrun, m_fifoP+1 );
+ }
+ 
+ uint8_t UartRx::getData()
+@@ -129,6 +132,7 @@
+     }
+     else if( m_interrupt ) m_interrupt->clearFlag(); // Fifo empty
+ 
++    if( m_mcu ) m_mcu->observeUartRx( m_name, false, data, false, m_fifoP+1 );
+     return data;
+ }
+ 

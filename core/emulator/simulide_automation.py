@@ -64,6 +64,50 @@ def decode_uart_times(reply: dict, byte_count: int, duration_s: float,
     return times
 
 
+def validate_uart_rx_trace(reply: dict, duration_s: float) -> dict:
+    """Validate bounded receiver/FIFO observations, not a software-buffer proof."""
+    trace = reply.get("uart_rx_trace")
+    if not isinstance(trace, dict) or not isinstance(trace.get("events"), list):
+        raise SimulIDEError("Runner не подтвердил события UART RX выбранного MCU.")
+    events = trace["events"]
+    if len(events) > 512 or type(trace.get("truncated")) is not bool:
+        raise SimulIDEError("Неверный размер истории UART RX.")
+    for key in ("decoded_count", "read_count", "overrun_count"):
+        value = trace.get(key)
+        if type(value) not in (int, float) or not math.isfinite(value) or int(value) != value or not 0 <= value < 1e9:
+            raise SimulIDEError(f"Неверный счётчик UART RX: {key}.")
+    decoded, read, overrun = (int(trace[key]) for key in ("decoded_count", "read_count", "overrun_count"))
+    total = decoded + read
+    if (overrun > decoded or
+            (trace["truncated"] and (len(events) != 512 or total <= 512)) or
+            (not trace["truncated"] and total != len(events))):
+        raise SimulIDEError("Счётчики UART RX противоречат истории.")
+    previous_time = -1
+    observed_decoded = observed_read = observed_overrun = 0
+    for event in events:
+        if not isinstance(event, dict) or set(event) != {"module", "event", "byte", "overrun", "pending", "time_ps"}:
+            raise SimulIDEError("Неверное событие UART RX.")
+        when = event["time_ps"]
+        if (not isinstance(event["module"], str) or not 0 < len(event["module"]) <= 128 or
+                event["event"] not in ("decoded", "read") or
+                type(event["byte"]) is not int or not 0 <= event["byte"] <= 255 or
+                type(event["pending"]) is not int or not 0 <= event["pending"] <= 256 or
+                type(event["overrun"]) is not bool or
+                (event["overrun"] and event["event"] != "decoded") or
+                type(when) not in (int, float) or not math.isfinite(when) or int(when) != when or
+                not previous_time <= when <= math.ceil(duration_s * 1e12)):
+            raise SimulIDEError("Неверные байт, очередь или время UART RX.")
+        previous_time = when
+        observed_decoded += event["event"] == "decoded"
+        observed_read += event["event"] == "read"
+        observed_overrun += event["overrun"]
+    if (observed_decoded > decoded or observed_read > read or observed_overrun > overrun or
+            (not trace["truncated"] and (observed_decoded, observed_read, observed_overrun) !=
+             (decoded, read, overrun))):
+        raise SimulIDEError("Счётчики UART RX не подтверждены событиями.")
+    return trace
+
+
 def validate_loaded_flash(reply: dict, firmware: str | Path) -> None:
     """Fail closed when the MCU actually executes different Flash than the HEX.
 
@@ -398,6 +442,10 @@ class SimulIDEAutomation:
                 if not received or len(received) > 65536:
                     raise SimulIDEError("UART-ответ отсутствует или превышен лимит.")
                 require_uart_transcript(received, uart["required_outputs"])
+                if caps.get("uart_rx_trace") is True:
+                    validate_uart_rx_trace(reply, plan["duration_s"])
+                elif "uart_rx_trace" in reply:
+                    raise SimulIDEError("Runner вернул события UART RX без заявленной возможности.")
                 if caps.get("serial_timestamps") is True:
                     uart_times.append(decode_uart_times(reply, len(received), plan["duration_s"],
                                                         uart["capture_from_s"]))
@@ -413,6 +461,11 @@ class SimulIDEAutomation:
                 if abs(signal["duration_s"] - plan["duration_s"]) > clock_error:
                     raise SimulIDEError("VCD не охватывает заявленное время симуляции; тест не подтверждён.")
         if "serial" in plan:
+            if caps.get("uart_rx_trace") is True:
+                result["uart_rx_original"] = runs[0]["response"]["uart_rx_trace"]
+                result["uart_rx_reconstructed"] = runs[1]["response"]["uart_rx_trace"]
+                result["uart_rx_note"] = ("Decoded bytes and CPU reads at the selected MCU USART receiver; "
+                                          "no attribution to a particular command or Arduino software buffer.")
             left = bytes.fromhex(runs[0]["response"]["serial_tx_hex"])
             right = bytes.fromhex(runs[1]["response"]["serial_tx_hex"])
             result["serial_matched"] = left == right
