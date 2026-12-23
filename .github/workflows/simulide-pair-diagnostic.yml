@@ -236,10 +236,15 @@ jobs:
                                                  for c in p.get('recent_sp_changes', [])]
                                       irq_entries = [c for c in changes if c.get('pc_word_after_instruction')
                                                      != c['pc_word_after']]
-                                      print('::notice title=Observed candidate interrupt transitions::'
-                                            f'{len(irq_entries)}/{len(changes)} SP changes have '
-                                            'PC(after instruction) != PC(after interrupts); '
-                                            'sample=' + str(irq_entries[-4:])[:900])
+                                      transitions = sorted({
+                                          (c.get('pc_word_before'), c.get('opcode_word_before'),
+                                           c.get('pc_word_after_instruction'), c.get('pc_word_after'))
+                                          for c in changes
+                                      })
+                                      print('::notice title=Observed candidate stack-change transitions::'
+                                            f'IRQ PC changes={len(irq_entries)}/{len(changes)}; '
+                                            f'unique (PC before, opcode, PC after instruction, PC after IRQ)='
+                                            + str(transitions[:12])[:900])
                                       windows = []
                                       for line in listing.splitlines():
                                           match = re.match(r'^\s*([0-9a-f]+):\s', line)

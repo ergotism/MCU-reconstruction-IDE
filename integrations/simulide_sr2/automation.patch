@@ -309,7 +309,7 @@ new file mode 100644
 index 0000000..ef6e2a9
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,397 @@
+@@ -0,0 +1,398 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -577,6 +577,7 @@ index 0000000..ef6e2a9
 +            const quint64 tick = sim->circTime();
 +            recentSpChanges.append(QJsonObject{{"before", int(lastSp)}, {"after", int(sp)},
 +                {"pc_word_before", int(previousPcWord)},
++                {"opcode_word_before", int(selected->getFlashValue(previousPcWord))},
 +                {"pc_word_after_instruction", int(pcAfterInstruction)},
 +                {"pc_word_after", int(mcu->cpu()->getPC())},
 +                {"time_ps", double(tick ? tick - 1 : 0)}});
