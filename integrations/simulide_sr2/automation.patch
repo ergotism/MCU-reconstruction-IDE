@@ -495,7 +495,7 @@ index 0000000..ef6e2a9
 +        QJsonObject caps{{"protocol", protocol}, {"fresh_instance", true},
 +            {"simulated_time", true}, {"digital_inputs", true}, {"vcd_capture", true},
 +            {"serial_uart", true}, {"serial_timestamps", true},
-+            {"physical_sp_samples", true},
++            {"physical_sp_samples", true}, {"flash_identity", true},
 +            {"mcus", QJsonArray{"atmega328p", "atmega2560"}}};
 +        std::printf("%s\n", QJsonDocument(caps).toJson(QJsonDocument::Compact).constData());
 +        return 0;

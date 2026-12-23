@@ -18,6 +18,7 @@ from typing import Any
 from core.emulator.simulide_controller import SimulIDEError, prepare_circuit
 from core.emulator.simulide_inspector import inspect_circuit
 from core.emulator.simulide_vcd import compare_vcd
+from core.hex_utils import load_firmware_image
 
 PROTOCOL = "mcu-ide-simulide-runner-v1"
 
@@ -61,6 +62,35 @@ def decode_uart_times(reply: dict, byte_count: int, duration_s: float,
     if any(t < lower or t > upper or (i and t < times[i-1]) for i, t in enumerate(times)):
         raise SimulIDEError("Метки UART не упорядочены или выходят за время захвата.")
     return times
+
+
+def validate_loaded_flash(reply: dict, firmware: str | Path) -> None:
+    """Fail closed when the MCU actually executes different Flash than the HEX.
+
+    SR2 reserves more words than an AVR may physically expose; hash the runner's
+    declared *whole* word array, filling absent Intel HEX bytes with erased 0xFF.
+    This is an attestation by our managed runner, not proof of circuit behavior.
+    """
+    words = reply.get("flash_size_words")
+    if type(words) is not int or not 1 <= words <= 1_048_576:
+        raise SimulIDEError("Runner не подтвердил размер загруженной Flash.")
+    image = load_firmware_image(firmware)
+    if not image.is_hex or image.byte_map is None:
+        raise SimulIDEError("Для проверки Flash требуется Intel HEX.")
+    expected = bytearray(b"\xff") * (2 * words)
+    for address, value in image.byte_map.items():
+        if address >= len(expected):
+            raise SimulIDEError("Прошивка выходит за пределы Flash выбранного MCU.")
+        expected[address] = value
+    digest = hashlib.sha256(expected).hexdigest()
+    check = reply.get("flash_populated_byte_check")
+    if (not isinstance(check, dict) or type(check.get("checked")) is not int or
+            check["checked"] != len(image.byte_map) or check.get("mismatched") != 0 or
+            check.get("first") != [] or
+            any(reply.get(key) != digest for key in ("flash_sha256_before_sim",
+                                                   "flash_sha256_after_start",
+                                                   "flash_sha256_after_run"))):
+        raise SimulIDEError("Flash в SimulIDE не совпадает с выбранным HEX до/после симуляции; проверка отменена.")
 
 
 def validate_physical_sp(reply: dict, duration_s: float) -> dict:
@@ -346,6 +376,10 @@ class SimulIDEAutomation:
             if (reply.get("vcd_path") != str(capture) or not capture.is_file() or
                     capture.stat().st_size > 8 * 1024 * 1024 or reply.get("vcd_sha256") != _sha256(capture)):
                 raise SimulIDEError("Runner не записал подтверждённый VCD в каталог текущего запуска.")
+            if caps.get("flash_identity") is True:
+                validate_loaded_flash(reply, prepared["firmware"])
+            elif "flash_size_words" in reply or "flash_sha256_before_sim" in reply:
+                raise SimulIDEError("Runner вернул замер Flash без заявленной возможности.")
             if caps.get("physical_sp_samples") is True:
                 validate_physical_sp(reply, plan["duration_s"])
             elif "physical_sp_samples" in reply:
