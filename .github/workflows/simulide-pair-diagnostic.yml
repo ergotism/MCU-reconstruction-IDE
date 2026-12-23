@@ -27,7 +27,7 @@ jobs:
         run: |
           timeout 600s sudo apt-get update
           timeout 600s sudo apt-get install -y --no-install-recommends \
-            build-essential qtbase5-dev qt5-qmake qttools5-dev-tools \
+            build-essential gcc-avr binutils-avr avr-libc qtbase5-dev qt5-qmake qttools5-dev-tools \
             libqt5svg5-dev libqt5serialport5-dev qtmultimedia5-dev libgl1-mesa-dev
           python -m pip install intelhex
       - name: Build isolated managed SR2
@@ -131,6 +131,53 @@ jobs:
               if report['original_sha256'] == report['candidate_sha256']:
                   raise SystemExit('Identical inputs are not an independent comparison')
           PY
+      - name: Isolate generic IR UART behavior with a small firmware
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ir-uart"
+          avr-gcc -mmcu=atmega2560 -std=gnu11 -Os -DF_CPU=16000000UL -DINVERT=0 \
+            integrations/simulide_sr2/uart_smoke.c -o "$RUNNER_TEMP/ir-uart/echo.elf"
+          avr-objcopy -O ihex -R .eeprom "$RUNNER_TEMP/ir-uart/echo.elf" "$RUNNER_TEMP/ir-uart/echo.hex"
+          python tools/profile_avr_reconstruction.py --firmware "$RUNNER_TEMP/ir-uart/echo.hex" \
+            --mcu atmega2560 --f-cpu 16000000 --output "$RUNNER_TEMP/ir-uart/diagnostic"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          diag = json.loads((root / 'ir-uart/diagnostic/diagnostic.json').read_text())
+          print('::notice title=Small UART IR diagnostic::' + str({k: diag.get(k) for k in (
+              'status', 'reachable_instructions', 'unsupported_reasons', 'compiler_error')})[:850])
+          scenario = json.loads((root / 'pair-setup/scenario.json').read_text())
+          scenario['duration_s'] = .09
+          scenario['serial']['capture_from_s'] = 0
+          scenario['serial']['inputs'] = [{'time_s': .025, 'text': 'G5 S1000\n'}]
+          (root / 'ir-uart/echo-scenario.json').write_text(json.dumps(scenario))
+          PY
+          if test -f "$RUNNER_TEMP/ir-uart/diagnostic/candidate.hex"; then
+            python tools/compare_simulide_pair.py \
+              --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+              --circuit "$RUNNER_TEMP/pair-setup/circuit.sim1" \
+              --circ-id mega2560-63 --mcu atmega2560 \
+              --original "$RUNNER_TEMP/ir-uart/echo.hex" \
+              --candidate "$RUNNER_TEMP/ir-uart/diagnostic/candidate.hex" \
+              --scenario "$RUNNER_TEMP/ir-uart/echo-scenario.json" \
+              --output "$RUNNER_TEMP/ir-uart/compare" --timeout-s 120 || true
+            python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'ir-uart/compare'
+          summary = json.loads((root / 'comparison.json').read_text())
+          detail = summary.get('error', f"mismatches={summary.get('mismatch_count')}")
+          if summary.get('report_path'):
+              report = json.loads(Path(summary['report_path']).read_text())
+              detail += '; echo=' + repr(report.get('serial_original_text', '')[:60])
+              detail += '; candidate=' + repr(report.get('serial_reconstructed_text', '')[:60])
+          print(f"::notice title=Small UART comparison {summary['status']}::{detail[:800]}")
+          PY
+          fi
       - name: Publish two-HEX report (not equivalence proof)
         if: always()
         uses: actions/upload-artifact@v4
@@ -139,4 +186,6 @@ jobs:
           path: |
             ${{ runner.temp }}/pair-result/**
             ${{ runner.temp }}/pair-late/**
+            ${{ runner.temp }}/ir-uart/diagnostic/diagnostic.json
+            ${{ runner.temp }}/ir-uart/compare/**
           if-no-files-found: ignore
