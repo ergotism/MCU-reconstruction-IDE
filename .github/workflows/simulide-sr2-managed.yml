@@ -193,10 +193,69 @@ jobs:
             Write-Output "::error title=Windows AVR smoke::$tail"
             exit 1
           }
-      - name: Publish reports only (do not distribute an unverified executable)
+      - name: Assemble portable candidate with Qt runtime
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          root="$(cygpath -u "$RUNNER_TEMP")/simulide-sr2"
+          bundle="$(cygpath -u "$RUNNER_TEMP")/simulide-sr2-managed"
+          mkdir -p "$bundle"
+          cp -R "$root/build-managed/executables/SimulIDE_1.1.0-SR2/." "$bundle/"
+          windeployqt-qt5 --release --no-translations --no-compiler-runtime "$bundle/simulide.exe"
+          offscreen="$(find /ucrt64 -path '*/platforms/qoffscreen.dll' -print -quit)"
+          test -n "$offscreen"
+          mkdir -p "$bundle/platforms"
+          cp "$offscreen" "$bundle/platforms/"
+          # Copy only DLLs actually imported by the exe, Qt libraries or plugins.
+          # No MSYS2 runtime path should be required on the user's machine.
+          for round in $(seq 1 20); do
+            copied=0
+            while IFS= read -r binary; do
+              while IFS= read -r dep; do
+                if test -f "$bundle/$dep"; then continue; fi
+                available="$(find /ucrt64/bin -maxdepth 1 -type f -iname "$dep" -print -quit)"
+                if test -n "$available"; then
+                  cp "$available" "$bundle/"
+                  copied=1
+                fi
+              done < <(objdump -p "$binary" 2>/dev/null | sed -n 's/^[[:space:]]*DLL Name: //p')
+            done < <(find "$bundle" -type f \( -iname '*.exe' -o -iname '*.dll' \))
+            if test "$copied" -eq 0; then break; fi
+          done
+          cp "$root/COPYING" "$bundle/COPYING"
+          cp "$(cygpath -u "$GITHUB_WORKSPACE")/integrations/simulide_sr2/automation.patch" "$bundle/source-changes.patch"
+          cp "$(cygpath -u "$GITHUB_WORKSPACE")/integrations/simulide_sr2/README.md" "$bundle/BUILD-AND-SOURCE.md"
+          test -f "$bundle/platforms/qoffscreen.dll"
+      - name: Verify packaged Windows runner without Qt on PATH
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $python = (Get-Command python).Source
+          $bundle = "$env:RUNNER_TEMP\simulide-sr2-managed"
+          $env:Path = "$bundle;$env:SystemRoot\System32;$env:SystemRoot"
+          & $python integrations/simulide_sr2/smoke.py `
+            --source-tree "$env:RUNNER_TEMP\simulide-sr2" `
+            --runner "$bundle\simulide.exe" `
+            --output "$env:RUNNER_TEMP\avr-smoke-portable" 2>&1 | Tee-Object "$env:RUNNER_TEMP\portable-smoke.log"
+          if ($LASTEXITCODE -ne 0) {
+            $tail = (Get-Content "$env:RUNNER_TEMP\portable-smoke.log" -Tail 9) -join ' '
+            Write-Output "::error title=Portable Windows AVR smoke::$tail"
+            exit 1
+          }
+      - name: Publish Windows AVR smoke reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: sr2-windows-avr-smoke-reports
-          path: ${{ runner.temp }}/avr-smoke-windows/**
+          path: |
+            ${{ runner.temp }}/avr-smoke-windows/**
+            ${{ runner.temp }}/avr-smoke-portable/**
           if-no-files-found: ignore
+      - name: Publish managed Windows candidate only after portable smoke passes
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: simulide-sr2-managed-windows-avr-experimental
+          path: ${{ runner.temp }}/simulide-sr2-managed/**
+          if-no-files-found: error
