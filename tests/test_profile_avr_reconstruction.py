@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from tools.profile_avr_reconstruction import profile, parse_avr_text_symbols, resolve_pc_symbol, possible_call_cycles
-from core.cpp_compiler import parse_avr_static_sram
+from core.cpp_compiler import parse_avr_static_sram, parse_avr_static_sram_end
 
 
 def test_elf_sram_sections_exclude_flash_and_fail_closed_when_missing():
@@ -16,7 +16,9 @@ Idx Name          Size      VMA       LMA       File off  Algn
   4 .eeprom       00000010  00810000  00810000  00012866  2**0
 '''
     assert parse_avr_static_sram(headers) == 0x412 + 0xABC + 0x40
+    assert parse_avr_static_sram_end(headers) == 0x110E
     assert parse_avr_static_sram('Sections:\nIdx Name Size VMA LMA') is None
+    assert parse_avr_static_sram_end('Sections:\nIdx Name Size VMA LMA') is None
     assert parse_avr_static_sram('  0 .data WRONG 00800200 0 0') is None
 
 

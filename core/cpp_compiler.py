@@ -62,6 +62,26 @@ def parse_avr_static_sram(objdump_headers: str) -> int | None:
     return sum(sections.values()) if sections else None
 
 
+def parse_avr_static_sram_end(objdump_headers: str) -> int | None:
+    """Exclusive physical AVR SRAM address of the highest allocated RAM section.
+
+    AVR ELF uses a 0x800000 data-space offset. This is not heap usage.
+    """
+    ends = []
+    for line in objdump_headers.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0].isdigit() and parts[1] in {".data", ".bss", ".noinit"}:
+            try:
+                size, vma = int(parts[2], 16), int(parts[3], 16)
+            except ValueError:
+                return None
+            if size and not 0x800000 <= vma <= 0x80ffff:
+                return None
+            if size:
+                ends.append(vma + size - 0x800000)
+    return max(ends, default=None)
+
+
 BUILD_INFO_SUFFIX = ".build.json"
 
 
@@ -398,12 +418,14 @@ class CppCompiler:
                 # time; a successful link must not be advertised as RAM-safe.
                 ram_size = int(profile.get("sram_size", 0))
                 ram_static_used = None
+                ram_static_end = None
                 objdump = (self.toolchain.avr_objdump if self.toolchain and not self.custom_bin_dir
                            else find_tool("avr-objdump", self.custom_bin_dir))
                 if objdump and ram_size:
                     sections = self._run([str(objdump), "-h", str(elf_file)], work_dir)
                     if sections.returncode == 0:
                         ram_static_used = parse_avr_static_sram(sections.stdout)
+                        ram_static_end = parse_avr_static_sram_end(sections.stdout)
 
                 stage = "objcopy"
                 objcopy = self.objcopy_path or find_tool("avr-objcopy", self.custom_bin_dir)
@@ -447,6 +469,7 @@ class CppCompiler:
             "flash_used": flash_used,
             "flash_size": flash_size,
             "ram_static_used": ram_static_used,
+            "ram_static_end_exclusive": ram_static_end,
             "ram_size": ram_size,
             "ram_free_before_stack_heap": ram_size - ram_static_used if ram_static_used is not None else None,
             "bootloader_size": int(profile.get("bootloader_size", 0)),

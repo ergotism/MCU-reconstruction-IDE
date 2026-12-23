@@ -146,6 +146,7 @@ def profile(firmware: Path, mcu: str, f_cpu: int, output: Path) -> dict:
                                               diagnostic_elf=output / "candidate.elf")
             report["stages_s"]["compile"] = round(time.monotonic() - started, 3)
             report["ram_static_used"] = built.get("ram_static_used")
+            report["ram_static_end_exclusive"] = built.get("ram_static_end_exclusive")
             report["ram_size"] = built.get("ram_size")
             report["ram_free_before_stack_heap"] = built.get("ram_free_before_stack_heap")
             if built.get("success"):

@@ -90,6 +90,7 @@ jobs:
               matches = image['candidate_sha256'] == hashlib.sha256(candidate.read_bytes()).hexdigest()
               print(f'::notice title=Stack map identity::same HEX={matches}, '
                     f'status={summary["status"]}, symbols={summary.get("candidate_symbol_count")}, '
+                    f'candidate static SRAM end excl={summary.get("ram_static_end_exclusive")}, '
                     f'possible indirect call cycles={summary.get("possible_call_cycles", [])[:3]}')
           PY
       - name: Compare two distinct images on a minimal UART jig
@@ -189,6 +190,13 @@ jobs:
                                                 f'{nearest["name"] if nearest else "unknown"}'
                                                 f' raw-top={raw_note}')
                               print(f'::notice title={label} stack depth symbols::' + '; '.join(depths)[:850])
+                              static_end = json.loads((root / 'stack-map/diagnostic.json').read_text()).get(
+                                  'ram_static_end_exclusive')
+                              if static_end is not None:
+                                  crossings = [p for p in sp['checkpoints'] if p['sp'] < static_end]
+                                  print(f'::notice title={label} static SRAM overlap probe::'
+                                        f'end_exclusive=0x{static_end:04X}; first milestone below end='
+                                        f'{crossings[0] if crossings else "none in observed milestones"}')
                               if label == 'pair-result':
                                   import re, subprocess
                                   elf = root / 'stack-map/candidate.elf'
