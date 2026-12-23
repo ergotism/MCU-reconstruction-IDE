@@ -52,7 +52,12 @@ def profile(firmware: Path, mcu: str, f_cpu: int, output: Path) -> dict:
         report["unsupported_count"] = len(result.unsupported)
         report["unsupported_reasons"] = dict(Counter(result.unsupported.values()).most_common(20))
         report["unsupported_examples"] = [
-            {"address": f"0x{addr:04X}", "reason": why}
+            {"address": f"0x{addr:04X}", "reason": why,
+             "nearby": [
+                 {"address": f"0x{at:04X}", "mnemonic": record["mnemonic"],
+                  "operands": record.get("operands", "")}
+                 for at, record in program.records.items() if addr - 24 <= at <= addr + 4
+             ][:16]}
             for addr, why in list(result.unsupported.items())[:20]]
         if not result.ok:
             report["status"] = "blocked"

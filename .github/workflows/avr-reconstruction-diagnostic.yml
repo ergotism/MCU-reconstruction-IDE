@@ -60,8 +60,11 @@ jobs:
           if report['status'] == 'blocked':
               reasons = ', '.join(f'{count}x {reason}' for reason, count in report['unsupported_reasons'].items())
               problems = '; '.join(report['emitter_problems'][:3])
+              examples = '; '.join(item['address'] + ' [' + ','.join(
+                  r['address'] + ':' + r['mnemonic'] for r in item['nearby']) + ']'
+                  for item in report['unsupported_examples'][:4])
               detail = (f"{report['reachable_instructions']} insns; {report['function_count']} functions; "
-                        f"{report['unsupported_count']} unsupported; {reasons}; {problems}")[:900]
+                        f"{report['unsupported_count']} unsupported at {examples}; {reasons}; {problems}")[:900]
               print('::notice title=Reconstruction blocked::' + detail.replace('\\n', ' '))
               print('No equivalence test was run.')
           elif report['status'] == 'candidate_unverified':
