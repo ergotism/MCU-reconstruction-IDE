@@ -265,10 +265,10 @@ index c380e1a..cdbb89b 100644
          void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..1f23879
+index 0000000..37e3883
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,230 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -315,6 +315,11 @@ index 0000000..1f23879
 +}
 +struct Sample : eElement {
 +    Sample(const QString &id, Pin* pin) : eElement(id), pin(pin) {}
++    ~Sample() override {
++        // eNode callbacks are non-owning pointers. Remove before the observer
++        // and, later, the circuit are destroyed (also on early failure).
++        if (pin && pin->getEnode()) pin->getEnode()->remFromChangedCallback(this);
++    }
 +    Pin* pin;
 +    QVector<QPair<quint64,int>> edges;
 +    void record() {
@@ -483,6 +488,9 @@ index 0000000..1f23879
 +        if (it.value()->edges.size() > 200000) return fail("Capture overflow");
 +    }
 +    if (!writeVcd(output, samples, durationPs)) return fail("VCD write failed or exceeded 8 MiB");
++    for (auto it=samples.begin(); it!=samples.end(); ++it)
++        it.value()->pin->getEnode()->remFromChangedCallback(it.value().get());
++    sim->stopSim();
 +    QJsonObject reply{{"protocol", protocol}, {"circuit_sha256", hashFile(circuit)},
 +        {"firmware_sha256", hashFile(firmware)}, {"mcu", req.value("mcu")},
 +        {"circ_id", req.value("circ_id")}, {"applied_inputs", applied},

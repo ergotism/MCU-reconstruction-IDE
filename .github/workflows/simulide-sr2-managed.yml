@@ -92,7 +92,7 @@ jobs:
               (Path(os.environ['RUNNER_TEMP']) / 'debug_request.json').write_text(json.dumps(request))
           PY
             if test -f "$RUNNER_TEMP/debug_request.json"; then
-              timeout 30s gdb -batch -ex 'set pagination off' -ex run -ex 'thread apply all bt 12' \
+              timeout 30s gdb -batch -ex 'set pagination off' -ex run -ex 'bt 25' \
                 --args "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
                 --mcu-ide-run < "$RUNNER_TEMP/debug_request.json" > "$RUNNER_TEMP/simulide-gdb.log" 2>&1 || true
               tail -n 50 "$RUNNER_TEMP/simulide-gdb.log"
@@ -185,7 +185,12 @@ jobs:
           python integrations/simulide_sr2/smoke.py `
             --source-tree "$env:RUNNER_TEMP\simulide-sr2" `
             --runner "$env:MANAGED_EXE" `
-            --output "$env:RUNNER_TEMP\avr-smoke-windows"
+            --output "$env:RUNNER_TEMP\avr-smoke-windows" 2>&1 | Tee-Object "$env:RUNNER_TEMP\windows-smoke.log"
+          if ($LASTEXITCODE -ne 0) {
+            $tail = (Get-Content "$env:RUNNER_TEMP\windows-smoke.log" -Tail 9) -join ' '
+            Write-Output "::error title=Windows AVR smoke::$tail"
+            exit 1
+          }
       - name: Publish reports only (do not distribute an unverified executable)
         if: always()
         uses: actions/upload-artifact@v4
