@@ -1,0 +1,92 @@
+"""Bounded, firmware-agnostic diagnostic of the AVR -> IR -> C++ path.
+
+No behavioral PASS is possible here. On unsupported instructions the report is
+BLOCKED and no candidate HEX is written. On success the output HEX is still
+unverified until a separate I/O scenario compares two *different* images.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+from core.analysis.ir_cpp_emitter import emit_cpp
+from core.analysis.ir_program import build_ir_program
+from core.backends.avr_backend import AVRBackend
+from core.cpp_compiler import CppCompiler
+
+
+def profile(firmware: Path, mcu: str, f_cpu: int, output: Path) -> dict:
+    output.mkdir(parents=True, exist_ok=True)
+    report = {"input_sha256": hashlib.sha256(firmware.read_bytes()).hexdigest(),
+              "mcu": mcu, "f_cpu": f_cpu, "status": "started", "stages_s": {},
+              "scope": "static reconstruction diagnostic; no I/O equivalence test"}
+    started = time.monotonic()
+    try:
+        disassembly = AVRBackend().disassemble(firmware, mcu_type=mcu)
+        report["stages_s"]["disassemble"] = round(time.monotonic() - started, 3)
+        asm = disassembly["asm_text"]
+        report["asm_characters"] = len(asm)
+        started = time.monotonic()
+        program = build_ir_program(asm, mcu_type=mcu, f_cpu=f_cpu)
+        report["stages_s"]["ir"] = round(time.monotonic() - started, 3)
+        report["reachable_instructions"] = len(program.records)
+        report["function_count"] = len(program.functions)
+        report["ir_problems"] = program.problems[:20]
+        report["ir_problem_count"] = len(program.problems)
+        report["unresolved_transfers"] = len(program.report.unresolved_transfers)
+        report["truncated"] = program.report.truncated
+        started = time.monotonic()
+        result = emit_cpp(program)
+        report["stages_s"]["emit_cpp"] = round(time.monotonic() - started, 3)
+        report["emitter_problems"] = result.problems[:20]
+        report["emitter_problem_count"] = len(result.problems)
+        report["unsupported_count"] = len(result.unsupported)
+        report["unsupported_reasons"] = dict(Counter(result.unsupported.values()).most_common(20))
+        report["unsupported_examples"] = [
+            {"address": f"0x{addr:04X}", "reason": why}
+            for addr, why in list(result.unsupported.items())[:20]]
+        if not result.ok:
+            report["status"] = "blocked"
+        else:
+            report["cpp_characters"] = len(result.code)
+            # The source is useful for reviewing compiler failures; it is not
+            # the user's source code and must not be mislabelled as such.
+            (output / "generated.cpp").write_text(result.code, encoding="utf-8")
+            started = time.monotonic()
+            built = CppCompiler().compile_cpp(result.code, output / "candidate.hex",
+                                              mcu_type=mcu, f_cpu=f_cpu)
+            report["stages_s"]["compile"] = round(time.monotonic() - started, 3)
+            if built.get("success"):
+                report["status"] = "candidate_unverified"
+                report["candidate_sha256"] = hashlib.sha256((output / "candidate.hex").read_bytes()).hexdigest()
+            else:
+                report["status"] = "compile_failed"
+                report["compiler_error"] = str(built.get("error", ""))[:4000]
+                (output / "candidate.hex").unlink(missing_ok=True)
+    except Exception as exc:
+        report["status"] = "analysis_error"
+        report["error"] = f"{type(exc).__name__}: {exc}"[:4000]
+    (output / "diagnostic.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+                                               encoding="utf-8")
+    return report
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--firmware", type=Path, required=True)
+    parser.add_argument("--mcu", required=True)
+    parser.add_argument("--f-cpu", type=int, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    result = profile(args.firmware, args.mcu, args.f_cpu, args.output)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 1 if result["status"] == "analysis_error" else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

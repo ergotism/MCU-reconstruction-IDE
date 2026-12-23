@@ -26,6 +26,23 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def require_uart_transcript(received: bytes, fragments: list[str]) -> None:
+    """Each expected fragment must occupy its own ordered span of the TX stream.
+
+    This cannot establish *which* RX event caused a fragment: output byte
+    timestamps are not available in runner-v1. Do not infer causality here.
+    """
+    offset = 0
+    for index, required in enumerate(fragments, start=1):
+        needle = required.encode("ascii")
+        found = received.find(needle, offset)
+        if found < 0:
+            raise SimulIDEError(
+                f"UART-ответ не содержит ожидаемый фрагмент #{index} "
+                f"в заданном порядке: {required!r}")
+        offset = found + len(needle)
+
+
 def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
     """Use explicit circuit endpoint IDs; never infer stimuli from a HEX."""
     if not isinstance(scenario, dict):
@@ -228,9 +245,7 @@ class SimulIDEAutomation:
                     raise SimulIDEError("Runner вернул неверный UART HEX.") from exc
                 if not received or len(received) > 65536:
                     raise SimulIDEError("UART-ответ отсутствует или превышен лимит.")
-                for required in uart["required_outputs"]:
-                    if required.encode("ascii") not in received:
-                        raise SimulIDEError(f"UART-ответ не содержит ожидаемый фрагмент: {required!r}")
+                require_uart_transcript(received, uart["required_outputs"])
             runs.append({"label": label, "prepared": prepared, "request": request, "response": reply})
         result = compare_vcd(runs[0]["request"]["output_vcd"], runs[1]["request"]["output_vcd"],
                              tolerance_s=plan["tolerance_s"], signal_map=plan["channels"])

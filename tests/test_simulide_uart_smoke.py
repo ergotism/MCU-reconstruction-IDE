@@ -1,10 +1,21 @@
 """Static schematic preflight; does not simulate UART or prove convey15 behavior."""
 from pathlib import Path
 import pytest
-from core.emulator.simulide_automation import SimulIDEAutomation, validate_scenario
+from core.emulator.simulide_automation import SimulIDEAutomation, require_uart_transcript, validate_scenario
 from core.emulator.simulide_inspector import inspect_circuit
 from core.emulator.simulide_controller import SimulIDEError
 from integrations.simulide_sr2.uart_smoke import MCU, TERM, fixture
+
+
+def test_uart_expectations_are_ordered_non_overlapping_and_repeated():
+    require_uart_transcript(b"READY\r\nG5: OK\r\nG6: OK\r\n", ["READY", "G5: OK", "G6: OK"])
+    require_uart_transcript(b"OK\r\nOK\r\n", ["OK", "OK"])
+    with pytest.raises(SimulIDEError, match="фрагмент #2"):
+        require_uart_transcript(b"OK\r\n", ["OK", "OK"])
+    with pytest.raises(SimulIDEError, match="фрагмент #2"):
+        require_uart_transcript(b"G6: OK\r\nG5: OK\r\n", ["G5: OK", "G6: OK"])
+    with pytest.raises(SimulIDEError, match="фрагмент #2"):
+        require_uart_transcript(b"abcdef", ["abc", "bcd"])
 
 
 def test_mega_uart_fixture_and_serial_plan(tmp_path):
