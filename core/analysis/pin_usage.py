@@ -10,10 +10,12 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from core.analysis.avr_hardware_defs import get_hardware_defs
+from core.analysis.avr_jump_tables import parse_instructions
 from core.analysis.ir_program import IRProgram, build_ir_program
 from core.analysis.pin_explorer import (
-    EIMSK, PCICR, PCMSK, SPCR, TWCR, UCSR0B, Explorer, parse_instructions,
+    EIMSK, M328, MEGA, PCICR, SPCR, TWCR, Explorer,
 )
+from core.mcu_profiles import get_mcu_profile
 
 PIN_BLOCK_BEGIN = "// ==== Пины прошивки: статический анализ машинного кода, без AI ===="
 PIN_BLOCK_END = "// ==== конец списка пинов ===="
@@ -24,7 +26,9 @@ _SUPPORTED = {
     "atmega32u4", "atmega8", "attiny85",
 }
 # Аппаратные функции (АЦП, ШИМ, UART, SPI, I2C, прерывания) разбираются только здесь.
-_M328_FAMILY = {"atmega328p", "atmega328pb", "atmega168p"}
+_CHIPS = {"atmega328p": M328, "atmega328pb": M328, "atmega168p": M328,
+          "atmega2560": MEGA, "atmega1280": MEGA}
+_INTERRUPTS = tuple(f"прерывание INT{n}" for n in range(8))
 
 
 # --- отчёт ---------------------------------------------------------------------
@@ -119,8 +123,9 @@ class _Report:
     def build(self) -> PinReport:
         events = self.explorer.events
         self._gpio(events)
-        if self.program.mcu_type in _M328_FAMILY:
-            self._peripherals(events)
+        chip = _CHIPS.get(self.program.mcu_type)
+        if chip:
+            self._peripherals(events, chip)
         else:
             self.report.notes.append(
                 f"Для {self.program.mcu_type} разбираются только регистры портов: АЦП, ШИМ, UART, "
@@ -158,7 +163,7 @@ class _Report:
                 elif state == "runtime" and (rmw or (letter, bit) in outputs):
                     self.add(letter, bit, "value", sites)
 
-    def _peripherals(self, events: dict) -> None:
+    def _peripherals(self, events: dict, chip) -> None:
         def reg(address: int, bit: int) -> Optional[dict]:
             return events.get(("reg", address, bit))
 
@@ -168,37 +173,40 @@ class _Report:
         starts = [k[1] for k in events if k[0] == "adc"]
         if starts:
             channels = {c for c in starts if c is not None}
-            channels |= {k[1] for k in events if k[0] == "admux" and k[1] is not None}
-            for channel in sorted(c for c in channels if c < 8):
+            # С MUX5 канал окончателен только при запуске: ADMUX могли записать раньше ADCSRB.
+            if len(chip.adc) <= 8 or None in starts or ("adc_auto",) in events:
+                channels |= {k[1] for k in events if k[0] == "admux" and k[1] is not None}
+            for channel in sorted(c for c in channels if c < len(chip.adc)):
                 sites = {**events.get(("adc", channel), {}), **events.get(("admux", channel), {})}
-                self.add("C" if channel < 6 else "ADC", channel, "analogRead", sites)
+                self.add(*chip.adc[channel], "analogRead", sites)
             if ("admux", None) in events or (None in starts and not channels):
                 self.report.unresolved.append("номер аналогового входа (analogRead) вычисляется во время работы")
-        for bit, letter, pin, action in ((4, "D", 0, "UART RX"), (3, "D", 1, "UART TX")):
-            if reg(UCSR0B, bit):
-                self.add(letter, pin, action, reg(UCSR0B, bit))
+        for ucsrb, rx, tx in chip.uarts:
+            for bit, pin, action in ((4, rx, "UART RX"), (3, tx, "UART TX")):
+                if reg(ucsrb, bit):
+                    self.add(*pin, action, reg(ucsrb, bit))
         if reg(SPCR, 6):
             master = reg(SPCR, 4)
-            names = (("SPI SS", 2), ("SPI MOSI", 3), ("SPI MISO", 4), ("SPI SCK", 5))
-            for action, pin in names:
-                self.add("B", pin, action + ("" if master else " (ведомый)"), reg(SPCR, 6))
+            for action, pin in zip(("SPI SS", "SPI MOSI", "SPI MISO", "SPI SCK"), chip.spi):
+                self.add(*pin, action + ("" if master else " (ведомый)"), reg(SPCR, 6))
             self.spi_master = bool(master)
         if reg(TWCR, 2):
-            self.add("C", 4, "I2C SDA", reg(TWCR, 2))
-            self.add("C", 5, "I2C SCL", reg(TWCR, 2))
-        for bit, pin, action in ((0, 2, "прерывание INT0"), (1, 3, "прерывание INT1")):
+            for action, pin in zip(("I2C SDA", "I2C SCL"), chip.i2c):
+                self.add(*pin, action, reg(TWCR, 2))
+        for bit, pin in enumerate(chip.extint):
             if reg(EIMSK, bit):
-                self.add("D", pin, action, reg(EIMSK, bit))
-        for group, letter in PCMSK.values():
+                self.add(*pin, _INTERRUPTS[bit], reg(EIMSK, bit))
+        for group, pins in chip.pcint.values():
             if not reg(PCICR, group):
                 continue
-            for bit in range(8):
+            for bit, pin in enumerate(pins):
                 if ("pcint", group, bit) in events:
-                    self.add(letter, bit, "прерывание PCINT", events[("pcint", group, bit)])
+                    self.add(*pin, "прерывание PCINT", events[("pcint", group, bit)])
             found = any(("pcint", group, bit) in events for bit in range(8))
             if ("pcint_runtime", group) in events and not found:
+                ports = "/".join(sorted({f"P{port}" for port, _ in pins}))
                 self.report.unresolved.append(
-                    f"маска прерываний по изменению пинов порта P{letter} задаётся во время работы")
+                    f"маска прерываний по изменению пинов порта {ports} задаётся во время работы")
 
     def _classify(self) -> None:
         master = self.spi_master
@@ -207,9 +215,9 @@ class _Report:
         for item in self.pins.values():
             actions = set(item.sites)
             is_output = bool(actions & drives)
-            is_input = bool(actions & {"INPUT", "read", "analogRead", "UART RX", "SPI MISO",
-                                       "прерывание INT0", "прерывание INT1", "прерывание PCINT",
-                                       "SPI SS (ведомый)", "SPI MOSI (ведомый)", "SPI SCK (ведомый)"})
+            is_input = bool(actions & {"INPUT", "read", "analogRead", "UART RX", "SPI MISO", "прерывание PCINT",
+                                       "SPI SS (ведомый)", "SPI MOSI (ведомый)", "SPI SCK (ведомый)",
+                                       *_INTERRUPTS})
             configured_input = "INPUT" in actions
             if actions & {"I2C SDA", "I2C SCL"} or (is_output and (configured_input or "analogRead" in actions)):
                 item.group = "both"
@@ -241,8 +249,7 @@ class _Report:
                     summary.append("OUTPUT не задан" + (" (HIGH включает подтяжку)" if "HIGH" in writes else ""))
             for action in ("PWM", "analogRead", "UART RX", "UART TX", "SPI SS", "SPI MOSI", "SPI MISO",
                            "SPI SCK", "SPI SS (ведомый)", "SPI MOSI (ведомый)", "SPI MISO (ведомый)",
-                           "SPI SCK (ведомый)", "I2C SDA", "I2C SCL", "прерывание INT0",
-                           "прерывание INT1", "прерывание PCINT"):
+                           "SPI SCK (ведомый)", "I2C SDA", "I2C SCL", *_INTERRUPTS, "прерывание PCINT"):
                 if action in actions:
                     summary.append("ШИМ (выход таймера)" if action == "PWM" else action)
             if "read" in actions:
@@ -304,7 +311,9 @@ def analyze_pins(program: IRProgram, raw_asm: str, board_id: str = "",
     hw = get_hardware_defs(mcu, board_id or None)
     insns = parse_instructions(raw_asm, mcu, program.f_cpu, hw)
     isr_roots = [v.handler for v in program.vectors if v.handler is not None]
-    explorer = Explorer(insns, program.flash, hw, isr_roots, should_stop)
+    flash_size = int((get_mcu_profile(mcu) or {}).get("flash_size", 0))
+    explorer = Explorer(insns, program.flash, hw, isr_roots, should_stop, chip=_CHIPS.get(mcu, M328),
+                        return_size=3 if flash_size > 128 * 1024 else 2)
     explorer.run()
     return _Report(explorer, program, hw, board_id).build()
 
@@ -322,7 +331,7 @@ _SITE_GROUPS = (
     ("режим", ("OUTPUT", "INPUT", "DDR?")),
     ("запись", ("HIGH", "LOW", "toggle", "value", "PWM")),
     ("чтение", ("read", "analogRead")),
-    ("аппаратно", ("UART RX", "UART TX", "I2C SDA", "I2C SCL", "прерывание INT0", "прерывание INT1",
+    ("аппаратно", ("UART RX", "UART TX", "I2C SDA", "I2C SCL", *_INTERRUPTS,
                    "прерывание PCINT", "SPI SS", "SPI MOSI", "SPI MISO", "SPI SCK", "SPI SS (ведомый)",
                    "SPI MOSI (ведомый)", "SPI MISO (ведомый)", "SPI SCK (ведомый)")),
 )

@@ -18,6 +18,7 @@ from core.analysis.ir_program import (
     is_restart,
     record_target,
 )
+from core.mcu_profiles import get_mcu_profile
 
 _ALU_SYMBOLS = {
     "add": "+", "adc": "+", "sub": "-", "subi": "-", "sbc": "-", "sbci": "-",
@@ -37,6 +38,8 @@ class _Names:
     def __init__(self, program: IRProgram):
         self.program = program
         self.hw = get_hardware_defs(program.mcu_type)
+        flash_size = int((get_mcu_profile(program.mcu_type) or {}).get("flash_size", 0))
+        self.return_bytes = 3 if flash_size > 128 * 1024 else 2
 
     def io(self, address: Optional[int]) -> str:
         info = self.hw.lookup_io(address) if self.hw and address is not None else None
@@ -51,6 +54,13 @@ class _Names:
             return "?"
         function = self.program.functions.get(address)
         return function.name if function else f"L_{address:04X}"
+
+
+def _table_targets(function: IRFunction, address: int, names: _Names) -> str:
+    """Куда ведёт ``ijmp``/``eijmp`` по таблице: ветви ``switch`` или конструкторы."""
+    cases = ", ".join(names.target(a) for a in function.indirect.get(address, []))
+    calls = ", ".join(names.target(a) for a in function.tail_calls.get(address, []))
+    return " · ".join(text for text in (f"switch: {cases}" if cases else "", f"call {calls}" if calls else "") if text)
 
 
 def _reg_list(registers: Iterable[str]) -> str:
@@ -143,6 +153,8 @@ def describe_operation(record: Mapping[str, Any], names: _Names) -> str:
         return f"mem[{a}] = {b}"
     if mnemonic == "lpm":
         return f"{a or 'r0'}:u8 = flash[{b or 'Z'}]"
+    if mnemonic == "elpm":
+        return f"{a or 'r0'}:u8 = flash[RAMPZ:{b or 'Z'}]"
     if mnemonic == "push":
         return f"stack.push({a})"
     if mnemonic == "pop":
@@ -164,7 +176,7 @@ def describe_operation(record: Mapping[str, Any], names: _Names) -> str:
         return f"goto {names.target(record_target(record))}"
     if mnemonic in CALL_MNEMS:
         if call_target(record) is None:
-            return "stack.reserve(2)"
+            return f"stack.reserve({names.return_bytes})"
         return f"call {names.target(record_target(record))}"
     if mnemonic == "ret":
         return "return"
@@ -292,6 +304,8 @@ def render_asm_skeleton(program: IRProgram, hypotheses: Optional[Mapping[int, st
             mnemonic = record["mnemonic"]
             if mnemonic in CALL_MNEMS or mnemonic in JUMP_MNEMS or is_branch(mnemonic):
                 comment.append(f"→ {names.target(record_target(record))}")
+            elif _table_targets(function, address, names):
+                comment.append(_table_targets(function, address, names))
             if mnemonic in {"in", "out", "sbi", "cbi", "sbis", "sbic"} and record["operands"]:
                 name = names.io(parse_imm(record["operands"][1 if mnemonic == "in" else 0]))
                 if name:
@@ -340,7 +354,8 @@ def render_ir_listing(
             if memory:
                 details.append(memory)
             text = f"{record['mnemonic']} {', '.join(record['operands'])}".strip()
-            line = f"    0x{address:04X}  {describe_operation(record, names):<40} ; {text}"
+            operation = _table_targets(function, address, names) or describe_operation(record, names)
+            line = f"    0x{address:04X}  {operation:<40} ; {text}"
             if details:
                 line += f"  [{' | '.join(details)}]"
             if address in issues:

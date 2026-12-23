@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
+from intelhex import IntelHex
 
 from core.analysis.analysis_db import AnalysisDB
 from core.analysis.asm_reachability import analyze_asm_reachability
@@ -14,6 +15,7 @@ from core.analysis.avr_semantics import execute_alu
 from core.analysis.c_skeleton import generate_c_skeleton
 from core.analysis.signatures import FunctionSignatureRule, SignatureDatabase
 from core.analysis.static_analyzer import StaticAnalysisPipeline
+from core.backends.avr_backend import AVRBackend
 from core.cpp_compiler import CppCompiler, find_forbidden_asm_directive, stale_build_reason
 from core.emulator.emulator_engine import EmulatorEngine
 from core.emulator.picsimlab_controller import PICSimLabController, PICSimLabError
@@ -262,6 +264,42 @@ def test_ghidra_gets_a_copy_with_a_neutral_name(tmp_path):
         GhidraHeadlessBackend().disassemble(firmware, mcu_type="tc1796_ecu")
     imported = Path(commands[0][commands[0].index("-import") + 1])
     assert imported.name == "firmware.hex" and imported.parent != tmp_path
+
+
+# --- round-trip: таблицы PROGMEM среди кода ------------------------------------
+
+# Слова из таблиц, которые objdump показывает командами других семейств AVR:
+# xch, las, lac, lat, des, eijmp, eicall.
+_DATA_WORDS = bytes.fromhex("0492 0592 0692 0792 0b94 1994 1995".replace(" ", ""))
+
+
+@pytest.mark.parametrize("mcu, eind_jumps", [("atmega328p", ".byte"), ("atmega2560", "eijmp")])
+def test_instructions_of_other_avr_families_are_emitted_as_bytes(mcu, eind_jumps):
+    dump = (
+        "   0:\t04 92       \txch\tZ, r0\n"
+        "   2:\t0b 94       \tdes\t0x00\n"
+        "   4:\t19 94       \teijmp\n"
+        "   6:\t08 95       \tret\n"
+    )
+    asm = AVRBackend(toolchain=ToolchainPaths()).parse_objdump_to_asm(dump, mcu_type=mcu)["asm_text"]
+    assert ".byte 0x04, 0x92" in asm and ".byte 0x0b, 0x94" in asm.lower()
+    assert ("    eijmp" in asm) is (eind_jumps == "eijmp")
+
+
+@pytest.mark.parametrize("mcu", ["atmega328p", "atmega2560"])
+def test_round_trip_keeps_progmem_data_that_looks_like_foreign_instructions(tmp_path, mcu):
+    backend = AVRBackend()
+    if not backend.check_tools()[0]:
+        pytest.skip("AVR-тулчейн не установлен")
+    firmware, rebuilt = tmp_path / "fw.hex", tmp_path / "rebuilt.hex"
+    image = IntelHex()
+    image.puts(0, bytes.fromhex("0895") + _DATA_WORDS)
+    image.write_hex_file(str(firmware))
+
+    result = backend.round_trip_verify(firmware, tmp_path / "fw.asm", rebuilt, mcu)
+
+    assert result["success"], result.get("error")
+    assert result["is_verified"]
 
 
 # --- эмуляция и внешний стенд -------------------------------------------------

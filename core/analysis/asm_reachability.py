@@ -11,7 +11,7 @@ import json
 import re
 from collections import Counter, deque
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Set, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from core.analysis.analysis_db import AnalysisDB
 from core.analysis.avr_hardware_defs import HardwareDefs, get_hardware_defs
@@ -618,6 +618,8 @@ def analyze_asm_reachability(
     f_cpu: int = 16_000_000,
     max_instructions: int = 100_000,
     prune_constant_branches: bool = True,
+    table_targets: Optional[Mapping[int, Sequence[int]]] = None,
+    table_jumps: Iterable[int] = (),
 ) -> AsmReachabilityReport:
     """Walk a conservative instruction CFG from one or more byte-address roots.
 
@@ -630,7 +632,13 @@ def analyze_asm_reachability(
     not zero, when the vector table itself should not be traversed as code.
     With ``prune_constant_branches=False`` every conditional branch keeps both
     paths (needed to translate code instruction by instruction).
+    Jump tables found statically (``avr_jump_tables``) are passed as
+    ``table_targets`` (instruction -> extra targets: a ``switch`` or a
+    constructor call) and ``table_jumps`` (their ``ijmp``/``eijmp``, which are
+    then not reported as unresolved).
     """
+    table_targets = dict(table_targets or {})
+    table_jumps = set(table_jumps)
     report = AsmReachabilityReport()
     db = AnalysisDB(mcu_type=mcu_type, architecture="avr")
     hardware_defs = get_hardware_defs(mcu_type) or HardwareDefs(mcu_type=mcu_type)
@@ -795,6 +803,8 @@ def analyze_asm_reachability(
             item = by_address[pc]
             mnemonic = item.mnemonic.lower()
             fallthrough = next_address.get(pc)
+            if mnemonic not in _CALL_MNEMS:  # ветви switch — часть тела функции
+                queue.extend(table_targets.get(pc, ()))
             if mnemonic in {"ret", "reti"}:
                 may_return_cache[start] = True
                 return True
@@ -868,8 +878,11 @@ def analyze_asm_reachability(
             mnemonic = insn.mnemonic.lower()
             fallthrough = next_address.get(address)
 
+            if mnemonic not in _CALL_MNEMS:
+                for target in table_targets.get(address, ()):
+                    queue_edge(address, target, "table-jump")
             if mnemonic in _STOP_MNEMS:
-                if mnemonic in {"ijmp", "eijmp"}:
+                if mnemonic in {"ijmp", "eijmp"} and address not in table_jumps:
                     report.unresolved_transfers[address] = mnemonic
                 continue
             if mnemonic in _UNCOND_MNEMS:
@@ -883,7 +896,10 @@ def analyze_asm_reachability(
                 target = resolve_branch_target(insn, labels)
                 if target in by_address:
                     queue_edge(address, target, "call")
-                    if may_return(target):
+                    constructors = table_targets.get(address, ())
+                    for constructor in constructors:  # __do_global_ctors вызывает их из __tablejump2__
+                        queue_edge(address, constructor, "call")
+                    if may_return(target) or any(may_return(c) for c in constructors):
                         if fallthrough is not None:
                             queue_edge(address, fallthrough, "return-site")
                     else:

@@ -58,6 +58,43 @@ def test_port_chosen_through_a_pointer_is_flagged_but_array_updates_are_not():
     assert "0x00FE" not in note  # flags[i] |= 1 — обычный массив
 
 
+def _build_mega(name: str):
+    return build_pin_block(_asm(name), mcu_type="atmega2560", f_cpu=16_000_000, board_id="mega_2560")
+
+
+def test_mega_ports_peripherals_and_switch_through_eijmp():
+    _block, report = _build_mega("pin_mega")
+    written = "пишется HIGH, OUTPUT не задан (HIGH включает подтяжку)"
+    assert _summaries(report) == {
+        "D2": ("input", "прерывание INT4"),
+        "D4": ("output", written),                  # ветви switch: переход по таблице через eijmp
+        "D5": ("output", written),
+        "D6": ("output", "OUTPUT, переключается"),  # в ISR_INT4
+        "D14": ("output", "пишется HIGH, UART TX"),  # Serial3
+        "D15": ("input", "UART RX"),
+        "D38": ("output", "OUTPUT, пишется HIGH и LOW"),
+        "D46": ("output", "OUTPUT, ШИМ (выход таймера)"),  # таймер 5
+        "D48": ("output", written),
+        "D49": ("output", written),
+        "A9": ("input", "прерывание PCINT"),
+        "A10": ("input", "analogRead"),             # MUX5 записан после ADMUX: это не A2
+    }
+    assert not report.unresolved
+
+
+def test_mega_pin_number_and_function_pointer_kept_in_sram():
+    _block, report = _build_mega("pin_mega_ram")
+    assert _summaries(report) == {
+        # beep_pin = 9 или 255: по 255 «порт» читается за концом таблиц и не считается
+        "D9": ("output", "пишется LOW, OUTPUT не задан"),
+        # hook() через eicall; байты указателя из разных записей не смешиваются (иначе и D53)
+        "D52": ("output", "пишется HIGH, OUTPUT не задан (HIGH включает подтяжку)"),
+        "A1": ("input", "analogRead"),
+        "A3": ("input", "analogRead"),              # канал меняют в прерывании при автозапуске
+    }
+    assert not report.unresolved
+
+
 def test_block_stays_a_single_comment_with_a_hostile_board_id():
     # board_id берётся из project.json, его могли изменить вручную.
     block, _report = build_pin_block(_asm("pin_table"), mcu_type="atmega328p", f_cpu=16_000_000,

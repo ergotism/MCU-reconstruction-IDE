@@ -368,6 +368,10 @@ def test_mcu_profiles_and_hardware_guard(tmp_path: Path):
     # extended-PC atmega256 language variant intended for larger AVRs.
     assert get_mcu_profile("atmega328p")["ghidra_lang"] == "avr8:LE:16:default"
     assert get_mcu_profile("atmega328pb")["ghidra_lang"] == "avr8:LE:16:default"
+    assert get_mcu_profile("atmega2560")["ghidra_lang"] == "avr8:LE:16:atmega256"
+    # Все AVR указывают на языки, которые есть в Ghidra (Atmel/data/languages/avr8.ldefs)
+    known = {"avr8:LE:16:default", "avr8:LE:16:extended", "avr8:LE:16:atmega256", "avr8:LE:24:xmega"}
+    assert {p["ghidra_lang"] for p in MCU_PROFILES.values() if p["architecture"] == "avr"} <= known
     assert set(get_mcu_architectures()) >= {"avr", "arm", "riscv", "tricore", "ppc"}
     assert len(list_mcu_profiles("ecu")) == 0  # фильтр по architecture, не category
     assert len(list_mcu_profiles("arm")) >= 2
