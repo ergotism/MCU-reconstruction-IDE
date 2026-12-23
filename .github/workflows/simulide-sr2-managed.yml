@@ -100,12 +100,26 @@ jobs:
             fi
             exit 1
           fi
+      - name: Mega 2560 GPIO smoke (not convey15)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          if ! python integrations/simulide_sr2/mega_smoke.py \
+            --source-tree "$RUNNER_TEMP/simulide-sr2" \
+            --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+            --output "$RUNNER_TEMP/mega-smoke" > "$RUNNER_TEMP/mega-smoke.log" 2>&1; then
+            cat "$RUNNER_TEMP/mega-smoke.log"
+            echo "::error title=Mega GPIO smoke::$(tail -n 9 "$RUNNER_TEMP/mega-smoke.log" | tr '\n' ' ' | cut -c1-1300)"
+            exit 1
+          fi
       - name: Publish smoke reports (not firmware equivalence proof)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: sr2-avr-smoke-reports
-          path: ${{ runner.temp }}/avr-smoke/**
+          path: |
+            ${{ runner.temp }}/avr-smoke/**
+            ${{ runner.temp }}/mega-smoke/**
           if-no-files-found: ignore
 
   windows-avr:
@@ -193,6 +207,23 @@ jobs:
             Write-Output "::error title=Windows AVR smoke::$tail"
             exit 1
           }
+      - name: Mega 2560 GPIO smoke on Windows (not convey15)
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          MANAGED_EXE: ${{ steps.build.outputs.runner }}
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          $env:Path = "$env:MSYS2_LOCATION\ucrt64\bin;$env:Path"
+          python integrations/simulide_sr2/mega_smoke.py `
+            --source-tree "$env:RUNNER_TEMP\simulide-sr2" `
+            --runner "$env:MANAGED_EXE" `
+            --output "$env:RUNNER_TEMP\mega-smoke-windows" 2>&1 | Tee-Object "$env:RUNNER_TEMP\mega-smoke-windows.log"
+          if ($LASTEXITCODE -ne 0) {
+            $tail = (Get-Content "$env:RUNNER_TEMP\mega-smoke-windows.log" -Tail 9) -join ' '
+            Write-Output "::error title=Windows Mega GPIO smoke::$tail"
+            exit 1
+          }
       - name: Assemble portable candidate with Qt runtime
         shell: msys2 {0}
         run: |
@@ -259,6 +290,7 @@ jobs:
           path: |
             ${{ runner.temp }}/avr-smoke-windows/**
             ${{ runner.temp }}/avr-smoke-portable/**
+            ${{ runner.temp }}/mega-smoke-windows/**
           if-no-files-found: ignore
       - name: Publish managed Windows candidate only after portable smoke passes
         if: success()

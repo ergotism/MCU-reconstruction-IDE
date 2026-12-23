@@ -265,10 +265,10 @@ index c380e1a..cdbb89b 100644
          void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..eab1052
+index 0000000..8143afe
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,242 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -379,7 +379,7 @@ index 0000000..eab1052
 +    if (mode == "--mcu-ide-capabilities") {
 +        QJsonObject caps{{"protocol", protocol}, {"fresh_instance", true},
 +            {"simulated_time", true}, {"digital_inputs", true}, {"vcd_capture", true},
-+            {"mcus", QJsonArray{"atmega328p"}}};
++            {"mcus", QJsonArray{"atmega328p", "atmega2560"}}};
 +        std::printf("%s\n", QJsonDocument(caps).toJson(QJsonDocument::Compact).constData());
 +        return 0;
 +    }
@@ -392,7 +392,9 @@ index 0000000..eab1052
 +    const QJsonDocument requestDoc = QJsonDocument::fromJson(bytes, &parseError);
 +    if (parseError.error != QJsonParseError::NoError || !requestDoc.isObject()) return fail("Invalid JSON");
 +    const QJsonObject req = requestDoc.object();
-+    if (req.value("protocol").toString() != protocol || req.value("mcu").toString().toLower() != "atmega328p")
++    const QString requestedMcu = req.value("mcu").toString().toLower();
++    if (req.value("protocol").toString() != protocol
++        || (requestedMcu != "atmega328p" && requestedMcu != "atmega2560"))
 +        return fail("Unsupported protocol or MCU");
 +    const QString circuit = req.value("circuit").toString();
 +    const QString firmware = req.value("firmware").toString();
@@ -418,8 +420,9 @@ index 0000000..eab1052
 +    CircuitWidget::self()->loadCirc(circuit);
 +    if (Circuit::self()->getFilePath() != circuit) return fail("Circuit did not load");
 +    auto* mcu = dynamic_cast<Mcu*>(Circuit::self()->getCompById(req.value("circ_id").toString()));
-+    if (!mcu || mcu->device().toLower() != "mega328")
-+        return fail("This SR2 runner supports only a directly addressable ATmega328P MCU");
++    const QString device = requestedMcu == "atmega2560" ? "mega2560" : "mega328";
++    if (!mcu || mcu->device().toLower() != device)
++        return fail("This SR2 runner requires a directly addressable matching AVR MCU");
 +    if (!mcu->load(firmware)) return fail("Firmware did not load");
 +
 +    QMap<QString,VoltSource*> sources;
