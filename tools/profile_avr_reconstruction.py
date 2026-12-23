@@ -14,6 +14,10 @@ import time
 from collections import Counter
 from pathlib import Path
 
+# Also work when invoked as `python tools/profile_avr_reconstruction.py`
+# from a clean checkout, without a caller-supplied PYTHONPATH.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from core.analysis.ir_cpp_emitter import emit_cpp
 from core.analysis.ir_program import build_ir_program
 from core.backends.avr_backend import AVRBackend
