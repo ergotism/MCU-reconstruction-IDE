@@ -144,6 +144,11 @@ jobs:
           avr-objcopy -O ihex -R .eeprom "$RUNNER_TEMP/ir-uart/echo.elf" "$RUNNER_TEMP/ir-uart/echo.hex"
           python tools/profile_avr_reconstruction.py --firmware "$RUNNER_TEMP/ir-uart/echo.hex" \
             --mcu atmega2560 --f-cpu 16000000 --output "$RUNNER_TEMP/ir-uart/diagnostic" || diagnostic_rc=$?
+          echo "::notice title=Small AVR profile exit::rc=${diagnostic_rc:-0}; files=$(find "$RUNNER_TEMP/ir-uart/diagnostic" -maxdepth 1 -type f -printf '%f ' 2>/dev/null || true)"
+          if ! test -f "$RUNNER_TEMP/ir-uart/diagnostic/diagnostic.json"; then
+            echo '::error title=Small AVR profile::No diagnostic JSON; profile did not complete.'
+            exit 1
+          fi
           python - <<'PY'
           import json, os
           from pathlib import Path
