@@ -132,6 +132,13 @@ jobs:
                   comparison = json.loads(Path(report['report_path']).read_text())
                   mismatch = comparison['mismatches'][:5]
                   detail += '; ' + str(mismatch)[:360]
+                  if 'physical_sp_original' in comparison:
+                      for name in ('original', 'reconstructed'):
+                          sp = comparison[f'physical_sp_{name}']
+                          print(f'::notice title={label} {name} physical SP::'
+                                f'first=0x{sp["first"]:04X}, min=0x{sp["min"]:04X}, '
+                                f'last=0x{sp["last"]:04X}, at_ms={sp["min_time_ps"] / 1e9:.3f}, '
+                                f'RAM-end=0x{sp["ram_end"]:04X}, count={sp["count"]}')
                   if 'serial_original_text' in comparison:
                       detail += '; ref UART=' + repr(comparison['serial_original_text'][:100])
                       detail += '; candidate UART=' + repr(comparison['serial_reconstructed_text'][:100])
@@ -534,6 +541,18 @@ jobs:
           import json, os
           from pathlib import Path
           root = Path(os.environ['RUNNER_TEMP'])
+          banner_manifest = json.loads((root / 'arduino-banner/extended-compare/comparison.json').read_text())
+          if not banner_manifest.get('report_path'):
+              raise SystemExit('Managed runner stack/UART probe not verified: ' + str(banner_manifest.get('error')))
+          banner = json.loads(Path(banner_manifest['report_path']).read_text())
+          for name in ('original', 'reconstructed'):
+              sp = banner.get(f'physical_sp_{name}')
+              if sp is None:
+                  raise SystemExit(f'Missing attested physical SP for {name}')
+              print(f'::notice title=Banner {name} physical SP::'
+                    f'first=0x{sp["first"]:04X}, min=0x{sp["min"]:04X}, '
+                    f'last=0x{sp["last"]:04X}, at_ms={sp["min_time_ps"] / 1e9:.3f}, '
+                    f'RAM-end=0x{sp["ram_end"]:04X}, count={sp["count"]}')
           for label, mode in ([(item, mode) for mode in ('paced', 'short')
                                for item in ('arduino-uart', 'arduino-poll')] +
                               [(item, 'extended') for item in

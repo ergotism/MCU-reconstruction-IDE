@@ -306,10 +306,10 @@ index c380e1a..cdbb89b 100644
          void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..39ebc41
+index 0000000..64dcb05
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,319 @@
+@@ -0,0 +1,346 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -422,6 +422,7 @@ index 0000000..39ebc41
 +        QJsonObject caps{{"protocol", protocol}, {"fresh_instance", true},
 +            {"simulated_time", true}, {"digital_inputs", true}, {"vcd_capture", true},
 +            {"serial_uart", true}, {"serial_timestamps", true},
++            {"physical_sp_samples", true},
 +            {"mcus", QJsonArray{"atmega328p", "atmega2560"}}};
 +        std::printf("%s\n", QJsonDocument(caps).toJson(QJsonDocument::Compact).constData());
 +        return 0;
@@ -551,6 +552,26 @@ index 0000000..39ebc41
 +        applied.append(e);
 +    }
 +    auto* sim = Simulator::self();
++    auto* selected = mcu->automationDataSpace();
++    const auto spl = selected->getRegAddress("SPL");
++    const auto sph = selected->getRegAddress("SPH");
++    const auto ramSize = selected->ramSize();
++    if (spl == 65535 || sph == 65535 || spl >= ramSize || sph >= ramSize || ramSize < 2)
++        return fail("Selected AVR has no readable stack pointer or RAM bounds");
++    quint64 spSamples = 0, minSpAtPs = 0;
++    quint16 firstSp = 0, lastSp = 0, minSp = 0xFFFF;
++    selected->setStepObserver([&](){
++        const uint8_t* ram = selected->getRam();
++        const quint16 sp = quint16(ram[spl]) | (quint16(ram[sph]) << 8);
++        if (!spSamples) firstSp = sp;
++        lastSp = sp;
++        ++spSamples;
++        if (sp < minSp) {
++            minSp = sp;
++            const quint64 tick = sim->circTime();
++            minSpAtPs = tick ? tick - 1 : 0;
++        }
++    });
 +    sim->startSim(false, true);
 +    for (VoltSource* source : sources) source->updateStep();
 +    for (auto it=samples.begin(); it!=samples.end(); ++it) {
@@ -601,17 +622,23 @@ index 0000000..39ebc41
 +        it.value()->record();
 +        if (it.value()->edges.size() > 200000) return fail("Capture overflow");
 +    }
++    if (!spSamples) return fail("No selected AVR instruction was observed");
 +    if (serialOverflow) return fail("UART capture exceeded 64 KiB");
 +    if (hasUart && serialTx.isEmpty()) return fail("No UART response was received");
 +    if (!writeVcd(output, samples, durationPs)) return fail("VCD write failed or exceeded 8 MiB");
 +    for (auto it=samples.begin(); it!=samples.end(); ++it)
 +        it.value()->pin->getEnode()->remFromChangedCallback(it.value().get());
 +    if (terminal) terminal->setCapture({});
++    selected->setStepObserver({});
 +    sim->stopSim();
 +    QJsonObject reply{{"protocol", protocol}, {"circuit_sha256", hashFile(circuit)},
 +        {"firmware_sha256", hashFile(firmware)}, {"mcu", req.value("mcu")},
 +        {"circ_id", req.value("circ_id")}, {"applied_inputs", applied},
-+        {"simulation_time_s", duration}, {"vcd_path", output}, {"vcd_sha256", hashFile(output)}};
++        {"simulation_time_s", duration}, {"vcd_path", output}, {"vcd_sha256", hashFile(output)},
++        {"physical_sp_samples", QJsonObject{{"count", double(spSamples)},
++            {"first", int(firstSp)}, {"last", int(lastSp)}, {"min", int(minSp)},
++            {"min_time_ps", double(minSpAtPs)}, {"ram_end", int(ramSize - 1)},
++            {"scope", "selected AVR post-instruction SP only; heap and memory writes not measured"}}}};
 +    if (hasUart) {
 +        reply.insert("applied_serial", appliedSerial);
 +        reply.insert("serial_terminal_id", uart.value("terminal_id"));
@@ -629,3 +656,57 @@ index 0000000..39ebc41
 +    profile.remove();
 +    std::_Exit(0);
 +}
+diff --git a/src/microsim/e_mcu.cpp b/src/microsim/e_mcu.cpp
+index e0e5ab1..1cd4e62 100644
+--- a/src/microsim/e_mcu.cpp
++++ b/src/microsim/e_mcu.cpp
+@@ -110,6 +110,7 @@ void eMcu::stepCpu()
+     {
+         if( m_state == mcuRunning ) m_cpu->runStep();
+         m_interrupts.runInterrupts();
++        if( m_stepObserver ) m_stepObserver();
+     }else{
+         m_state = mcuError;
+         m_component->crash( true );
+diff --git a/src/microsim/e_mcu.h b/src/microsim/e_mcu.h
+index 923100d..566d1e1 100644
+--- a/src/microsim/e_mcu.h
++++ b/src/microsim/e_mcu.h
+@@ -6,6 +6,7 @@
+ #ifndef EMCU_H
+ #define EMCU_H
+ 
++#include <functional>
+ #include "e_iou.h"
+ #include "mcutimer.h"
+ #include "mcuuart.h"
+@@ -60,6 +61,8 @@ class eMcu : public DataSpace, public eIou
+         inline int sleepMode() { return m_sleepModule->mode(); }
+ 
+         void stepCpu();
++        // Optional managed-runner hook, after each instruction and interrupt.
++        void setStepObserver( std::function<void()> callback ) { m_stepObserver = callback; }
+ 
+         void setDebugger( BaseDebugger* deb );
+         void setDebugging( bool d );
+@@ -158,6 +161,7 @@ class eMcu : public DataSpace, public eIou
+         // Debugger:
+         BaseDebugger* m_debugger;
+         bool          m_debugging;
++        std::function<void()> m_stepObserver;
+ };
+ 
+ #endif
+diff --git a/src/microsim/mcu.h b/src/microsim/mcu.h
+index 1e79369..45ae822 100644
+--- a/src/microsim/mcu.h
++++ b/src/microsim/mcu.h
+@@ -92,6 +92,8 @@ class Mcu : public Chip, public Linker
+         QString device() { return m_device; }
+         bool isScripted() { return m_scripted; }
+         CpuBase* cpu() { return m_eMcu.cpu(); }
++        // Selected-device access for isolated, opt-in runner observations.
++        eMcu* automationDataSpace() { return &m_eMcu; }
+ 
+         void reset() { m_eMcu.hardReset( true ); }
+         void crash( bool c) { m_crashed = c; update(); }

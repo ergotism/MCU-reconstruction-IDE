@@ -63,6 +63,29 @@ def decode_uart_times(reply: dict, byte_count: int, duration_s: float,
     return times
 
 
+def validate_physical_sp(reply: dict, duration_s: float) -> dict:
+    """Check a runner's per-instruction AVR SP summary, not heap or collision."""
+    samples = reply.get("physical_sp_samples")
+    if not isinstance(samples, dict):
+        raise SimulIDEError("Runner не подтвердил измерение физического стека AVR.")
+    count = samples.get("count")
+    if (type(count) not in (int, float) or not math.isfinite(count) or
+            int(count) != count or not 0 < count < 1e12):
+        raise SimulIDEError("Неверное число отсчётов физического стека AVR.")
+    for key in ("first", "last", "min", "ram_end"):
+        value = samples.get(key)
+        if type(value) is not int or not 0 <= value <= 65535:
+            raise SimulIDEError(f"Неверный адрес физического стека AVR: {key}.")
+    at = samples.get("min_time_ps")
+    if (type(at) not in (int, float) or not math.isfinite(at) or int(at) != at or
+            not 0 <= at <= math.ceil(duration_s * 1e12)):
+        raise SimulIDEError("Неверное время минимума физического стека AVR.")
+    if (samples["min"] > min(samples["first"], samples["last"]) or
+            max(samples["first"], samples["last"]) > samples["ram_end"]):
+        raise SimulIDEError("Отсчёты физического стека AVR противоречат границам SRAM.")
+    return samples
+
+
 def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
     """Use explicit circuit endpoint IDs; never infer stimuli from a HEX."""
     if not isinstance(scenario, dict):
@@ -253,6 +276,10 @@ class SimulIDEAutomation:
             if (reply.get("vcd_path") != str(capture) or not capture.is_file() or
                     capture.stat().st_size > 8 * 1024 * 1024 or reply.get("vcd_sha256") != _sha256(capture)):
                 raise SimulIDEError("Runner не записал подтверждённый VCD в каталог текущего запуска.")
+            if caps.get("physical_sp_samples") is True:
+                validate_physical_sp(reply, plan["duration_s"])
+            elif "physical_sp_samples" in reply:
+                raise SimulIDEError("Runner вернул отсчёты стека без заявленной возможности.")
             if "serial" in plan:
                 uart = plan["serial"]
                 if (reply.get("applied_serial") != uart["inputs"] or
@@ -311,6 +338,12 @@ class SimulIDEAutomation:
                                              "reconstructed_prefix_hex": right[:128].hex()})
                 result["mismatch_count"] += 1
                 result["matched_observations"] = False
+        if caps.get("physical_sp_samples") is True:
+            result["physical_sp_original"] = runs[0]["response"]["physical_sp_samples"]
+            result["physical_sp_reconstructed"] = runs[1]["response"]["physical_sp_samples"]
+            result["physical_sp_note"] = ("Minimum SP sampled after each selected MCU instruction and "
+                                          "interrupt; this is not a heap watermark, SRAM collision test, "
+                                          "or guarantee against transient memory corruption.")
         result.update({"runner_protocol": PROTOCOL, "scenario": plan, "runs": runs,
                        "circuit_source_sha256": template_hash, "equivalence_proven": False,
                        "scope_note": "Runner attested to isolated runs, input events and simulated time; "
