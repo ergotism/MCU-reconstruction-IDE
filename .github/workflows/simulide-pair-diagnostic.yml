@@ -101,7 +101,14 @@ jobs:
               raise SystemExit(1)
           report = json.loads(path.read_text())
           detail = report.get('error', f"mismatches: {report.get('mismatch_count', '?')}")
-          print(f"::notice title=Two-HEX status {report['status']}::{detail[:800]}")
+          if report.get('report_path'):
+              comparison = json.loads(Path(report['report_path']).read_text())
+              mismatch = comparison['mismatches'][:5]
+              detail += '; ' + str(mismatch)[:480]
+              if 'serial_original_text' in comparison:
+                  detail += '; ref UART=' + repr(comparison['serial_original_text'][:120])
+                  detail += '; candidate UART=' + repr(comparison['serial_reconstructed_text'][:120])
+          print(f"::notice title=Two-HEX status {report['status']}::{detail[:900]}")
           if report['original_sha256'] == report['candidate_sha256']:
               raise SystemExit('Identical inputs are not an independent comparison')
           PY
