@@ -27,7 +27,7 @@ from core.ai.firmware_agent import FirmwareAgent
 from core.analysis.analysis_db import AnalysisDB
 from core.analysis.asm_reachability import analyze_asm_reachability
 from core.analysis.binary_inspector import BinaryInspector
-from core.analysis.c_skeleton import generate_c_skeleton, is_analysis_skeleton_source
+from core.analysis.c_skeleton import is_analysis_skeleton_source
 from core.analysis.code_tools import extract_cpp_outline, find_cpp_definition
 from core.analysis.device_desc import DeviceDescription, load_device_description
 from core.analysis.firmware_diff import FunctionDiffReport, apply_subtraction_to_db
@@ -55,6 +55,7 @@ from gui.pipeline_worker import PipelineWorker
 from gui.theme_manager import get_theme_stylesheet, normalize_theme_name
 from gui.widgets.ai_dock import AIDockWidget
 from gui.widgets.code_editor import CodeEditor, FindReplaceBar
+from gui.widgets.code_overview import CodeOverview
 from gui.widgets.dump_mcu_dialog import DumpMcuDialog
 from gui.widgets.firmware_diff_dialog import FirmwareDiffDialog
 from gui.widgets.flash_mcu_dialog import FlashMcuDialog
@@ -389,7 +390,13 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
         self.asm_editor.overlay_shortcut_requested.connect(self._on_asm_overlay_shortcut)
         self.asm_editor.bookmark_toggled.connect(self._on_asm_bookmark_toggled)
         self.asm_highlighter = AsmHighlighter(self.asm_editor.document(), theme_name=theme_name)
-        asm_lay.addWidget(self.asm_editor, 1)
+        asm_body = QHBoxLayout()
+        asm_body.setContentsMargins(0, 0, 0, 0)
+        asm_body.setSpacing(0)
+        asm_body.addWidget(self.asm_editor, 1)
+        self.asm_overview = CodeOverview(self.asm_editor, asm_container)
+        asm_body.addWidget(self.asm_overview)
+        asm_lay.addLayout(asm_body, 1)
 
         QShortcut(QKeySequence("Alt+Left"), self.asm_editor, activated=self._nav_asm_back)
         QShortcut(QKeySequence("Alt+Right"), self.asm_editor, activated=self._nav_asm_forward)
@@ -446,16 +453,11 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
         self.btn_cpp_syntax.setStyleSheet("padding: 1px 6px; font-size: 11px;")
         self.btn_cpp_syntax.setToolTip("Быстрая проверка синтаксиса (avr-g++ -fsyntax-only)")
         self.btn_cpp_syntax.clicked.connect(self.action_check_cpp_syntax)
-        self.btn_cpp_skeleton = QPushButton(tr("btn_c_skeleton"))
-        self.btn_cpp_skeleton.setStyleSheet("padding: 1px 6px; font-size: 11px;")
-        self.btn_cpp_skeleton.setToolTip("Сгенерировать компилируемый оффлайн-скелет C/C++ из AnalysisDB")
-        self.btn_cpp_skeleton.clicked.connect(self.action_generate_c_skeleton)
         self.btn_save_cpp = QPushButton(tr("btn_save_cpp"))
         self.btn_save_cpp.setStyleSheet("padding: 1px 6px; font-size: 11px;")
         self.btn_save_cpp.clicked.connect(self.action_save_cpp)
         cpp_header2.addWidget(self.btn_cpp_find)
         cpp_header2.addWidget(self.btn_cpp_syntax)
-        cpp_header2.addWidget(self.btn_cpp_skeleton)
         cpp_header2.addStretch()
         cpp_header2.addWidget(self.btn_save_cpp)
         cpp_lay.addLayout(cpp_header2)
@@ -466,7 +468,13 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
         self.cpp_editor.goto_dialog_requested.connect(lambda: self._open_goto_dialog(is_cpp=True))
         self.cpp_editor.goto_requested.connect(self._goto_cpp_symbol)
         self.cpp_highlighter = CppHighlighter(self.cpp_editor.document(), theme_name=theme_name)
-        cpp_lay.addWidget(self.cpp_editor, 1)
+        cpp_body = QHBoxLayout()
+        cpp_body.setContentsMargins(0, 0, 0, 0)
+        cpp_body.setSpacing(0)
+        cpp_body.addWidget(self.cpp_editor, 1)
+        self.cpp_overview = CodeOverview(self.cpp_editor, cpp_container)
+        cpp_body.addWidget(self.cpp_overview)
+        cpp_lay.addLayout(cpp_body, 1)
         self._cpp_outline_timer = QTimer(self)
         self._cpp_outline_timer.setSingleShot(True)
         self._cpp_outline_timer.setInterval(250)
@@ -474,6 +482,8 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
         self.cpp_editor.textChanged.connect(self._cpp_outline_timer.start)
         splitter.addWidget(self._build_right_tabs(cpp_container, theme_name))
 
+        # Both editor panes must remain recoverable after dragging the splitter.
+        splitter.setChildrenCollapsible(False)
         splitter.setSizes([480, 440])
         self.setCentralWidget(splitter)
 
@@ -872,7 +882,6 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
         self.cmb_verbosity.setItemText(0, tr("verbosity_compact"))
         self.cmb_verbosity.setItemText(1, tr("verbosity_verbose"))
         self.btn_cpp_syntax.setText(tr("btn_check_syntax"))
-        self.btn_cpp_skeleton.setText(tr("btn_c_skeleton"))
         self.btn_save_cpp.setText(tr("btn_save_cpp"))
         self.left_tabs.setTabText(0, tr("tab_asm"))
         self.left_tabs.setTabText(1, tr("tab_strings"))
@@ -1300,7 +1309,7 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
                 self,
                 "Режим OFFLINE",
                 "Сейчас включён режим без AI (offline).\n\n"
-                "Для работы без сети используйте кнопку «Автоанализ (без AI)» и кнопку «C-скелет».\n"
+                "Для работы без сети используйте «Автоанализ (без AI)» и реконструкцию C++ из IR.\n"
                 "Чтобы включить AI-реконструкцию, выберите Ollama или API-провайдера в Настройках → Анализ и AI.",
             )
             return
@@ -1819,36 +1828,6 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
             mcu_type=self.current_mcu,
             f_cpu=self.current_f_cpu,
         )
-
-    def action_generate_c_skeleton(self) -> None:
-        if not self.analysis_db.functions and not self.analysis_db.symbols:
-            QMessageBox.information(
-                self,
-                "C-скелет",
-                "В AnalysisDB пока нет функций или переменных.\n"
-                "Сначала выполните дизассемблирование и нажмите «Автоанализ (без AI)».",
-            )
-            return
-        if self.cpp_editor.toPlainText().strip():
-            ans = QMessageBox.question(
-                self,
-                "Заменить код в редакторе C++?",
-                "В редакторе C++ уже есть код. Заменить его новым сгенерированным C-скелетом?\n"
-                "(Несохранённые изменения будут потеряны.)",
-            )
-            if ans != QMessageBox.StandardButton.Yes:
-                return
-        skeleton = generate_c_skeleton(
-            self.analysis_db,
-            mcu_type=self.current_mcu,
-            f_cpu=self.current_f_cpu,
-            board_id=self.current_board_id,
-        )
-        self.cpp_editor.setPlainText(skeleton)
-        self._refresh_cpp_outline()
-        done = "Оффлайн C/C++ скелет сгенерирован из AnalysisDB."
-        self.statusBar().showMessage(done)
-        self._request_pin_list(note=done)
 
     def action_compile_cpp(self):
         code = self.cpp_editor.toPlainText()

@@ -25,7 +25,7 @@ from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple
 from pydantic import BaseModel, ConfigDict, Field
 
 AnnotationLayer = Literal["user", "imported", "ai", "auto"]
-CommentKind = Literal["eol", "pre", "post", "function"]
+CommentKind = Literal["eol", "pre", "post", "function", "detail"]
 CommentVerbosity = Literal["compact", "verbose"]
 SymbolKind = Literal["function", "variable", "global", "label", "register"]
 FindingSeverity = Literal["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
@@ -902,7 +902,7 @@ class AnalysisDB:
         verbosity: CommentVerbosity = "compact",
     ) -> Dict[str, Any]:
         _validate_layer(layer)
-        if kind not in ("eol", "pre", "post", "function"):
+        if kind not in ("eol", "pre", "post", "function", "detail"):
             raise ValueError(f"Недопустимый тип комментария: {kind!r}")
         if verbosity not in ("compact", "verbose"):
             raise ValueError(f"Недопустимый уровень подробности: {verbosity!r}")
@@ -1347,6 +1347,8 @@ class AnalysisDB:
                 pre = self.resolve_comment(addr_hex, "pre", verbosity=verbosity, hidden_layers=hidden)
                 eol = self.resolve_comment(addr_hex, "eol", verbosity=verbosity, hidden_layers=hidden)
                 post = self.resolve_comment(addr_hex, "post", verbosity=verbosity, hidden_layers=hidden)
+                detail = (self.resolve_comment(addr_hex, "detail", verbosity=verbosity, hidden_layers=hidden)
+                          if verbosity == "verbose" else None)
                 disp_line = _apply_operand_subst(line)
                 if pre:
                     tag = str(pre["layer"]).upper()
@@ -1361,6 +1363,10 @@ class AnalysisDB:
                     tag = str(post["layer"]).upper()
                     for pl in str(post["text"]).splitlines():
                         out_lines.append(f"    ; [{tag}] {pl}")
+                if detail:
+                    tag = str(detail["layer"]).upper()
+                    for pl in str(detail["text"]).splitlines():
+                        out_lines.append(f"    ; [{tag} DETAIL] {pl}")
                 continue
 
             out_lines.append(_apply_operand_subst(line))
