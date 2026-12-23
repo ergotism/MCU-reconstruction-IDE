@@ -15,6 +15,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   linux-avr:
@@ -134,6 +135,32 @@ jobs:
             echo "::error title=Mega UART smoke::$(tail -n 10 "$RUNNER_TEMP/uart-smoke.log" | tr '\n' ' ' | cut -c1-1300)"
             exit 1
           fi
+      - name: Fetch pinned convey15 reference HEX from successful source-build job
+        uses: actions/download-artifact@v4
+        with:
+          name: convey15-mega2560-reference-experimental
+          run-id: 51313623532
+          repository: ${{ github.repository }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}/convey15-reference
+      - name: Exercise two convey15 UART commands on minimal Mega jig (same HEX twice)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          set -euo pipefail
+          echo '582b1f7b6bc0a127c8511026fe260550dbf19a8a2a87d306463b948677cde395  convey15.ino' | sha256sum -c -
+          cd "$RUNNER_TEMP/convey15-reference"
+          sha256sum -c SHA256SUMS.txt
+          cd "$GITHUB_WORKSPACE"
+          if ! python integrations/simulide_sr2/convey15_smoke.py \
+            --source-tree "$RUNNER_TEMP/simulide-sr2" \
+            --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+            --firmware "$RUNNER_TEMP/convey15-reference/convey15.hex" \
+            --output "$RUNNER_TEMP/convey15-smoke" > "$RUNNER_TEMP/convey15-smoke.log" 2>&1; then
+            cat "$RUNNER_TEMP/convey15-smoke.log"
+            echo "::error title=convey15 reference UART smoke::$(tail -n 10 "$RUNNER_TEMP/convey15-smoke.log" | tr '\n' ' ' | cut -c1-1300)"
+            exit 1
+          fi
       - name: Publish smoke reports (not firmware equivalence proof)
         if: always()
         uses: actions/upload-artifact@v4
@@ -143,6 +170,7 @@ jobs:
             ${{ runner.temp }}/avr-smoke/**
             ${{ runner.temp }}/mega-smoke/**
             ${{ runner.temp }}/uart-smoke/**
+            ${{ runner.temp }}/convey15-smoke/**
           if-no-files-found: ignore
 
   windows-avr:
