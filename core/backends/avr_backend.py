@@ -56,6 +56,29 @@ def _win_creation_flags() -> int:
     return 0x08000000 if sys.platform == "win32" else 0
 
 
+def _unsupported_mnemonics(avr_arch: str) -> frozenset[str]:
+    """Мнемоники, которые avr-objdump может «увидеть» в данных, а avr-as не соберёт.
+
+    objdump -D дизассемблирует и таблицы (PROGMEM, шрифты), поэтому случайные
+    слова превращаются в инструкции других семейств AVR. Такие слова выводятся
+    как .byte, иначе обратная сборка падает.
+    """
+    arch = avr_arch.lower()
+    bad = {"xch", "las", "lac", "lat"}
+    if arch.startswith("avrxmega"):
+        return frozenset(bad)
+    bad.add("des")
+    if arch != "avr6":
+        bad |= {"eijmp", "eicall"}
+    if arch in {"avr2", "avr25", "avr4"}:
+        bad |= {"jmp", "call"}
+    if arch in {"avr2", "avr25", "avr3", "avr35", "avr4"}:  # в avr31 elpm есть (ATmega103)
+        bad.add("elpm")
+    if arch in {"avr2", "avr25", "avr3", "avr31", "avr35"}:
+        bad |= {"mul", "muls", "mulsu", "fmul", "fmuls", "fmulsu"}
+    return frozenset(bad)
+
+
 def _is_branch_or_jump(mnem: str) -> bool:
     if mnem in _UNCONDITIONAL_CF:
         return True
@@ -321,6 +344,7 @@ class AVRBackend(BaseBackend):
         vectors_cfg: Dict[int, str] = dict(profile.get("vectors", {}))
         gcc_mcu = str(profile.get("gcc_mcu", mcu_type))
         avr_arch = self._get_avr_arch(profile)
+        unsupported = _unsupported_mnemonics(avr_arch)
 
         # (addr, raw_bytes_list, mnem, ops, comment, is_raw_data)
         instructions: List[Tuple[int, List[str], str, str, str, bool]] = []
@@ -349,7 +373,7 @@ class AVRBackend(BaseBackend):
                 if ";" in ops_raw:
                     ops, comment = (part.strip() for part in ops_raw.split(";", 1))
 
-                is_raw_data = mnem.startswith(".") or mnem == "unknown"
+                is_raw_data = mnem.startswith(".") or mnem == "unknown" or mnem in unsupported
                 if is_raw_data:
                     raw_data_words += 1
 
