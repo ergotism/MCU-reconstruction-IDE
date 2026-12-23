@@ -16,6 +16,7 @@ on:
       - 'integrations/simulide_sr2/uart_irq_smoke.c'
       - 'integrations/simulide_sr2/uart_rx_irq_smoke.c'
       - 'integrations/simulide_sr2/arduino_uart_smoke/**'
+      - 'integrations/simulide_sr2/arduino_poll_smoke/**'
   workflow_dispatch:
 
 permissions:
@@ -405,6 +406,54 @@ jobs:
           print(f"::notice title=Arduino late input {summary['status']}::{detail[:800]}")
           PY
           fi
+      - name: Isolate Arduino Serial.available without String or heap
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ARDUINO_DIRECTORIES_DATA="$RUNNER_TEMP/arduino-uart/data"
+          mkdir -p "$RUNNER_TEMP/arduino-poll"
+          timeout 360s "$RUNNER_TEMP/arduino-uart/bin/arduino-cli" compile \
+            --fqbn arduino:avr:mega:cpu=atmega2560 \
+            --build-path "$RUNNER_TEMP/arduino-poll/build" \
+            --output-dir "$RUNNER_TEMP/arduino-poll/output" \
+            integrations/simulide_sr2/arduino_poll_smoke
+          test -s "$RUNNER_TEMP/arduino-poll/output/arduino_poll_smoke.ino.hex"
+          python tools/profile_avr_reconstruction.py \
+            --firmware "$RUNNER_TEMP/arduino-poll/output/arduino_poll_smoke.ino.hex" \
+            --mcu atmega2560 --f-cpu 16000000 \
+            --output "$RUNNER_TEMP/arduino-poll/diagnostic" || true
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          diag = json.loads((root / 'arduino-poll/diagnostic/diagnostic.json').read_text())
+          print('::notice title=Arduino polling IR diagnostic::' + str({k: diag.get(k) for k in (
+              'status', 'reachable_instructions', 'unsupported_reasons', 'compiler_error', 'error')})[:700])
+          PY
+          if test -f "$RUNNER_TEMP/arduino-poll/diagnostic/candidate.hex"; then
+            python tools/compare_simulide_pair.py \
+              --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+              --circuit "$RUNNER_TEMP/pair-setup/circuit.sim1" \
+              --circ-id mega2560-63 --mcu atmega2560 \
+              --original "$RUNNER_TEMP/arduino-poll/output/arduino_poll_smoke.ino.hex" \
+              --candidate "$RUNNER_TEMP/arduino-poll/diagnostic/candidate.hex" \
+              --scenario "$RUNNER_TEMP/arduino-uart/late.json" \
+              --output "$RUNNER_TEMP/arduino-poll/compare" --timeout-s 120 || true
+            python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'arduino-poll/compare'
+          summary = json.loads((root / 'comparison.json').read_text())
+          detail = summary.get('error', f"mismatches={summary.get('mismatch_count')}")
+          if summary.get('report_path'):
+              report = json.loads(Path(summary['report_path']).read_text())
+              detail += '; original=' + repr(report.get('serial_original_text', '')[:65])
+              detail += '; candidate=' + repr(report.get('serial_reconstructed_text', '')[:65])
+          print(f"::notice title=Arduino polling comparison {summary['status']}::{detail[:800]}")
+          PY
+          fi
       - name: Publish two-HEX report (not equivalence proof)
         if: always()
         uses: actions/upload-artifact@v4
@@ -424,4 +473,6 @@ jobs:
             ${{ runner.temp }}/arduino-uart/diagnostic/diagnostic.json
             ${{ runner.temp }}/arduino-uart/compare/**
             ${{ runner.temp }}/arduino-uart/late-compare/**
+            ${{ runner.temp }}/arduino-poll/diagnostic/diagnostic.json
+            ${{ runner.temp }}/arduino-poll/compare/**
           if-no-files-found: ignore
