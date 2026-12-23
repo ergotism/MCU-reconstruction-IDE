@@ -13,6 +13,7 @@ on:
       - 'integrations/simulide_sr2/automation.patch'
       - 'integrations/simulide_sr2/uart_smoke.c'
       - 'integrations/simulide_sr2/uart_data_smoke.c'
+      - 'integrations/simulide_sr2/uart_irq_smoke.c'
   workflow_dispatch:
 
 permissions:
@@ -231,6 +232,50 @@ jobs:
           print(f"::notice title=Initialized data comparison {summary['status']}::{detail[:800]}")
           PY
           fi
+      - name: Isolate generic UART interrupt and ring-buffer behavior
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ir-irq"
+          avr-gcc -mmcu=atmega2560 -std=gnu11 -Os -DF_CPU=16000000UL \
+            integrations/simulide_sr2/uart_irq_smoke.c -o "$RUNNER_TEMP/ir-irq/irq.elf"
+          avr-objcopy -O ihex -R .eeprom "$RUNNER_TEMP/ir-irq/irq.elf" "$RUNNER_TEMP/ir-irq/irq.hex"
+          python tools/profile_avr_reconstruction.py --firmware "$RUNNER_TEMP/ir-irq/irq.hex" \
+            --mcu atmega2560 --f-cpu 16000000 --output "$RUNNER_TEMP/ir-irq/diagnostic" || true
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          diag = json.loads((root / 'ir-irq/diagnostic/diagnostic.json').read_text())
+          print('::notice title=IRQ IR diagnostic::' + str({k: diag.get(k) for k in (
+              'status', 'reachable_instructions', 'unsupported_reasons', 'compiler_error', 'error')})[:700])
+          scenario = json.loads((root / 'ir-uart/echo-scenario.json').read_text())
+          (root / 'ir-irq/scenario.json').write_text(json.dumps(scenario))
+          PY
+          if test -f "$RUNNER_TEMP/ir-irq/diagnostic/candidate.hex"; then
+            python tools/compare_simulide_pair.py \
+              --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+              --circuit "$RUNNER_TEMP/pair-setup/circuit.sim1" \
+              --circ-id mega2560-63 --mcu atmega2560 \
+              --original "$RUNNER_TEMP/ir-irq/irq.hex" \
+              --candidate "$RUNNER_TEMP/ir-irq/diagnostic/candidate.hex" \
+              --scenario "$RUNNER_TEMP/ir-irq/scenario.json" \
+              --output "$RUNNER_TEMP/ir-irq/compare" --timeout-s 120 || true
+            python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'ir-irq/compare'
+          summary = json.loads((root / 'comparison.json').read_text())
+          detail = summary.get('error', f"mismatches={summary.get('mismatch_count')}")
+          if summary.get('report_path'):
+              report = json.loads(Path(summary['report_path']).read_text())
+              detail += '; original=' + repr(report.get('serial_original_text', '')[:60])
+              detail += '; candidate=' + repr(report.get('serial_reconstructed_text', '')[:60])
+          print(f"::notice title=IRQ comparison {summary['status']}::{detail[:800]}")
+          PY
+          fi
       - name: Publish two-HEX report (not equivalence proof)
         if: always()
         uses: actions/upload-artifact@v4
@@ -243,4 +288,6 @@ jobs:
             ${{ runner.temp }}/ir-uart/compare/**
             ${{ runner.temp }}/ir-data/diagnostic/diagnostic.json
             ${{ runner.temp }}/ir-data/compare/**
+            ${{ runner.temp }}/ir-irq/diagnostic/diagnostic.json
+            ${{ runner.temp }}/ir-irq/compare/**
           if-no-files-found: ignore
