@@ -138,6 +138,14 @@ def switch_targets(
     if offsets.get(30) is None or offsets.get(31) is None:
         return []
     rest = previous[i:]
+    # A distant default arm uses a four-byte JMP rather than RJMP between
+    # the range-check branch and the start of the table-index calculation.
+    # Only skip it if the conditional branch *provably* lands at that start.
+    case_at = site - sum(insn.size for insn in previous[:i])
+    if (len(rest) >= 2 and rest[0].mnemonic == "jmp" and rest[0].target is not None
+            and rest[0].target != case_at and rest[1].mnemonic in ("brcs", "brlo", "brcc", "brsh")
+            and rest[1].target == case_at):
+        rest = rest[1:]
     checked = False
     while rest and rest[0].mnemonic in ("rjmp", "brcc", "brsh", "brcs", "brlo"):
         checked = checked or rest[0].mnemonic != "rjmp"
@@ -150,6 +158,17 @@ def switch_targets(
             carried = parse_reg(ops[1])
         elif m == "cpi" and d == index:
             limit = parse_imm(ops[1])
+            break
+        elif m == "cp" and d == index:
+            # GCC uses `ldi bound, N; cp index, bound; cpc high, r1`
+            # when the low index lives below r16 (CPI cannot address it).
+            # Accept only a nearby, explicit immediate assignment to the
+            # compared register; an unknown register value is not a bound.
+            bound = parse_reg(ops[1])
+            prior = rest[rest.index(insn) + 1:]
+            if (bound is not None and bound not in (index, index + 1) and prior
+                    and prior[0].mnemonic == "ldi" and parse_reg(prior[0].operands[0]) == bound):
+                limit = parse_imm(prior[0].operands[1])
             break
     if carried not in (None, 1):
         byte = next((parse_imm(x.operands[1]) for x in rest[:5]
