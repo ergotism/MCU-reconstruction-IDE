@@ -241,10 +241,20 @@ jobs:
                                            c.get('pc_word_after_instruction'), c.get('pc_word_after'))
                                           for c in changes
                                       })
+                                      from core.hex_utils import load_firmware_image
+                                      image = load_firmware_image(root / 'candidate/candidate.hex')
+                                      flash = image.byte_map
+                                      verified = []
+                                      for pc, opcode, after_cpu, after_irq in transitions[:12]:
+                                          lo, hi = flash.get(pc * 2), flash.get(pc * 2 + 1)
+                                          expected = (lo | (hi << 8)) if lo is not None and hi is not None else None
+                                          verified.append((hex(pc), hex(opcode),
+                                                           hex(expected) if expected is not None else None,
+                                                           hex(after_cpu), hex(after_irq)))
                                       print('::notice title=Observed candidate stack-change transitions::'
                                             f'IRQ PC changes={len(irq_entries)}/{len(changes)}; '
-                                            f'unique (PC before, opcode, PC after instruction, PC after IRQ)='
-                                            + str(transitions[:12])[:900])
+                                            '(PC before, observed opcode, HEX opcode, after CPU, after IRQ)='
+                                            + str(verified)[:900])
                                       windows = []
                                       for line in listing.splitlines():
                                           match = re.match(r'^\s*([0-9a-f]+):\s', line)
