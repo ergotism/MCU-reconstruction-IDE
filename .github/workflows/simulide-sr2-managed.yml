@@ -66,10 +66,14 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         shell: bash
         run: |
-          python integrations/simulide_sr2/smoke.py \
+          if ! python integrations/simulide_sr2/smoke.py \
             --source-tree "$RUNNER_TEMP/simulide-sr2" \
             --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
-            --output "$RUNNER_TEMP/avr-smoke"
+            --output "$RUNNER_TEMP/avr-smoke" > "$RUNNER_TEMP/simulide-smoke.log" 2>&1; then
+            cat "$RUNNER_TEMP/simulide-smoke.log"
+            echo "::error title=Linux AVR smoke::$(tail -n 9 "$RUNNER_TEMP/simulide-smoke.log" | tr '\n' ' ' | cut -c1-1300)"
+            exit 1
+          fi
       - name: Publish smoke reports (not firmware equivalence proof)
         if: always()
         uses: actions/upload-artifact@v4
@@ -104,10 +108,15 @@ jobs:
           trap 'echo "::error title=Windows SR2 command::line $LINENO: $BASH_COMMAND"' ERR
           root="$(cygpath -u "$RUNNER_TEMP")/simulide-sr2"
           patch="$(cygpath -u "$GITHUB_WORKSPACE")/integrations/simulide_sr2/automation.patch"
-          git clone https://github.com/EvonyMaster/SimulIDE-FreeBSD.git "$root"
+          git -c core.autocrlf=false clone https://github.com/EvonyMaster/SimulIDE-FreeBSD.git "$root"
           cd "$root"
+          git config core.autocrlf false
           git checkout --detach f0d26330790b783c2929a01c2f7b10c565af63b9
-          git apply --check "$patch"
+          if ! git apply --check "$patch" > apply.log 2>&1; then
+            cat apply.log
+            echo "::error title=Windows SR2 patch::$(tail -n 7 apply.log | tr '\n' ' ' | cut -c1-1300)"
+            exit 1
+          fi
           git apply "$patch"
           mkdir build-managed
           cd build-managed
