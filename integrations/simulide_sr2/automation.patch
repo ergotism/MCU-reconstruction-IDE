@@ -306,10 +306,10 @@ index c380e1a..cdbb89b 100644
          void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..e70b7b4
+index 0000000..ef6e2a9
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,370 @@
+@@ -0,0 +1,380 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -586,9 +586,19 @@ index 0000000..e70b7b4
 +            minSpAtPs = tick ? tick - 1 : 0;
 +            // Eight bounded depth milestones, independent of firmware symbols.
 +            while (stackCheckpoints.size() < 8 &&
-+                   sp <= ramSize - 1 - stackStep * (stackCheckpoints.size() + 1))
-+                stackCheckpoints.append(QJsonObject{{"sp", int(sp)},
-+                    {"pc_word", int(mcu->cpu()->getPC())}, {"time_ps", double(minSpAtPs)}});
++                   sp <= ramSize - 1 - stackStep * (stackCheckpoints.size() + 1)) {
++                QJsonObject point{{"sp", int(sp)},
++                    {"pc_word", int(mcu->cpu()->getPC())}, {"time_ps", double(minSpAtPs)}};
++                // AVR Mega has a 3-byte return address. Only when stopped at
++                // a CALL target can these raw stack bytes be a return PC;
++                // otherwise this is just uninterpreted data, never proof.
++                if (requestedMcu == "atmega2560" && sp >= sramStart && quint32(sp) + 3 < ramSize) {
++                    const uint8_t* data = selected->getRam();
++                    point.insert("top_word_candidate", int(data[sp+3]) |
++                        (int(data[sp+2]) << 8) | (int(data[sp+1]) << 16));
++                } else point.insert("top_word_candidate", QJsonValue::Null);
++                stackCheckpoints.append(point);
++            }
 +        }
 +    });
 +    sim->startSim(false, true);

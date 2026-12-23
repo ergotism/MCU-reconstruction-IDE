@@ -180,8 +180,14 @@ jobs:
                               depths = []
                               for point in sp['checkpoints']:
                                   nearest = resolve_pc_symbol(point['pc_word'], symbol_map['symbols'])
+                                  raw = point['top_word_candidate']
+                                  caller = (resolve_pc_symbol(raw, symbol_map['symbols'])
+                                            if raw is not None and raw < 131072 else None)
+                                  raw_note = (f'0x{raw:X}:{caller["name"] if caller else "?"}'
+                                              if raw is not None else 'unavailable')
                                   depths.append(f'0x{point["sp"]:04X}@{point["time_ps"] / 1e9:.3f}ms:'
-                                                f'{nearest["name"] if nearest else "unknown"}')
+                                                f'{nearest["name"] if nearest else "unknown"}'
+                                                f' raw-top={raw_note}')
                               print(f'::notice title={label} stack depth symbols::' + '; '.join(depths)[:850])
                   if 'serial_original_text' in comparison:
                       detail += '; ref UART=' + repr(comparison['serial_original_text'][:100])

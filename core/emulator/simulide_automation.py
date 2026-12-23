@@ -103,9 +103,12 @@ def validate_physical_sp(reply: dict, duration_s: float) -> dict:
         raise SimulIDEError("Неверные контрольные точки физического стека AVR.")
     previous_sp, previous_time = 65536, -1
     for item in checkpoints:
-        if not isinstance(item, dict) or set(item) != {"sp", "pc_word", "time_ps"}:
+        if not isinstance(item, dict) or set(item) != {"sp", "pc_word", "time_ps", "top_word_candidate"}:
             raise SimulIDEError("Неверная контрольная точка физического стека AVR.")
         sp, pc, when = item["sp"], item["pc_word"], item["time_ps"]
+        raw_top = item["top_word_candidate"]
+        if (raw_top is not None and (type(raw_top) is not int or not 0 <= raw_top <= 0xFFFFFF)):
+            raise SimulIDEError("Неверное слово на вершине физического стека AVR.")
         if (type(sp) is not int or not 0 <= sp <= previous_sp or
                 type(pc) is not int or not 0 <= pc < 131072 or
                 type(when) not in (int, float) or not math.isfinite(when) or
