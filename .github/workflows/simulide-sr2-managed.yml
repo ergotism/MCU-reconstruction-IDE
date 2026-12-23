@@ -100,7 +100,8 @@ jobs:
       - name: Build patched SR2 in temporary directory
         shell: msys2 {0}
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
+          trap 'echo "::error title=Windows SR2 command::line $LINENO: $BASH_COMMAND"' ERR
           root="$(cygpath -u "$RUNNER_TEMP")/simulide-sr2"
           patch="$(cygpath -u "$GITHUB_WORKSPACE")/integrations/simulide_sr2/automation.patch"
           git clone https://github.com/EvonyMaster/SimulIDE-FreeBSD.git "$root"
@@ -117,9 +118,10 @@ jobs:
           fi
           if ! mingw32-make -j2 > make.log 2>&1; then
             tail -n 70 make.log
+            echo "::error title=Windows SR2 build tail::$(tail -n 5 make.log | tr '\n' ' ' | cut -c1-900)"
             grep -Ei 'error:|fatal error:|Error [0-9]|No rule to make' make.log | tail -n 8 | while IFS= read -r line; do
               echo "::error title=Windows SR2 compile::${line:0:900}"
-            done
+            done || true
             exit 1
           fi
           exe="$root/build-managed/executables/SimulIDE_1.1.0-SR2/simulide.exe"

@@ -265,7 +265,7 @@ index c380e1a..cdbb89b 100644
          void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..21f2c95
+index 0000000..1f23879
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
 @@ -0,0 +1,222 @@
@@ -371,7 +371,7 @@ index 0000000..21f2c95
 +    if (mode == "--mcu-ide-capabilities") {
 +        QJsonObject caps{{"protocol", protocol}, {"fresh_instance", true},
 +            {"simulated_time", true}, {"digital_inputs", true}, {"vcd_capture", true},
-+            {"mcus", QJsonArray{"atmega328p"}};
++            {"mcus", QJsonArray{"atmega328p"}}};
 +        std::printf("%s\n", QJsonDocument(caps).toJson(QJsonDocument::Compact).constData());
 +        return 0;
 +    }
