@@ -1,0 +1,84 @@
+# Build the user's sketch reproducibly as an experimental reference artifact.
+# Compilation alone does not prove physical behavior or firmware equivalence.
+name: Build convey15 reference HEX
+
+on:
+  push:
+    branches:
+      - arena/7996ce83-mcu-reconstruction-ide
+    paths:
+      - 'convey15.ino'
+      - '.github/workflows/convey15-build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-mega:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Arduino CLI with checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          url=https://github.com/arduino/arduino-cli/releases/download/v1.6.1/arduino-cli_1.6.1_Linux_64bit.tar.gz
+          curl -fL --retry 3 --max-time 180 "$url" -o "$RUNNER_TEMP/arduino-cli.tar.gz"
+          echo 'dfc19ec8da960ac5ab8b527a8964ce1ba9252b29bf025971c496efc3294f24c4  '"$RUNNER_TEMP/arduino-cli.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzOf "$RUNNER_TEMP/arduino-cli.tar.gz" arduino-cli > "$RUNNER_TEMP/bin/arduino-cli"
+          chmod +x "$RUNNER_TEMP/bin/arduino-cli"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Install pinned board core and sketch dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ARDUINO_DIRECTORIES_DATA="$RUNNER_TEMP/arduino-data"
+          timeout 240s arduino-cli core update-index
+          timeout 300s arduino-cli core install arduino:avr@1.8.8
+          mkdir -p "$RUNNER_TEMP/arduino-libs"
+          git clone https://github.com/GyverLibs/GyverStepper.git "$RUNNER_TEMP/arduino-libs/GyverStepper"
+          git -C "$RUNNER_TEMP/arduino-libs/GyverStepper" checkout --detach e9d0a68833605e87a082a9367877434d6bb8f271
+          git clone https://github.com/arduino-libraries/Servo.git "$RUNNER_TEMP/arduino-libs/Servo"
+          git -C "$RUNNER_TEMP/arduino-libs/Servo" checkout --detach 2862ad9864d0dda5669b264857deafbba624940d
+          mkdir -p "$RUNNER_TEMP/sketch/convey15"
+          cp convey15.ino "$RUNNER_TEMP/sketch/convey15/convey15.ino"
+      - name: Compile user's unmodified Mega sketch
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ARDUINO_DIRECTORIES_DATA="$RUNNER_TEMP/arduino-data"
+          mkdir -p "$RUNNER_TEMP/convey15-output"
+          if ! timeout 360s arduino-cli compile --fqbn arduino:avr:mega:cpu=atmega2560 \
+            --libraries "$RUNNER_TEMP/arduino-libs" --build-path "$RUNNER_TEMP/convey15-build" \
+            --output-dir "$RUNNER_TEMP/convey15-output" "$RUNNER_TEMP/sketch/convey15" \
+            > "$RUNNER_TEMP/compile.log" 2>&1; then
+            tail -n 85 "$RUNNER_TEMP/compile.log"
+            echo "::error title=convey15 compilation::$(grep -Ei 'error:|Error compiling' "$RUNNER_TEMP/compile.log" | tail -n 5 | tr '\n' ' ' | cut -c1-1200)"
+            exit 1
+          fi
+          ls -lh "$RUNNER_TEMP/convey15-output"
+          test -s "$RUNNER_TEMP/convey15-output/convey15.ino.hex"
+          cp "$RUNNER_TEMP/convey15-output/convey15.ino.hex" "$RUNNER_TEMP/convey15-output/convey15.hex"
+          cd "$RUNNER_TEMP/convey15-output"
+          sha256sum convey15.hex > SHA256SUMS.txt
+          cat > BUILD-MANIFEST.txt <<'EOF'
+          Experimental reference build of convey15.ino (NOT a firmware equivalence test).
+          Target: Arduino Mega 2560 (ATmega2560, arduino:avr@1.8.8)
+          Arduino CLI: 1.6.1, SHA256 verified
+          GyverStepper: 2.7.3, e9d0a68833605e87a082a9367877434d6bb8f271
+          Servo: 1.3.0, 2862ad9864d0dda5669b264857deafbba624940d
+          Original user's library versions / original binary are unknown.
+          EOF
+      - name: Publish experimental compiled reference
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: convey15-mega2560-reference-experimental
+          path: |
+            ${{ runner.temp }}/convey15-output/convey15.hex
+            ${{ runner.temp }}/convey15-output/SHA256SUMS.txt
+            ${{ runner.temp }}/convey15-output/BUILD-MANIFEST.txt
+          if-no-files-found: error
