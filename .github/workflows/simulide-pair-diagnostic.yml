@@ -484,6 +484,15 @@ jobs:
           scenario = json.loads((root / 'arduino-uart/late.json').read_text())
           extended = {**scenario, 'duration_s': .9}
           (root / 'arduino-uart/extended.json').write_text(json.dumps(extended))
+          # Short input probes whether the parser/heap works at all. Pacing
+          # individual bytes tests RX overrun separately from delayed TX.
+          short = {**extended, 'serial': {**scenario['serial'],
+                  'inputs': [{'time_s': .25, 'text': 'A\n'}]}}
+          paced = {**extended, 'duration_s': 1.2, 'serial': {**scenario['serial'],
+                  'inputs': [{'time_s': round(.25 + i * .06, 3), 'text': ch}
+                             for i, ch in enumerate('G5 S1000\n')]}}
+          (root / 'arduino-uart/short.json').write_text(json.dumps(short))
+          (root / 'arduino-uart/paced.json').write_text(json.dumps(paced))
           PY
           runner="$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide"
           circuit="$RUNNER_TEMP/pair-setup/circuit.sim1"
@@ -505,24 +514,44 @@ jobs:
               echo "::notice title=Extended $item not verified::Candidate not built."
             fi
           done
+          for input_mode in short paced; do
+            for item in arduino-uart arduino-poll; do
+              original="$RUNNER_TEMP/$item/output/${item//-/_}_smoke.ino.hex"
+              candidate="$RUNNER_TEMP/$item/diagnostic/candidate.hex"
+              if test -s "$candidate"; then
+                if ! timeout 600s python tools/compare_simulide_pair.py \
+                  --runner "$runner" --circuit "$circuit" \
+                  --circ-id mega2560-63 --mcu atmega2560 \
+                  --original "$original" --candidate "$candidate" \
+                  --scenario "$RUNNER_TEMP/arduino-uart/$input_mode.json" \
+                  --output "$RUNNER_TEMP/$item/$input_mode-compare" --timeout-s 240; then
+                  echo "::notice title=$input_mode $item not verified::Check comparison.json."
+                fi
+              fi
+            done
+          done
           python - <<'PY'
           import json, os
           from pathlib import Path
           root = Path(os.environ['RUNNER_TEMP'])
-          for label in ('arduino-banner', 'arduino-uart', 'arduino-poll'):
-              manifest = root / label / 'extended-compare/comparison.json'
+          for label, mode in ([(item, mode) for mode in ('paced', 'short')
+                               for item in ('arduino-uart', 'arduino-poll')] +
+                              [(item, 'extended') for item in
+                               ('arduino-banner', 'arduino-uart', 'arduino-poll')]):
+              title = f'{mode} {label}'
+              manifest = root / label / f'{mode}-compare/comparison.json'
               if not manifest.is_file():
-                  print(f'::notice title=Extended {label} not verified::Comparison not executed.')
+                  print(f'::notice title={title} not verified::Comparison not executed.')
                   continue
               summary = json.loads(manifest.read_text())
               if not summary.get('report_path'):
-                  print(f"::notice title=Extended {label} not verified::{summary.get('error')}")
+                  print(f"::notice title={title} not verified::{summary.get('error')}")
                   continue
               report = json.loads(Path(summary['report_path']).read_text())
               for name in ('original', 'reconstructed'):
                   times = report.get(f'serial_{name}_time_ps', [])
                   text = report.get(f'serial_{name}_text', '')
-                  print(f'::notice title=Extended {label} {name}::'
+                  print(f'::notice title={title} {name}::'
                         f'status={summary["status"]}, count={len(times)}, '
                         f'first_ms={times[0] / 1e9 if times else None}, '
                         f'last_ms={times[-1] / 1e9 if times else None}, text={text[:100]!r}')
@@ -582,4 +611,8 @@ jobs:
             ${{ runner.temp }}/arduino-banner/extended-compare/**
             ${{ runner.temp }}/arduino-uart/extended-compare/**
             ${{ runner.temp }}/arduino-poll/extended-compare/**
+            ${{ runner.temp }}/arduino-uart/short-compare/**
+            ${{ runner.temp }}/arduino-poll/short-compare/**
+            ${{ runner.temp }}/arduino-uart/paced-compare/**
+            ${{ runner.temp }}/arduino-poll/paced-compare/**
           if-no-files-found: ignore
