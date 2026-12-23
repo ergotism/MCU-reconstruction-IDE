@@ -484,7 +484,8 @@ jobs:
               for name in ('original', 'reconstructed'):
                   times = report.get(f'serial_{name}_time_ps', [])
                   text = report.get(f'serial_{name}_text', '')
-                  print(f'{label} {name}: bytes={len(times)}, first_ps={times[:10]}, '
+                  print(f'::notice title=Timed UART {label} {name}::'
+                        f'bytes={len(times)}, first_ps={times[:10]}, '
                         f'last_ps={times[-1] if times else None}, text={text[:80]!r}')
           PY
       - name: Publish two-HEX report (not equivalence proof)
