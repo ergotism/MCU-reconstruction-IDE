@@ -68,7 +68,11 @@ jobs:
               print('::notice title=Reconstruction blocked::' + detail.replace('\\n', ' '))
               print('No equivalence test was run.')
           elif report['status'] == 'candidate_unverified':
-              print('::notice title=Unverified candidate::Compiled candidate is not equivalent until real two-HEX I/O verification passes.')
+              used = report.get('ram_static_used')
+              total = report.get('ram_size')
+              print(f"::notice title=Unverified candidate RAM::Static SRAM={used}/{total}; "
+                    f"virtual buffers={report.get('virtual_sram')}; "
+                    'runtime stack and heap are NOT measured. Firmware equivalence is not established.')
           elif report['status'] == 'analysis_error':
               print('::error title=AVR reconstruction diagnostic::' + report['error'][:900].replace('\\n', ' '))
               raise SystemExit('Diagnostic failed; see bounded JSON artifact')

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 import time
 from collections import Counter
@@ -63,6 +64,14 @@ def profile(firmware: Path, mcu: str, f_cpu: int, output: Path) -> dict:
             report["status"] = "blocked"
         else:
             report["cpp_characters"] = len(result.code)
+            # Compare the original program's emulated SRAM region against the
+            # actual static RAM of the compiled candidate. Neither includes
+            # a measured maximum run-time C++ call stack/heap.
+            report["virtual_sram"] = {
+                name: int(match.group(1), 16)
+                for name in ("kDataSize", "kStackSize")
+                if (match := re.search(rf"constexpr uint16_t {name} = 0x([0-9A-Fa-f]+);", result.code))
+            }
             # The source is useful for reviewing compiler failures; it is not
             # the user's source code and must not be mislabelled as such.
             (output / "generated.cpp").write_text(result.code, encoding="utf-8")
@@ -70,6 +79,9 @@ def profile(firmware: Path, mcu: str, f_cpu: int, output: Path) -> dict:
             built = CppCompiler().compile_cpp(result.code, output / "candidate.hex",
                                               mcu_type=mcu, f_cpu=f_cpu)
             report["stages_s"]["compile"] = round(time.monotonic() - started, 3)
+            report["ram_static_used"] = built.get("ram_static_used")
+            report["ram_size"] = built.get("ram_size")
+            report["ram_free_before_stack_heap"] = built.get("ram_free_before_stack_heap")
             if built.get("success"):
                 report["status"] = "candidate_unverified"
                 report["candidate_sha256"] = hashlib.sha256((output / "candidate.hex").read_bytes()).hexdigest()

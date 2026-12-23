@@ -43,6 +43,24 @@ _COMPILE_TIMEOUT_SEC = 30
 _OBJCOPY_TIMEOUT_SEC = 30
 
 
+def parse_avr_static_sram(objdump_headers: str) -> int | None:
+    """Count allocated AVR .data/.bss/.noinit in ELF section headers.
+
+    This is only static allocation; runtime stack and heap growth cannot be
+    inferred from ELF section sizes. Missing section headers mean unknown,
+    not zero. We do not confuse flash-resident PROGMEM with SRAM usage.
+    """
+    sections: dict[str, int] = {}
+    for line in objdump_headers.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[0].isdigit() and parts[1] in {".data", ".bss", ".noinit"}:
+            try:
+                sections[parts[1]] = int(parts[2], 16)
+            except ValueError:
+                return None
+    return sum(sections.values()) if sections else None
+
+
 BUILD_INFO_SUFFIX = ".build.json"
 
 
@@ -366,6 +384,18 @@ class CppCompiler:
                 if link.returncode != 0:
                     return failure(stage, str(link.stderr or "").strip(), command=command)
 
+                # Record *static* SRAM from the linked ELF before the temporary
+                # directory disappears. It does not measure stack/heap at run
+                # time; a successful link must not be advertised as RAM-safe.
+                ram_size = int(profile.get("sram_size", 0))
+                ram_static_used = None
+                objdump = (self.toolchain.avr_objdump if self.toolchain and not self.custom_bin_dir
+                           else find_tool("avr-objdump", self.custom_bin_dir))
+                if objdump and ram_size:
+                    sections = self._run([str(objdump), "-h", str(elf_file)], work_dir)
+                    if sections.returncode == 0:
+                        ram_static_used = parse_avr_static_sram(sections.stdout)
+
                 stage = "objcopy"
                 objcopy = self.objcopy_path or find_tool("avr-objcopy", self.custom_bin_dir)
                 if not objcopy:
@@ -402,6 +432,9 @@ class CppCompiler:
             "success": True,
             "flash_used": flash_used,
             "flash_size": flash_size,
+            "ram_static_used": ram_static_used,
+            "ram_size": ram_size,
+            "ram_free_before_stack_heap": ram_size - ram_static_used if ram_static_used is not None else None,
             "bootloader_size": int(profile.get("bootloader_size", 0)),
             "hex_path": output_hex,
             "normalized_source": cpp_code,

@@ -163,6 +163,11 @@ class WorkerResultsMixin:
                             f" Код заходит в область загрузчика ({boot} байт): "
                             "через бутлоадер такая прошивка не запишется."
                         )
+                static_ram = res.get("ram_static_used")
+                if static_ram is not None and res.get("ram_size"):
+                    message += (f"\nСтатическая SRAM: {static_ram} из {res['ram_size']} байт. "
+                                "Стек и динамический heap не измерены; успешная сборка не "
+                                "подтверждает безопасность SRAM при выполнении.")
                 QMessageBox.information(self, "Компиляция успешна", message)
             else:
                 self.statusBar().showMessage("Ошибка компиляции C++.")
