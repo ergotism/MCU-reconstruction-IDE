@@ -17,6 +17,7 @@ on:
       - 'integrations/simulide_sr2/uart_rx_irq_smoke.c'
       - 'integrations/simulide_sr2/arduino_uart_smoke/**'
       - 'integrations/simulide_sr2/arduino_poll_smoke/**'
+      - 'integrations/simulide_sr2/arduino_banner_smoke/**'
   workflow_dispatch:
 
 permissions:
@@ -458,6 +459,74 @@ jobs:
           print(f"::notice title=Arduino polling comparison {summary['status']}::{detail[:800]}")
           PY
           fi
+      - name: Isolate startup banner and probe longer Arduino RX window
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ARDUINO_DIRECTORIES_DATA="$RUNNER_TEMP/arduino-uart/data"
+          mkdir -p "$RUNNER_TEMP/arduino-banner"
+          timeout 360s "$RUNNER_TEMP/arduino-uart/bin/arduino-cli" compile \
+            --fqbn arduino:avr:mega:cpu=atmega2560 \
+            --build-path "$RUNNER_TEMP/arduino-banner/build" \
+            --output-dir "$RUNNER_TEMP/arduino-banner/output" \
+            integrations/simulide_sr2/arduino_banner_smoke
+          test -s "$RUNNER_TEMP/arduino-banner/output/arduino_banner_smoke.ino.hex"
+          python tools/profile_avr_reconstruction.py \
+            --firmware "$RUNNER_TEMP/arduino-banner/output/arduino_banner_smoke.ino.hex" \
+            --mcu atmega2560 --f-cpu 16000000 \
+            --output "$RUNNER_TEMP/arduino-banner/diagnostic"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          scenario = json.loads((root / 'arduino-uart/late.json').read_text())
+          extended = {**scenario, 'duration_s': .9}
+          (root / 'arduino-uart/extended.json').write_text(json.dumps(extended))
+          PY
+          runner="$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide"
+          circuit="$RUNNER_TEMP/pair-setup/circuit.sim1"
+          for item in arduino-banner arduino-uart arduino-poll; do
+            original="$RUNNER_TEMP/$item/output/${item//-/_}_smoke.ino.hex"
+            # banner's output name is arduino_banner_smoke, while existing
+            # fixtures use arduino_uart_smoke / arduino_poll_smoke.
+            candidate="$RUNNER_TEMP/$item/diagnostic/candidate.hex"
+            if test -s "$candidate"; then
+              if ! timeout 600s python tools/compare_simulide_pair.py \
+                --runner "$runner" --circuit "$circuit" \
+                --circ-id mega2560-63 --mcu atmega2560 \
+                --original "$original" --candidate "$candidate" \
+                --scenario "$RUNNER_TEMP/arduino-uart/extended.json" \
+                --output "$RUNNER_TEMP/$item/extended-compare" --timeout-s 240; then
+                echo "::notice title=Extended $item not verified::Check comparison.json; no PASS claimed."
+              fi
+            else
+              echo "::notice title=Extended $item not verified::Candidate not built."
+            fi
+          done
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          for label in ('arduino-banner', 'arduino-uart', 'arduino-poll'):
+              manifest = root / label / 'extended-compare/comparison.json'
+              if not manifest.is_file():
+                  print(f'::notice title=Extended {label} not verified::Comparison not executed.')
+                  continue
+              summary = json.loads(manifest.read_text())
+              if not summary.get('report_path'):
+                  print(f"::notice title=Extended {label} not verified::{summary.get('error')}")
+                  continue
+              report = json.loads(Path(summary['report_path']).read_text())
+              for name in ('original', 'reconstructed'):
+                  times = report.get(f'serial_{name}_time_ps', [])
+                  text = report.get(f'serial_{name}_text', '')
+                  print(f'::notice title=Extended {label} {name}::'
+                        f'status={summary["status"]}, count={len(times)}, '
+                        f'first_ms={times[0] / 1e9 if times else None}, '
+                        f'last_ms={times[-1] / 1e9 if times else None}, text={text[:100]!r}')
+          PY
       - name: Summarize timed UART captures for generic fixtures
         if: always()
         shell: bash
@@ -509,4 +578,8 @@ jobs:
             ${{ runner.temp }}/arduino-uart/late-compare/**
             ${{ runner.temp }}/arduino-poll/diagnostic/diagnostic.json
             ${{ runner.temp }}/arduino-poll/compare/**
+            ${{ runner.temp }}/arduino-banner/diagnostic/diagnostic.json
+            ${{ runner.temp }}/arduino-banner/extended-compare/**
+            ${{ runner.temp }}/arduino-uart/extended-compare/**
+            ${{ runner.temp }}/arduino-poll/extended-compare/**
           if-no-files-found: ignore
