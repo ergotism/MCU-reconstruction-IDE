@@ -59,7 +59,6 @@ from gui.widgets.dump_mcu_dialog import DumpMcuDialog
 from gui.widgets.firmware_diff_dialog import FirmwareDiffDialog
 from gui.widgets.flash_mcu_dialog import FlashMcuDialog
 from gui.widgets.git_window import GitWindow
-from gui.widgets.picsimlab_io_scenario_dialog import PICSimLabScenarioDialog
 from gui.widgets.graph_widget import GraphWidget
 from gui.widgets.help_dialog import HelpDialog
 from gui.widgets.hex_entropy_widget import HexEntropyWidget
@@ -239,9 +238,11 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
         self.act_m_compile = self.tools_menu.addAction(tr("btn_compile_cpp"), self.action_compile_cpp)
         self.act_m_syntax = self.tools_menu.addAction(tr("btn_check_syntax"), self.action_check_cpp_syntax)
         self.act_m_verify_io = self.tools_menu.addAction(tr("btn_verify_io"), self.action_verify_io)
-        self.act_m_picsimlab = self.tools_menu.addAction("Запустить HEX в PICSimLab…", self.action_run_picsimlab)
-        self.act_m_picsimlab_inventory = self.tools_menu.addAction("Показать I/O-объекты PICSimLab…", self.action_show_picsimlab_io)
-        self.act_m_picsimlab_io = self.tools_menu.addAction("Сравнить поведение прошивок в PICSimLab…", self.action_compare_io_picsimlab)
+        self.act_m_simulide = self.tools_menu.addAction("Открыть HEX в SimulIDE…", self.action_run_simulide)
+        self.act_m_simulide_inventory = self.tools_menu.addAction("Показать конфигурацию схемы SimulIDE…", self.action_show_simulide_mcus)
+        self.act_m_simulide_select = self.tools_menu.addAction("Выбрать другую схему SimulIDE…", self.action_select_simulide_circuit)
+        self.act_m_simulide_compare = self.tools_menu.addAction("Подготовить схемы для сравнения в SimulIDE…", self.action_compare_simulide)
+        self.act_m_simulide_traces = self.tools_menu.addAction("Сравнить цифровые трассы (CSV)…", self.action_compare_simulide_traces)
         self.tools_menu.addSeparator()
         self.act_m_import_sym = self.tools_menu.addAction(tr("btn_import_symbols"), self.action_import_symbols)
         self.act_m_load_desc = self.tools_menu.addAction(tr("btn_load_device_desc"), self.action_load_device_desc)
@@ -270,9 +271,11 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
             self.act_m_compile,
             self.act_m_syntax,
             self.act_m_verify_io,
-            self.act_m_picsimlab,
-            self.act_m_picsimlab_inventory,
-            self.act_m_picsimlab_io,
+            self.act_m_simulide,
+            self.act_m_simulide_inventory,
+            self.act_m_simulide_select,
+            self.act_m_simulide_compare,
+            self.act_m_simulide_traces,
         ])
 
         self.act_m_settings = menu.addAction(tr("menu_settings"), self.open_settings)
@@ -1888,112 +1891,159 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
             f_cpu=self.current_f_cpu,
         )
 
-    def action_show_picsimlab_io(self):
-        """Fetch PICSimLab's declared board/part objects and physical pin listing."""
-        self._start_worker(
-            "picsimlab_io_inventory",
-            "Чтение списка объектов I/O из PICSimLab…",
-        )
+    def _simulide_setup(self, *, force_prompt: bool = False):
+        """Get an explicit circuit and MCU. SR2 has no PICSimLab-style I/O API."""
+        from core.emulator.simulide_controller import list_mcus, SimulIDEError
 
-    def action_compare_io_picsimlab(self):
-        """Run the same declared I/O scenario against original and reconstructed HEX."""
-        profile = get_mcu_profile(self.current_mcu) or {}
-        if profile.get("architecture") != "avr":
-            QMessageBox.information(self, "PICSimLab I/O", "Сравнение через этот адаптер пока ограничено AVR-профилями.")
-            return
-        if not self.current_project_dir:
-            QMessageBox.warning(self, "PICSimLab I/O", "Сначала откройте проект.")
-            return
-        original_hex = self.pm.get_original_firmware_path()
-        reconstructed_hex, stale_reason = self._reconstructed_build_state()
-        if not original_hex:
-            QMessageBox.warning(self, "PICSimLab I/O", "Нужен исходный HEX проекта.")
-            return
-        if stale_reason is not None:
-            QMessageBox.warning(self, "PICSimLab I/O", stale_reason)
-            return
+        from core.emulator.simulide_inspector import discover_circuits
 
-        from core.emulator.picsimlab_controller import PICSimLabController, PICSimLabError
-        controller = PICSimLabController(timeout=1.0)
-        try:
-            inventory = controller.get_io_inventory()
-        except PICSimLabError as exc:
-            QMessageBox.warning(
-                self, "PICSimLab недоступен",
-                "Сначала запустите PICSimLab и убедитесь, что доступен локальный интерфейс управления.\n\n" + str(exc),
-            )
-            return
-        processor = ""
-        for line in inventory["objects"].splitlines():
-            if line.strip().lower().startswith("processor:"):
-                processor = line.split(":", 1)[1].strip().lower()
-                break
-        if processor and processor != self.current_mcu.lower():
-            QMessageBox.warning(
-                self, "MCU не совпадает",
-                f"PICSimLab сообщает {processor}, а в IDE выбран {self.current_mcu}. "
-                "Выберите правильную плату в PICSimLab; IDE не будет угадывать MCU.",
-            )
-            return
-        options = controller.io_options(inventory)
-        if not options["outputs"]:
-            QMessageBox.warning(self, "PICSimLab I/O", "PICSimLab не сообщил ни одного доступного выходного объекта.")
-            return
-
-        scenario_path = self.current_project_dir / "verification" / "picsimlab_io_tests.json"
-        initial_steps = []
-        if scenario_path.is_file():
+        selection = (self.current_project_dir / "verification" / "simulide" / "selection.json"
+                     if self.current_project_dir else None)
+        saved = {}
+        if selection and selection.is_file():
             try:
-                saved = json.loads(scenario_path.read_text(encoding="utf-8"))
-                initial_steps = saved.get("steps", []) if isinstance(saved, dict) else []
-                if not isinstance(initial_steps, list):
-                    raise ValueError("Поле steps должно быть списком.")
-            except Exception as exc:
-                QMessageBox.warning(self, "Сценарий I/O", f"Не удалось прочитать сохранённый сценарий: {exc}")
-                return
-
-        dialog = PICSimLabScenarioDialog(
-            options["inputs"], options["outputs"], initial_steps=initial_steps, parent=self
-        )
-        if dialog.exec() != 1:
-            return
+                saved = json.loads(selection.read_text(encoding="utf-8"))
+                if not isinstance(saved, dict):
+                    saved = {}
+            except (OSError, ValueError):
+                saved = {}
+        circuit = str(saved.get("circuit", "") or "") if not force_prompt else ""
+        if force_prompt:
+            circuit, _ = QFileDialog.getOpenFileName(
+                self, "Выберите другую схему SimulIDE", "", "SimulIDE circuit (*.sim1 *.simu)")
+            if not circuit:
+                return None
+        if not Path(circuit).is_file():
+            candidates = discover_circuits(self.current_project_dir) if self.current_project_dir else []
+            if len(candidates) == 1:
+                circuit = str(candidates[0])
+            elif len(candidates) > 1:
+                choice, ok = QInputDialog.getItem(
+                    self, "Схемы проекта", "Выберите сохранённую схему:",
+                    [str(path) for path in candidates], 0, False)
+                if not ok:
+                    return None
+                circuit = choice
+            else:
+                circuit = str(config.get("simulide_circuit_path", "") or "")
+                if not Path(circuit).is_file():
+                    from core.emulator.simulide_inspector import discover_example_circuits
+                    examples = discover_example_circuits(str(config.get("custom_simulide_path", "") or ""))
+                    if examples:
+                        paths = [str(path) for path in examples]
+                        choice, ok = QInputDialog.getItem(
+                            self, "Примеры SimulIDE",
+                            "Это демонстрационные схемы, НЕ схема вашей платы. Выберите пример или свой файл:",
+                            paths + ["Обзор своего файла…"], 0, False)
+                        if not ok:
+                            return None
+                        circuit = choice if choice in paths else ""
+                    if not circuit:
+                        circuit, _ = QFileDialog.getOpenFileName(
+                            self, "Выберите схему SimulIDE с вашим MCU и LED", "",
+                            "SimulIDE circuit (*.sim1 *.simu)")
+                        if not circuit:
+                            return None
+                    config.update({"simulide_circuit_path": circuit})
         try:
-            steps = dialog.get_steps()
-            scenario_path.parent.mkdir(parents=True, exist_ok=True)
-            scenario_path.write_text(
-                json.dumps({"steps": steps}, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-        except Exception as exc:
-            QMessageBox.warning(self, "Сценарий I/O", str(exc))
-            return
+            mcus = list_mcus(circuit)
+        except SimulIDEError as exc:
+            QMessageBox.warning(self, "SimulIDE", str(exc))
+            return None
+        ids = [item["CircId"] for item in mcus if item["CircId"]]
+        if not ids:
+            QMessageBox.warning(self, "SimulIDE", "В схеме нет MCU с CircId. Добавьте MCU и сохраните схему.")
+            return None
+        selected = str(saved.get("mcu", "") or "") if saved.get("circuit") == circuit else ""
+        if selected not in ids:
+            if len(ids) == 1:
+                selected = ids[0]
+            else:
+                selected, ok = QInputDialog.getItem(self, "SimulIDE", "Выберите MCU схемы:", ids, 0, False)
+                if not ok:
+                    return None
+        if selection:
+            try:
+                selection.parent.mkdir(parents=True, exist_ok=True)
+                selection.write_text(json.dumps({"circuit": str(Path(circuit).resolve()),
+                                                 "mcu": selected}, ensure_ascii=False, indent=2) + "\n",
+                                     encoding="utf-8")
+            except OSError as exc:
+                QMessageBox.warning(self, "SimulIDE", f"Не удалось сохранить выбор схемы: {exc}")
+        return circuit, selected
 
-        executable = str(config.get("custom_picsimlab_path", "") or "").strip()
-        if not executable or not Path(executable).is_file():
+    def _simulide_executable(self):
+        executable = str(config.get("custom_simulide_path", "") or "").strip()
+        if not Path(executable).is_file():
             executable, _ = QFileDialog.getOpenFileName(
-                self, "Выберите PICSimLab", "", "PICSimLab executable (PICSimLab.exe picsimlab.exe);;All files (*.*)"
-            )
-            if not executable:
-                return
-            config.update({"custom_picsimlab_path": executable})
+                self, "Выберите simulide.exe", "", "SimulIDE executable (simulide.exe simulide);;All files (*.*)")
+            if executable:
+                config.update({"custom_simulide_path": executable})
+        return executable
 
+    def action_select_simulide_circuit(self):
+        self._simulide_setup(force_prompt=True)
+
+    def action_show_simulide_mcus(self):
+        setup = self._simulide_setup()
+        if setup:
+            report_path = (self.current_project_dir / "verification" / "simulide" / "circuit_inventory.json"
+                           if self.current_project_dir else None)
+            self._start_worker("simulide_inventory", "Анализ схемы SimulIDE…",
+                               circuit=setup[0], report_path=report_path)
+
+    def action_compare_simulide(self):
+        """Prepare two identical circuit copies; manual observation is required."""
+        if not self.current_project_dir:
+            QMessageBox.warning(self, "SimulIDE", "Сначала откройте проект.")
+            return
+        original = self.pm.get_original_firmware_path()
+        reconstructed, stale_reason = self._reconstructed_build_state()
+        if not original or stale_reason is not None:
+            QMessageBox.warning(self, "SimulIDE", stale_reason or "Нужен исходный HEX проекта.")
+            return
+        setup = self._simulide_setup()
+        if not setup:
+            return
+        reasm = self.current_project_dir / "disasm" / "reasm.hex"
         self._start_worker(
-            "picsimlab_compare_io",
-            "Сравнение I/O в PICSimLab: исходный и восстановленный HEX…",
-            executable=executable,
-            original_hex=original_hex,
-            reconstructed_hex=reconstructed_hex,
-            mcu_type=self.current_mcu,
-            steps=steps,
-        )
+            "simulide_compare", "Подготовка схем SimulIDE…",
+            circuit=setup[0], circ_id=setup[1], mcu_type=self.current_mcu,
+            f_cpu=self.current_f_cpu,
+            original_hex=original, reconstructed_hex=reconstructed,
+            reasm_hex=reasm if reasm.is_file() else None,
+            output_dir=self.current_project_dir / "verification" / "simulide")
 
-    def action_run_picsimlab(self):
-        """Load a selected firmware in the user's external PICSimLab workspace."""
+    def action_compare_simulide_traces(self):
+        """Compare user-supplied pin captures; never claim to control SR2."""
+        if not self.current_project_dir:
+            QMessageBox.warning(self, "SimulIDE", "Сначала откройте проект.")
+            return
+        original, _ = QFileDialog.getOpenFileName(
+            self, "Трасса исходного HEX (time_s,level)", "", "CSV (*.csv)")
+        if not original:
+            return
+        reconstructed, _ = QFileDialog.getOpenFileName(
+            self, "Трасса восстановленного HEX (time_s,level)", "", "CSV (*.csv)")
+        if not reconstructed:
+            return
+        tolerance_ms, ok = QInputDialog.getDouble(
+            self, "Допуск по времени", "Допуск для каждого фронта, мс:",
+            10.0, 0.0, 60000.0, 3)
+        if not ok:
+            return
+        self._start_worker(
+            "simulide_traces", "Сравнение цифровых трасс…",
+            original_csv=original, reconstructed_csv=reconstructed,
+            tolerance_s=tolerance_ms / 1000,
+            report_path=self.current_project_dir / "verification" / "simulide" / "digital_trace_report.json")
+
+    def action_run_simulide(self):
+        """Prepare an isolated circuit and open it in the external simulator."""
         profile = get_mcu_profile(self.current_mcu) or {}
         if profile.get("architecture") != "avr":
-            QMessageBox.information(self, "PICSimLab", "Запуск через этот адаптер пока ограничен AVR-профилями.")
+            QMessageBox.information(self, "SimulIDE", "Этот адаптер пока ограничен AVR-профилями.")
             return
-
         default_hex = ""
         rec_hex, stale_reason = None, None
         if self.current_project_dir:
@@ -2005,36 +2055,30 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
                 if original:
                     default_hex = str(original)
         firmware_path, _ = QFileDialog.getOpenFileName(
-            self, "Выберите HEX для PICSimLab", default_hex,
-            "Firmware (*.hex *.ihx *.bin);;All files (*.*)",
-        )
+            self, "Выберите HEX для SimulIDE", default_hex,
+            "Firmware (*.hex *.ihx);;All files (*.*)")
         if not firmware_path:
             return
-        if stale_reason is not None and Path(firmware_path).resolve() == rec_hex.resolve():
+        if stale_reason is not None and rec_hex and Path(firmware_path).resolve() == rec_hex.resolve():
             answer = QMessageBox.question(
-                self, "PICSimLab", f"{stale_reason}\n\nВсё равно запустить этот HEX?",
+                self, "SimulIDE", f"{stale_reason}\n\nВсё равно открыть этот HEX?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
+                QMessageBox.StandardButton.No)
             if answer != QMessageBox.StandardButton.Yes:
                 return
-
-        executable = str(config.get("custom_picsimlab_path", "") or "").strip()
-        if not executable or not Path(executable).is_file():
-            executable, _ = QFileDialog.getOpenFileName(
-                self, "Выберите PICSimLab", "", "PICSimLab executable (PICSimLab.exe picsimlab.exe);;All files (*.*)"
-            )
-            if not executable:
-                return
-            config.update({"custom_picsimlab_path": executable})
-
+        setup = self._simulide_setup()
+        if not setup:
+            return
+        executable = self._simulide_executable()
+        if not executable:
+            return
+        output_dir = ((self.current_project_dir / "verification" / "simulide")
+                      if self.current_project_dir else Path(tempfile.mkdtemp(prefix="simulide-ide-")))
         self._start_worker(
-            "picsimlab_run",
-            "Подключение к PICSimLab, загрузка HEX и запуск…",
-            executable=executable,
-            firmware_path=firmware_path,
-            mcu_type=self.current_mcu,
-        )
+            "simulide_run", "Подготовка схемы и запуск SimulIDE…",
+            circuit=setup[0], circ_id=setup[1], executable=executable,
+            firmware_path=firmware_path, mcu_type=self.current_mcu,
+            f_cpu=self.current_f_cpu, output_dir=output_dir)
 
     def _reconstructed_build_state(self) -> tuple[Path, str | None]:
         """Путь к reconstructed.hex и причина, по которой он не соответствует коду C++."""
