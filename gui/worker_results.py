@@ -492,10 +492,12 @@ class WorkerResultsMixin:
                 QMessageBox.warning(self, title, "Недостаточно наблюдений/есть неопределённые каналы.\n"
                                     + f"Отчёт: {res['report_path']}")
             else:
-                title = "SimulIDE I/O: наблюдаемые каналы совпали"
+                title = "SimulIDE I/O: выбранные наблюдения совпали"
+                observations = ("выбранные цифровые каналы и UART-ответы"
+                                if "serial_matched" in report else "выбранные цифровые каналы")
                 QMessageBox.information(self, title,
-                    "Два изолированных запуска выполнили один сценарий; совпали только "
-                    "выбранные цифровые каналы. Это не доказательство полной эквивалентности.\n"
+                    f"Два изолированных запуска выполнили один сценарий; совпали {observations}. "
+                    "Это не доказательство полной эквивалентности.\n"
                     + f"Отчёт: {res['report_path']}")
             self.statusBar().showMessage(title)
 

@@ -246,9 +246,16 @@ class SimulIDEAutomation:
             result["serial_matched"] = left == right
             result["serial_original_hex"] = left.hex()
             result["serial_reconstructed_hex"] = right.hex()
+            result["serial_original_text"] = left.decode("ascii", errors="replace")
+            result["serial_reconstructed_text"] = right.decode("ascii", errors="replace")
             if left != right:
+                first_difference = next((i for i, (a, b) in enumerate(zip(left, right)) if a != b),
+                                        min(len(left), len(right)))
                 result["mismatches"].append({"signal": "UART", "field": "bytes",
-                                             "original_hex": left.hex(), "reconstructed_hex": right.hex()})
+                                             "first_difference_byte": first_difference,
+                                             "original_length": len(left), "reconstructed_length": len(right),
+                                             "original_prefix_hex": left[:128].hex(),
+                                             "reconstructed_prefix_hex": right[:128].hex()})
                 result["mismatch_count"] += 1
                 result["matched_observations"] = False
         result.update({"runner_protocol": PROTOCOL, "scenario": plan, "runs": runs,
