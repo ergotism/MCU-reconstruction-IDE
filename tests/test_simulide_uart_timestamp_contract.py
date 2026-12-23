@@ -35,7 +35,7 @@ else:
                   serial_baudrate=req['scenario']['serial']['baudrate'], serial_tx_hex=tx.hex(),
                   physical_sp_samples=dict(count=1000, first=0x21ff, last=0x21fe,
                       min=0x21e0, min_time_ps=250_000_000_000, ram_start=0x200,
-                      ram_end=0x21ff, outside_sram_count=0,
+                      ram_end=0x21ff, outside_sram_count=0, checkpoints=[],
                       first_outside_sp=None, first_outside_pc_word=None,
                       first_outside_time_ps=None))
     if INVALID_SP and pathlib.Path(req['firmware']).name == 'candidate.hex':

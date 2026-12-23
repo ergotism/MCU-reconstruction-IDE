@@ -306,10 +306,10 @@ index c380e1a..cdbb89b 100644
          void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..1ea4f16
+index 0000000..e70b7b4
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,362 @@
+@@ -0,0 +1,370 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -563,6 +563,8 @@ index 0000000..1ea4f16
 +    const quint16 sramStart = requestedMcu == "atmega2560" ? 0x200 : 0x100;
 +    quint16 firstSp = 0, lastSp = 0, minSp = 0xFFFF, firstOutsideSp = 0;
 +    quint32 firstOutsidePcWord = 0;
++    QJsonArray stackCheckpoints;
++    const quint32 stackStep = qMax(quint32(1), (ramSize - sramStart) / 8);
 +    selected->setStepObserver([&](){
 +        const uint8_t* ram = selected->getRam();
 +        const quint16 sp = quint16(ram[spl]) | (quint16(ram[sph]) << 8);
@@ -582,6 +584,11 @@ index 0000000..1ea4f16
 +            minSp = sp;
 +            const quint64 tick = sim->circTime();
 +            minSpAtPs = tick ? tick - 1 : 0;
++            // Eight bounded depth milestones, independent of firmware symbols.
++            while (stackCheckpoints.size() < 8 &&
++                   sp <= ramSize - 1 - stackStep * (stackCheckpoints.size() + 1))
++                stackCheckpoints.append(QJsonObject{{"sp", int(sp)},
++                    {"pc_word", int(mcu->cpu()->getPC())}, {"time_ps", double(minSpAtPs)}});
 +        }
 +    });
 +    sim->startSim(false, true);
@@ -649,7 +656,8 @@ index 0000000..1ea4f16
 +        {"simulation_time_s", duration}, {"vcd_path", output}, {"vcd_sha256", hashFile(output)},
 +        {"physical_sp_samples", QJsonObject{{"count", double(spSamples)},
 +            {"first", int(firstSp)}, {"last", int(lastSp)}, {"min", int(minSp)},
-+            {"min_time_ps", double(minSpAtPs)}, {"ram_start", int(sramStart)},
++            {"min_time_ps", double(minSpAtPs)}, {"checkpoints", stackCheckpoints},
++            {"ram_start", int(sramStart)},
 +            {"ram_end", int(ramSize - 1)}, {"outside_sram_count", double(outsideCount)},
 +            {"first_outside_sp", outsideCount ? QJsonValue(int(firstOutsideSp)) : QJsonValue::Null},
 +            {"first_outside_pc_word", outsideCount ? QJsonValue(int(firstOutsidePcWord)) : QJsonValue::Null},

@@ -176,6 +176,12 @@ jobs:
                               site = resolve_pc_symbol(sp['first_outside_pc_word'], symbol_map['symbols'])
                               print(f'::notice title={label} stack PC candidate symbol::'
                                     f'{site if site else "no preceding text symbol"}')
+                              depths = []
+                              for point in sp['checkpoints']:
+                                  nearest = resolve_pc_symbol(point['pc_word'], symbol_map['symbols'])
+                                  depths.append(f'0x{point["sp"]:04X}@{point["time_ps"] / 1e9:.3f}ms:'
+                                                f'{nearest["name"] if nearest else "unknown"}')
+                              print(f'::notice title={label} stack depth symbols::' + '; '.join(depths)[:850])
                   if 'serial_original_text' in comparison:
                       detail += '; ref UART=' + repr(comparison['serial_original_text'][:100])
                       detail += '; candidate UART=' + repr(comparison['serial_reconstructed_text'][:100])

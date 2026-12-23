@@ -98,6 +98,20 @@ def validate_physical_sp(reply: dict, duration_s: float) -> dict:
             raise SimulIDEError("Неверная запись о выходе SP за границы SRAM.")
     elif first_outside is not None or first_pc is not None or first_at is not None:
         raise SimulIDEError("Выход SP за границы SRAM не подтверждён счётчиком.")
+    checkpoints = samples.get("checkpoints")
+    if not isinstance(checkpoints, list) or len(checkpoints) > 8:
+        raise SimulIDEError("Неверные контрольные точки физического стека AVR.")
+    previous_sp, previous_time = 65536, -1
+    for item in checkpoints:
+        if not isinstance(item, dict) or set(item) != {"sp", "pc_word", "time_ps"}:
+            raise SimulIDEError("Неверная контрольная точка физического стека AVR.")
+        sp, pc, when = item["sp"], item["pc_word"], item["time_ps"]
+        if (type(sp) is not int or not 0 <= sp <= previous_sp or
+                type(pc) is not int or not 0 <= pc < 131072 or
+                type(when) not in (int, float) or not math.isfinite(when) or
+                int(when) != when or not previous_time <= when <= math.ceil(duration_s * 1e12)):
+            raise SimulIDEError("Неверная глубина, PC или время контрольной точки стека AVR.")
+        previous_sp, previous_time = sp, when
     # An out-of-range SP is a finding, not a malformed runner response.
     return samples
 
