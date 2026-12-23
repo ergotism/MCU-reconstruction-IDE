@@ -562,7 +562,7 @@ MCU_PROFILES: Dict[str, Dict[str, Any]] = {
         "preferred_backends": ["avr", "capstone", "rizin", "ghidra"],
         "supports_round_trip": True,
         "rizin_arch": ("avr", 16),
-        "ghidra_lang": "avr8:LE:24:xmega",
+        "ghidra_lang": "avr8:LE:16:atmega256",
         "memory_map": [
             {"name": "flash", "start": 0x00000, "end": 0x40000, "kind": "flash"},
             {"name": "sram", "start": 0x0200, "end": 0x2200, "kind": "ram"},
@@ -629,7 +629,7 @@ MCU_PROFILES: Dict[str, Dict[str, Any]] = {
         "preferred_backends": ["avr", "capstone", "rizin"],
         "supports_round_trip": True,
         "rizin_arch": ("avr", 16),
-        "ghidra_lang": "avr8:LE:16:xmega",
+        "ghidra_lang": "avr8:LE:16:default",
         "memory_map": [
             {"name": "flash", "start": 0x0000, "end": 0xC000, "kind": "flash"},
             {"name": "sram", "start": 0x2800, "end": 0x4000, "kind": "ram"},
