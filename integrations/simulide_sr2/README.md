@@ -5,9 +5,13 @@
 собрал отдельный SR2 и провёл автоматический AVR smoke-test с двумя
 цифровыми каналами на Linux и Windows. Это тестовый сценарий, а не
 подтверждение всех схем Arduino или эквивалентности произвольных прошивок.
-Portable Windows-архив выдаётся CI только после дополнительной проверки
-с отключённым MSYS2/Qt в PATH; пока этот этап не прошёл, готовый бинарник
-не считается доступным.
+В run [51301371066](https://github.com/ergotism/MCU-reconstruction-IDE/actions/runs/51301371066)
+portable Windows-кандидат прошёл повторный smoke-test с удалённым MSYS2/Qt
+из `PATH`; архив `simulide-sr2-managed-windows-avr-experimental` доступен
+в **Artifacts** этого run. Распакуйте его в отдельную папку рядом со штатной
+установкой, не заменяя её файлы. Укажите полный путь к `simulide.exe` из этой
+папки в настройке IDE «SimulIDE runner». Сборка из стороннего порта и тест
+одной AVR-схемы не гарантируют работу любой Arduino-платы или схемы.
 Патч `automation.patch` добавляет отдельный режим `--mcu-ide-*` к исходникам
 [EvonyMaster/SimulIDE-FreeBSD](https://github.com/EvonyMaster/SimulIDE-FreeBSD)
 на зафиксированном commit `f0d26330790b783c2929a01c2f7b10c565af63b9`.
