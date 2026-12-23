@@ -167,6 +167,8 @@ jobs:
                       image = load_firmware_image(root / 'candidate/candidate.hex')
                       observed = comparison['runs'][1]['response']
                       words = observed.get('flash_size_words', 0)
+                      print('::notice title=Loaded candidate populated Flash bytes::'
+                            + str(observed.get('flash_populated_byte_check'))[:1100])
                       print(f'::notice title=Runner flash span::words={words}; '
                             f'before={observed.get("flash_sha256_before_sim")}; '
                             f'after-start={observed.get("flash_sha256_after_start")}; '

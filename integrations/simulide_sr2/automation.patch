@@ -309,7 +309,7 @@ new file mode 100644
 index 0000000..ef6e2a9
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,453 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -354,6 +354,43 @@ index 0000000..ef6e2a9
 +        hash.addData(bytes, 2);
 +    }
 +    return QString::fromLatin1(hash.result().toHex());
++}
++QJsonObject compareLoadedHex(eMcu* selected, const QString& path) {
++    QFile file(path);
++    QJsonArray first;
++    int mismatch = 0, checked = 0;
++    uint32_t base = 0;
++    if (!file.open(QIODevice::ReadOnly)) return {{"error", "cannot read firmware"}};
++    while (!file.atEnd()) {
++        const QByteArray line = file.readLine().trimmed();
++        if (line.isEmpty()) continue;
++        if (!line.startsWith(':')) return {{"error", "not Intel HEX"}};
++        const QByteArray record = QByteArray::fromHex(line.mid(1));
++        if (record.size() < 5 || record.size() != int(uint8_t(record[0])) + 5)
++            return {{"error", "bad Intel HEX record"}};
++        const int size = uint8_t(record[0]);
++        const uint32_t offset = (uint32_t(uint8_t(record[1])) << 8) | uint8_t(record[2]);
++        const int type = uint8_t(record[3]);
++        if (type == 1) break;
++        if (type == 4 && size == 2) {
++            base = ((uint32_t(uint8_t(record[4])) << 8) | uint8_t(record[5])) << 16;
++            continue;
++        }
++        if (type != 0) continue;
++        for (int i = 0; i < size; ++i) {
++            const uint32_t address = base + offset + i;
++            if (address / 2 >= selected->flashSize()) continue;
++            const int actual = (selected->getFlashValue(address / 2) >> ((address & 1) * 8)) & 255;
++            const int expected = uint8_t(record[4 + i]);
++            ++checked;
++            if (actual != expected) {
++                ++mismatch;
++                if (first.size() < 12) first.append(QJsonObject{{"address", int(address)},
++                    {"expected", expected}, {"loaded", actual}});
++            }
++        }
++    }
++    return {{"checked", checked}, {"mismatched", mismatch}, {"first", first}};
 +}
 +int fail(const QString &reason) {
 +    QJsonObject reply{{"protocol", protocol}, {"error", reason}};
@@ -564,6 +601,7 @@ index 0000000..ef6e2a9
 +    auto* sim = Simulator::self();
 +    auto* selected = mcu->automationDataSpace();
 +    const QString flashBeforeSim = hashFlash(selected);
++    const QJsonObject flashComparison = compareLoadedHex(selected, firmware);
 +    const auto spl = selected->getRegAddress("SPL");
 +    const auto sph = selected->getRegAddress("SPH");
 +    const auto ramSize = selected->ramSize();
@@ -693,6 +731,7 @@ index 0000000..ef6e2a9
 +        {"firmware_sha256", hashFile(firmware)}, {"mcu", req.value("mcu")},
 +        {"flash_size_words", int(selected->flashSize())},
 +        {"flash_sha256_before_sim", flashBeforeSim},
++        {"flash_populated_byte_check", flashComparison},
 +        {"flash_sha256_after_start", flashAfterStart},
 +        {"flash_sha256_after_run", flashAfterRun},
 +        {"circ_id", req.value("circ_id")}, {"applied_inputs", applied},
