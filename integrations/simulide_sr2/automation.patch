@@ -306,10 +306,10 @@ index c380e1a..cdbb89b 100644
          void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..be21df7
+index 0000000..1ea4f16
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,358 @@
+@@ -0,0 +1,362 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -333,6 +333,7 @@ index 0000000..be21df7
 +#include "mainwindow.h"
 +#include "simulator.h"
 +#include "mcu.h"
++#include "cpubase.h"
 +#include "voltsource.h"
 +#include "serialterm.h"
 +
@@ -561,6 +562,7 @@ index 0000000..be21df7
 +    quint64 spSamples = 0, minSpAtPs = 0, outsideCount = 0, firstOutsideAtPs = 0;
 +    const quint16 sramStart = requestedMcu == "atmega2560" ? 0x200 : 0x100;
 +    quint16 firstSp = 0, lastSp = 0, minSp = 0xFFFF, firstOutsideSp = 0;
++    quint32 firstOutsidePcWord = 0;
 +    selected->setStepObserver([&](){
 +        const uint8_t* ram = selected->getRam();
 +        const quint16 sp = quint16(ram[spl]) | (quint16(ram[sph]) << 8);
@@ -570,6 +572,7 @@ index 0000000..be21df7
 +        if (sp < sramStart || sp >= ramSize) {
 +            if (!outsideCount) {
 +                firstOutsideSp = sp;
++                firstOutsidePcWord = mcu->cpu()->getPC();
 +                const quint64 tick = sim->circTime();
 +                firstOutsideAtPs = tick ? tick - 1 : 0;
 +            }
@@ -649,6 +652,7 @@ index 0000000..be21df7
 +            {"min_time_ps", double(minSpAtPs)}, {"ram_start", int(sramStart)},
 +            {"ram_end", int(ramSize - 1)}, {"outside_sram_count", double(outsideCount)},
 +            {"first_outside_sp", outsideCount ? QJsonValue(int(firstOutsideSp)) : QJsonValue::Null},
++            {"first_outside_pc_word", outsideCount ? QJsonValue(int(firstOutsidePcWord)) : QJsonValue::Null},
 +            {"first_outside_time_ps", outsideCount ? QJsonValue(double(firstOutsideAtPs)) : QJsonValue::Null},
 +            {"scope", "selected AVR post-instruction SP only; heap and memory writes not measured"}}}};
 +    if (hasUart) {

@@ -87,14 +87,16 @@ def validate_physical_sp(reply: dict, duration_s: float) -> dict:
             int(outside) != outside or not 0 <= outside <= count):
         raise SimulIDEError("Неверное число выходов SP за границы SRAM.")
     first_outside = samples.get("first_outside_sp")
+    first_pc = samples.get("first_outside_pc_word")
     first_at = samples.get("first_outside_time_ps")
     if outside:
         if (type(first_outside) is not int or not 0 <= first_outside <= 65535 or
                 samples["ram_start"] <= first_outside <= samples["ram_end"] or
+                type(first_pc) is not int or not 0 <= first_pc < 131072 or
                 type(first_at) not in (int, float) or not math.isfinite(first_at) or
                 int(first_at) != first_at or not 0 <= first_at <= math.ceil(duration_s * 1e12)):
             raise SimulIDEError("Неверная запись о выходе SP за границы SRAM.")
-    elif first_outside is not None or first_at is not None:
+    elif first_outside is not None or first_pc is not None or first_at is not None:
         raise SimulIDEError("Выход SP за границы SRAM не подтверждён счётчиком.")
     # An out-of-range SP is a finding, not a malformed runner response.
     return samples
@@ -364,6 +366,7 @@ class SimulIDEAutomation:
                     result["mismatches"].append({"signal": "physical_sp", "field": "outside_sram",
                                                  "firmware": name, "count": sp["outside_sram_count"],
                                                  "first_sp": sp["first_outside_sp"],
+                                                 "first_pc_word": sp["first_outside_pc_word"],
                                                  "first_time_ps": sp["first_outside_time_ps"]})
                     result["mismatch_count"] += 1
                     result["matched_observations"] = False

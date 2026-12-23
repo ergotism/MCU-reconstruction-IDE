@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -281,9 +282,10 @@ class CppCompiler:
         output_hex: Path,
         mcu_type: str = "atmega328p",
         f_cpu: int | None = None,
+        *, diagnostic_elf: Path | None = None,
     ) -> dict:
-        """Собирает C++ в HEX и записывает метаданные сборки рядом с HEX."""
-        result = self._compile_cpp(cpp_code, output_hex, mcu_type, f_cpu)
+        """Собирает C++ в HEX; optional exact linked ELF for diagnostics only."""
+        result = self._compile_cpp(cpp_code, output_hex, mcu_type, f_cpu, diagnostic_elf)
         if result.get("success") or result.get("stage") in ("security_check", "compilation", "objcopy", "size"):
             self._record_build(Path(output_hex), cpp_code, mcu_type, f_cpu, result)
         return result
@@ -318,6 +320,7 @@ class CppCompiler:
         output_hex: Path,
         mcu_type: str,
         f_cpu: int | None,
+        diagnostic_elf: Path | None = None,
     ) -> dict:
         safety_err = check_cpp_safety(cpp_code)
         if safety_err:
@@ -343,6 +346,12 @@ class CppCompiler:
                 "success": False, "stage": stage, "error": error,
                 "normalized_source": cpp_code, "normalization_notes": normalization_notes, **extra,
             }
+
+        if diagnostic_elf is not None:
+            diagnostic_elf = Path(diagnostic_elf).resolve()
+            if diagnostic_elf == output_hex:
+                return failure("security_check", "Диагностический ELF не может заменить HEX.")
+            diagnostic_elf.unlink(missing_ok=True)
 
         base_flags = [
             f"-mmcu={gcc_mcu_name}",
@@ -421,6 +430,11 @@ class CppCompiler:
                             f"Программа не помещается во Flash {mcu_type}: {flash_used} байт "
                             f"из {flash_size}. Такой HEX нельзя прошить или проверить.",
                         )
+                if diagnostic_elf is not None:
+                    # Copy the *same* ELF that produced the verified HEX;
+                    # never correlate a separately rebuilt, potentially different binary.
+                    diagnostic_elf.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(elf_file, diagnostic_elf)
             except subprocess.TimeoutExpired as exc:
                 return failure(stage, f"Компиляция превысила таймаут ({int(exc.timeout)} с).")
             except OSError as exc:

@@ -36,10 +36,12 @@ else:
                   physical_sp_samples=dict(count=1000, first=0x21ff, last=0x21fe,
                       min=0x21e0, min_time_ps=250_000_000_000, ram_start=0x200,
                       ram_end=0x21ff, outside_sram_count=0,
-                      first_outside_sp=None, first_outside_time_ps=None))
+                      first_outside_sp=None, first_outside_pc_word=None,
+                      first_outside_time_ps=None))
     if INVALID_SP and pathlib.Path(req['firmware']).name == 'candidate.hex':
         result['physical_sp_samples'].update(min=0x100, outside_sram_count=2,
-            first_outside_sp=0xffff, first_outside_time_ps=62_000_000_000)
+            first_outside_sp=0xffff, first_outside_pc_word=0x1234,
+            first_outside_time_ps=62_000_000_000)
     if not OMIT_TIME:
         result['serial_tx_time_ps_le64_hex'] = b''.join(t.to_bytes(8, 'little') for t in times).hex()
     print(json.dumps(result))

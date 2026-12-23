@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from tools.profile_avr_reconstruction import profile
+from tools.profile_avr_reconstruction import profile, parse_avr_text_symbols, resolve_pc_symbol
 from core.cpp_compiler import parse_avr_static_sram
 
 
@@ -18,6 +18,17 @@ Idx Name          Size      VMA       LMA       File off  Algn
     assert parse_avr_static_sram(headers) == 0x412 + 0xABC + 0x40
     assert parse_avr_static_sram('Sections:\nIdx Name Size VMA LMA') is None
     assert parse_avr_static_sram('  0 .data WRONG 00800200 0 0') is None
+
+
+def test_avr_pc_is_word_address_but_nm_symbol_is_byte_address():
+    symbols = parse_avr_text_symbols('00000100 t fw::a()\n00000120 T fw::b()\n'
+                                     '00000130 d ignored\n')
+    assert len(symbols) == 2
+    assert resolve_pc_symbol(0x91, symbols) == {
+        'name': 'fw::b()', 'symbol_address_byte': 0x120,
+        'pc_address_byte': 0x122, 'offset_byte': 2,
+        'scope': 'nearest preceding symbol; not a call stack or exact source line'}
+    assert resolve_pc_symbol(0x01, symbols) is None
 
 
 def test_unsupported_ir_does_not_create_a_candidate(tmp_path):

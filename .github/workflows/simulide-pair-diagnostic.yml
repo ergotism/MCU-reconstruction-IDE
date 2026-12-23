@@ -67,6 +67,30 @@ jobs:
           repository: ${{ github.repository }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: ${{ runner.temp }}/candidate
+      - name: Build an exact candidate symbol map for stack diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 720s python tools/profile_avr_reconstruction.py \
+            --firmware "$RUNNER_TEMP/reference/convey15.hex" \
+            --mcu atmega2560 --f-cpu 16000000 \
+            --output "$RUNNER_TEMP/stack-map" || true
+          python - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          diag = root / 'stack-map/diagnostic.json'
+          symbols = root / 'stack-map/candidate_symbols.json'
+          candidate = root / 'candidate/candidate.hex'
+          if not diag.is_file() or not symbols.is_file():
+              print('::notice title=Stack map unavailable::Reconstruction did not emit an ELF symbol map.')
+          else:
+              summary = json.loads(diag.read_text())
+              image = json.loads(symbols.read_text())
+              matches = image['candidate_sha256'] == hashlib.sha256(candidate.read_bytes()).hexdigest()
+              print(f'::notice title=Stack map identity::same HEX={matches}, '
+                    f'status={summary["status"]}, symbols={summary.get("candidate_symbol_count")}')
+          PY
       - name: Compare two distinct images on a minimal UART jig
         env:
           QT_QPA_PLATFORM: offscreen
@@ -121,6 +145,9 @@ jobs:
           import json, os
           from pathlib import Path
           root = Path(os.environ['RUNNER_TEMP'])
+          symbol_path = root / 'stack-map/candidate_symbols.json'
+          symbol_map = json.loads(symbol_path.read_text()) if symbol_path.is_file() else None
+          from tools.profile_avr_reconstruction import resolve_pc_symbol
           for label in ('pair-result', 'pair-late'):
               path = root / label / 'comparison.json'
               if not path.is_file():
@@ -136,6 +163,7 @@ jobs:
                       for name in ('original', 'reconstructed'):
                           sp = comparison[f'physical_sp_{name}']
                           extra = (f', first-outside=0x{sp["first_outside_sp"]:04X}, '
+                                   f'pc-word=0x{sp["first_outside_pc_word"]:05X}, '
                                    f'at_ms={sp["first_outside_time_ps"] / 1e9:.3f}'
                                    if sp['outside_sram_count'] else '')
                           print(f'::notice title={label} {name} physical SP::'
@@ -143,6 +171,11 @@ jobs:
                                 f'last=0x{sp["last"]:04X}, min-at-ms={sp["min_time_ps"] / 1e9:.3f}, '
                                 f'RAM-end=0x{sp["ram_end"]:04X}, count={sp["count"]}, '
                                 f'outside={sp["outside_sram_count"]}{extra}')
+                          if (name == 'reconstructed' and sp['outside_sram_count'] and symbol_map and
+                                  symbol_map['candidate_sha256'] == report['candidate_sha256']):
+                              site = resolve_pc_symbol(sp['first_outside_pc_word'], symbol_map['symbols'])
+                              print(f'::notice title={label} stack PC candidate symbol::'
+                                    f'{site if site else "no preceding text symbol"}')
                   if 'serial_original_text' in comparison:
                       detail += '; ref UART=' + repr(comparison['serial_original_text'][:100])
                       detail += '; candidate UART=' + repr(comparison['serial_reconstructed_text'][:100])
@@ -615,6 +648,8 @@ jobs:
         with:
           name: simulide-two-hex-uart-diagnostic
           path: |
+            ${{ runner.temp }}/stack-map/diagnostic.json
+            ${{ runner.temp }}/stack-map/candidate_symbols.json
             ${{ runner.temp }}/pair-result/**
             ${{ runner.temp }}/pair-late/**
             ${{ runner.temp }}/ir-uart/diagnostic/diagnostic.json

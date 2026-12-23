@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import json
 import re
+import subprocess
 import sys
 import time
 from collections import Counter
@@ -23,6 +24,30 @@ from core.analysis.ir_cpp_emitter import emit_cpp
 from core.analysis.ir_program import build_ir_program
 from core.backends.avr_backend import AVRBackend
 from core.cpp_compiler import CppCompiler
+from core.toolchain_finder import find_tool
+
+
+def parse_avr_text_symbols(text: str) -> list[dict]:
+    """avr-nm text symbols use byte addresses; AVR PC snapshots use word addresses."""
+    result = []
+    for line in text.splitlines():
+        match = re.match(r"^([0-9a-fA-F]{4,8})\s+([tTwW])\s+(.+)$", line)
+        if match:
+            result.append({"address_byte": int(match.group(1), 16),
+                           "name": match.group(3)[:240]})
+    return result[:10000]
+
+
+def resolve_pc_symbol(pc_word: int, symbols: list[dict]) -> dict | None:
+    """Nearest preceding text symbol; only use with an exact candidate HEX match."""
+    address = pc_word * 2
+    entries = (item for item in symbols if item["address_byte"] <= address)
+    preceding = max(entries, key=lambda item: item["address_byte"], default=None)
+    if preceding is None:
+        return None
+    return {"name": preceding["name"], "symbol_address_byte": preceding["address_byte"],
+            "pc_address_byte": address, "offset_byte": address - preceding["address_byte"],
+            "scope": "nearest preceding symbol; not a call stack or exact source line"}
 
 
 def profile(firmware: Path, mcu: str, f_cpu: int, output: Path) -> dict:
@@ -77,7 +102,8 @@ def profile(firmware: Path, mcu: str, f_cpu: int, output: Path) -> dict:
             (output / "generated.cpp").write_text(result.code, encoding="utf-8")
             started = time.monotonic()
             built = CppCompiler().compile_cpp(result.code, output / "candidate.hex",
-                                              mcu_type=mcu, f_cpu=f_cpu)
+                                              mcu_type=mcu, f_cpu=f_cpu,
+                                              diagnostic_elf=output / "candidate.elf")
             report["stages_s"]["compile"] = round(time.monotonic() - started, 3)
             report["ram_static_used"] = built.get("ram_static_used")
             report["ram_size"] = built.get("ram_size")
@@ -85,6 +111,23 @@ def profile(firmware: Path, mcu: str, f_cpu: int, output: Path) -> dict:
             if built.get("success"):
                 report["status"] = "candidate_unverified"
                 report["candidate_sha256"] = hashlib.sha256((output / "candidate.hex").read_bytes()).hexdigest()
+                elf = output / "candidate.elf"
+                nm = find_tool("avr-nm")
+                if nm and elf.is_file():
+                    try:
+                        symbols = subprocess.run([str(nm), "-nC", "--defined-only", str(elf)],
+                                                 capture_output=True, text=True, timeout=30, check=True)
+                        entries = parse_avr_text_symbols(symbols.stdout)
+                        (output / "candidate_symbols.json").write_text(json.dumps({
+                            "candidate_sha256": report["candidate_sha256"],
+                            "elf_sha256": hashlib.sha256(elf.read_bytes()).hexdigest(),
+                            "address_units": "byte", "symbols": entries},
+                            ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                        report["candidate_symbol_count"] = len(entries)
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        report["symbol_error"] = f"{type(exc).__name__}: {exc}"[:300]
+                else:
+                    report["symbol_error"] = "avr-nm or linked ELF unavailable"
             else:
                 report["status"] = "compile_failed"
                 report["compiler_error"] = str(built.get("error", ""))[:4000]
