@@ -265,10 +265,10 @@ index c380e1a..cdbb89b 100644
          void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..3787823
+index 0000000..eab1052
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,236 @@
+@@ -0,0 +1,239 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -285,6 +285,7 @@ index 0000000..3787823
 +#include <QTemporaryDir>
 +#include <cmath>
 +#include <cstdio>
++#include <cstdlib>
 +#include <memory>
 +#include "circuit.h"
 +#include "circuitwidget.h"
@@ -306,7 +307,9 @@ index 0000000..3787823
 +    QJsonObject reply{{"protocol", protocol}, {"error", reason}};
 +    std::printf("%s\n", QJsonDocument(reply).toJson(QJsonDocument::Compact).constData());
 +    std::fflush(stdout);
-+    return 1;
++    // The SR2 GUI has teardown paths that assume an active Qt event loop. This
++    // one-shot protocol process must not run those destructors on an error.
++    std::_Exit(1);
 +}
 +Pin* pinById(const QString &id) {
 +    for (Component* comp : *Circuit::self()->compList())
@@ -412,12 +415,6 @@ index 0000000..3787823
 +    if (durationPs < 2) return fail("Duration below picosecond resolution");
 +
 +    MainWindow window;
-+    // In SR2 the QGraphicsScene base destructor runs after Circuit's pin map is
-+    // destroyed. Explicitly remove components while Circuit is still alive;
-+    // otherwise Pin::~Pin calls remPin() on an already-destroyed hash.
-+    struct CircuitCleanup {
-+        ~CircuitCleanup() { if (Circuit::self()) Circuit::self()->clearCircuit(); }
-+    } cleanup;
 +    CircuitWidget::self()->loadCirc(circuit);
 +    if (Circuit::self()->getFilePath() != circuit) return fail("Circuit did not load");
 +    auto* mcu = dynamic_cast<Mcu*>(Circuit::self()->getCompById(req.value("circ_id").toString()));
@@ -503,5 +500,11 @@ index 0000000..3787823
 +        {"simulation_time_s", duration}, {"vcd_path", output}, {"vcd_sha256", hashFile(output)}};
 +    std::printf("%s\n", QJsonDocument(reply).toJson(QJsonDocument::Compact).constData());
 +    std::fflush(stdout);
-+    return 0;
++    // SR2 destroys Circuit's pin registry before QGraphicsScene destroys Pin
++    // items when the GUI is closed without app.exec(). The dedicated runner
++    // does not enter that GUI event loop: release its isolated temp profile,
++    // then exit after flushing the authenticated VCD and JSON. No shared
++    // simulation state exists across runs; the OS reclaims the process.
++    profile.remove();
++    std::_Exit(0);
 +}
