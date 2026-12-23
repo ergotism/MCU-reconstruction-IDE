@@ -72,7 +72,7 @@ def validate_physical_sp(reply: dict, duration_s: float) -> dict:
     if (type(count) not in (int, float) or not math.isfinite(count) or
             int(count) != count or not 0 < count < 1e12):
         raise SimulIDEError("Неверное число отсчётов физического стека AVR.")
-    for key in ("first", "last", "min", "ram_end"):
+    for key in ("first", "last", "min", "ram_start", "ram_end"):
         value = samples.get(key)
         if type(value) is not int or not 0 <= value <= 65535:
             raise SimulIDEError(f"Неверный адрес физического стека AVR: {key}.")
@@ -80,9 +80,23 @@ def validate_physical_sp(reply: dict, duration_s: float) -> dict:
     if (type(at) not in (int, float) or not math.isfinite(at) or int(at) != at or
             not 0 <= at <= math.ceil(duration_s * 1e12)):
         raise SimulIDEError("Неверное время минимума физического стека AVR.")
-    if (samples["min"] > min(samples["first"], samples["last"]) or
-            max(samples["first"], samples["last"]) > samples["ram_end"]):
+    if samples["ram_start"] >= samples["ram_end"] or samples["min"] > min(samples["first"], samples["last"]):
         raise SimulIDEError("Отсчёты физического стека AVR противоречат границам SRAM.")
+    outside = samples.get("outside_sram_count")
+    if (type(outside) not in (int, float) or not math.isfinite(outside) or
+            int(outside) != outside or not 0 <= outside <= count):
+        raise SimulIDEError("Неверное число выходов SP за границы SRAM.")
+    first_outside = samples.get("first_outside_sp")
+    first_at = samples.get("first_outside_time_ps")
+    if outside:
+        if (type(first_outside) is not int or not 0 <= first_outside <= 65535 or
+                samples["ram_start"] <= first_outside <= samples["ram_end"] or
+                type(first_at) not in (int, float) or not math.isfinite(first_at) or
+                int(first_at) != first_at or not 0 <= first_at <= math.ceil(duration_s * 1e12)):
+            raise SimulIDEError("Неверная запись о выходе SP за границы SRAM.")
+    elif first_outside is not None or first_at is not None:
+        raise SimulIDEError("Выход SP за границы SRAM не подтверждён счётчиком.")
+    # An out-of-range SP is a finding, not a malformed runner response.
     return samples
 
 
@@ -344,6 +358,15 @@ class SimulIDEAutomation:
             result["physical_sp_note"] = ("Minimum SP sampled after each selected MCU instruction and "
                                           "interrupt; this is not a heap watermark, SRAM collision test, "
                                           "or guarantee against transient memory corruption.")
+            for name in ("original", "reconstructed"):
+                sp = result[f"physical_sp_{name}"]
+                if sp["outside_sram_count"]:
+                    result["mismatches"].append({"signal": "physical_sp", "field": "outside_sram",
+                                                 "firmware": name, "count": sp["outside_sram_count"],
+                                                 "first_sp": sp["first_outside_sp"],
+                                                 "first_time_ps": sp["first_outside_time_ps"]})
+                    result["mismatch_count"] += 1
+                    result["matched_observations"] = False
         result.update({"runner_protocol": PROTOCOL, "scenario": plan, "runs": runs,
                        "circuit_source_sha256": template_hash, "equivalence_proven": False,
                        "scope_note": "Runner attested to isolated runs, input events and simulated time; "

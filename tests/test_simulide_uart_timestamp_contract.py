@@ -9,7 +9,7 @@ from core.emulator.simulide_controller import SimulIDEError
 from integrations.simulide_sr2.uart_smoke import MCU, TERM, fixture
 
 
-def _runner(path: Path, *, omit_time=False):
+def _runner(path: Path, *, omit_time=False, invalid_sp=False):
     script = path / "runner"
     script.write_text('#!' + sys.executable + '\n' + '''
 import json, sys, pathlib, hashlib
@@ -17,7 +17,7 @@ p = 'mcu-ide-simulide-runner-v1'
 if sys.argv[1] == '--mcu-ide-capabilities':
     print(json.dumps(dict(protocol=p, mcus=['atmega2560'], fresh_instance=True,
          simulated_time=True, digital_inputs=True, vcd_capture=True,
-         serial_uart=True, serial_timestamps=True)))
+         serial_uart=True, serial_timestamps=True, physical_sp_samples=True)))
 else:
     req = json.loads(sys.stdin.readline())
     out = pathlib.Path(req['output_vcd'])
@@ -32,17 +32,25 @@ else:
                   vcd_path=str(out), vcd_sha256=hashlib.sha256(out.read_bytes()).hexdigest(),
                   applied_serial=req['scenario']['serial']['inputs'],
                   serial_terminal_id=req['scenario']['serial']['terminal_id'],
-                  serial_baudrate=req['scenario']['serial']['baudrate'], serial_tx_hex=tx.hex())
+                  serial_baudrate=req['scenario']['serial']['baudrate'], serial_tx_hex=tx.hex(),
+                  physical_sp_samples=dict(count=1000, first=0x21ff, last=0x21fe,
+                      min=0x21e0, min_time_ps=250_000_000_000, ram_start=0x200,
+                      ram_end=0x21ff, outside_sram_count=0,
+                      first_outside_sp=None, first_outside_time_ps=None))
+    if INVALID_SP and pathlib.Path(req['firmware']).name == 'candidate.hex':
+        result['physical_sp_samples'].update(min=0x100, outside_sram_count=2,
+            first_outside_sp=0xffff, first_outside_time_ps=62_000_000_000)
     if not OMIT_TIME:
         result['serial_tx_time_ps_le64_hex'] = b''.join(t.to_bytes(8, 'little') for t in times).hex()
     print(json.dumps(result))
-'''.replace('OMIT_TIME', 'True' if omit_time else 'False'))
+'''.replace('OMIT_TIME', 'True' if omit_time else 'False')
+   .replace('INVALID_SP', 'True' if invalid_sp else 'False'))
     script.chmod(0o755)
     return script
 
 
-@pytest.mark.parametrize('omit_time', [False, True])
-def test_runner_uart_times_attested_and_reported(tmp_path, omit_time):
+@pytest.mark.parametrize('omit_time,invalid_sp', [(False, False), (True, False), (False, True)])
+def test_runner_uart_times_attested_and_reported(tmp_path, omit_time, invalid_sp):
     tree = Path(__file__).resolve().parents[1] / '.cache/simulide-sr2'
     if not (tree / 'resources/data/arduino/Mega/Mega.sim1').is_file():
         pytest.skip('Pinned SR2 checkout required')
@@ -54,7 +62,7 @@ def test_runner_uart_times_attested_and_reported(tmp_path, omit_time):
     scenario = {'duration_s': 1.0, 'inputs': [], 'channels': {'dut.Ch1': 'dut.Ch1'},
                 'serial': {'terminal_id': TERM, 'baudrate': 115200, 'capture_from_s': .25,
                            'inputs': [{'time_s': .25, 'text': 'G5\n'}]}}
-    runner = _runner(tmp_path, omit_time=omit_time)
+    runner = _runner(tmp_path, omit_time=omit_time, invalid_sp=invalid_sp)
     if omit_time:
         with pytest.raises(SimulIDEError, match='метку времени'):
             SimulIDEAutomation(runner).verify(circuit, MCU, 'atmega2560', original,
@@ -65,6 +73,11 @@ def test_runner_uart_times_attested_and_reported(tmp_path, omit_time):
         assert report['serial_timestamps_available'] is True
         assert report['serial_original_time_ps'] == [300_000_000_000, 300_090_000_000]
         assert report['serial_reconstructed_time_ps'] == [300_000_000_000]
-        assert report['mismatches'][-1]['original_first_difference_time_ps'] == 300_090_000_000
-        assert report['mismatches'][-1]['reconstructed_first_difference_time_ps'] is None
+        uart_mismatch = next(m for m in report['mismatches'] if m['signal'] == 'UART')
+        assert uart_mismatch['original_first_difference_time_ps'] == 300_090_000_000
+        assert uart_mismatch['reconstructed_first_difference_time_ps'] is None
         assert report['serial_matched'] is False
+        assert report['physical_sp_reconstructed']['min'] == (0x100 if invalid_sp else 0x21e0)
+        if invalid_sp:
+            assert report['mismatches'][-1]['field'] == 'outside_sram'
+            assert report['mismatches'][-1]['first_sp'] == 0xffff

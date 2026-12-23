@@ -306,10 +306,10 @@ index c380e1a..cdbb89b 100644
          void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..64dcb05
+index 0000000..be21df7
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,358 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -558,14 +558,23 @@ index 0000000..64dcb05
 +    const auto ramSize = selected->ramSize();
 +    if (spl == 65535 || sph == 65535 || spl >= ramSize || sph >= ramSize || ramSize < 2)
 +        return fail("Selected AVR has no readable stack pointer or RAM bounds");
-+    quint64 spSamples = 0, minSpAtPs = 0;
-+    quint16 firstSp = 0, lastSp = 0, minSp = 0xFFFF;
++    quint64 spSamples = 0, minSpAtPs = 0, outsideCount = 0, firstOutsideAtPs = 0;
++    const quint16 sramStart = requestedMcu == "atmega2560" ? 0x200 : 0x100;
++    quint16 firstSp = 0, lastSp = 0, minSp = 0xFFFF, firstOutsideSp = 0;
 +    selected->setStepObserver([&](){
 +        const uint8_t* ram = selected->getRam();
 +        const quint16 sp = quint16(ram[spl]) | (quint16(ram[sph]) << 8);
 +        if (!spSamples) firstSp = sp;
 +        lastSp = sp;
 +        ++spSamples;
++        if (sp < sramStart || sp >= ramSize) {
++            if (!outsideCount) {
++                firstOutsideSp = sp;
++                const quint64 tick = sim->circTime();
++                firstOutsideAtPs = tick ? tick - 1 : 0;
++            }
++            ++outsideCount;
++        }
 +        if (sp < minSp) {
 +            minSp = sp;
 +            const quint64 tick = sim->circTime();
@@ -637,7 +646,10 @@ index 0000000..64dcb05
 +        {"simulation_time_s", duration}, {"vcd_path", output}, {"vcd_sha256", hashFile(output)},
 +        {"physical_sp_samples", QJsonObject{{"count", double(spSamples)},
 +            {"first", int(firstSp)}, {"last", int(lastSp)}, {"min", int(minSp)},
-+            {"min_time_ps", double(minSpAtPs)}, {"ram_end", int(ramSize - 1)},
++            {"min_time_ps", double(minSpAtPs)}, {"ram_start", int(sramStart)},
++            {"ram_end", int(ramSize - 1)}, {"outside_sram_count", double(outsideCount)},
++            {"first_outside_sp", outsideCount ? QJsonValue(int(firstOutsideSp)) : QJsonValue::Null},
++            {"first_outside_time_ps", outsideCount ? QJsonValue(double(firstOutsideAtPs)) : QJsonValue::Null},
 +            {"scope", "selected AVR post-instruction SP only; heap and memory writes not measured"}}}};
 +    if (hasUart) {
 +        reply.insert("applied_serial", appliedSerial);

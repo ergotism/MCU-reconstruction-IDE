@@ -135,10 +135,14 @@ jobs:
                   if 'physical_sp_original' in comparison:
                       for name in ('original', 'reconstructed'):
                           sp = comparison[f'physical_sp_{name}']
+                          extra = (f', first-outside=0x{sp["first_outside_sp"]:04X}, '
+                                   f'at_ms={sp["first_outside_time_ps"] / 1e9:.3f}'
+                                   if sp['outside_sram_count'] else '')
                           print(f'::notice title={label} {name} physical SP::'
                                 f'first=0x{sp["first"]:04X}, min=0x{sp["min"]:04X}, '
-                                f'last=0x{sp["last"]:04X}, at_ms={sp["min_time_ps"] / 1e9:.3f}, '
-                                f'RAM-end=0x{sp["ram_end"]:04X}, count={sp["count"]}')
+                                f'last=0x{sp["last"]:04X}, min-at-ms={sp["min_time_ps"] / 1e9:.3f}, '
+                                f'RAM-end=0x{sp["ram_end"]:04X}, count={sp["count"]}, '
+                                f'outside={sp["outside_sram_count"]}{extra}')
                   if 'serial_original_text' in comparison:
                       detail += '; ref UART=' + repr(comparison['serial_original_text'][:100])
                       detail += '; candidate UART=' + repr(comparison['serial_reconstructed_text'][:100])
