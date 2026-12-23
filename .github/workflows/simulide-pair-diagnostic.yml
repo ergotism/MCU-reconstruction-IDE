@@ -778,7 +778,9 @@ jobs:
                   parts.append(f'{side}: decoder={rx.get("decoded_count")}, CPU-reads='
                                f'{rx.get("read_count")}, FIFO-overruns={rx.get("overrun_count")}, '
                                f'first-overrun-ps={first_overrun}, decoded={decoded[:24]!r}, '
-                               f'reads={reads[:24]!r}, truncated={rx.get("truncated")}')
+                               f'reads={reads[:24]!r}, '
+                               f'last-event={events[-1] if events else None}, '
+                               f'truncated={rx.get("truncated")}')
               print(f'::notice title=RX stages {label} {mode}::' + '; '.join(parts)[:1400])
           paths = {'echo': 'ir-uart/compare', 'data': 'ir-data/compare',
                    'tx-irq': 'ir-irq/compare', 'rx-irq': 'ir-rx-irq/compare',
