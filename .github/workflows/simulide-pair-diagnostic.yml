@@ -167,8 +167,20 @@ jobs:
                       image = load_firmware_image(root / 'candidate/candidate.hex')
                       observed = comparison['runs'][1]['response']
                       words = observed.get('flash_size_words', 0)
+                      check = observed.get('flash_populated_byte_check') or {}
                       print('::notice title=Loaded candidate populated Flash bytes::'
-                            + str(observed.get('flash_populated_byte_check'))[:1100])
+                            + str(check)[:1100])
+                      loaded_prefix = bytes(item['loaded'] for item in check.get('first', [])
+                                            if item['address'] < 12)
+                      if len(loaded_prefix) >= 8:
+                          extent = min(max(image.byte_map) + 1, 524288)
+                          canonical = bytes(image.byte_map.get(i, 0xff) for i in range(extent))
+                          reference_bytes = load_firmware_image(root / 'reference/convey15.hex').byte_map
+                          ref_extent = min(max(reference_bytes) + 1, 524288)
+                          ref_data = bytes(reference_bytes.get(i, 0xff) for i in range(ref_extent))
+                          print('::notice title=Loaded prefix origin in inputs::'
+                                f'prefix={loaded_prefix.hex()}; candidate_offset={canonical.find(loaded_prefix)}; '
+                                f'reference_offset={ref_data.find(loaded_prefix)}')
                       print(f'::notice title=Runner flash span::words={words}; '
                             f'before={observed.get("flash_sha256_before_sim")}; '
                             f'after-start={observed.get("flash_sha256_after_start")}; '
