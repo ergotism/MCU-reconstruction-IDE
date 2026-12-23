@@ -48,6 +48,7 @@ def test_long_message_uses_scrollable_view_and_copy_button_stays_available():
     viewer = box.findChild(QTextBrowser, "copyableMessageTextBrowser")
     assert viewer is not None
     assert viewer.verticalScrollBar().maximum() > 0
+    assert not box.findChild(QLabel, "qt_msgbox_label").isVisible()
     copy_button = next(button for button in box.buttons() if "Copy" in button.text())
     copy_button.click()
     assert "Diagnostic line 119" in app.clipboard().text()
