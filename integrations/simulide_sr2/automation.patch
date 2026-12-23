@@ -226,6 +226,31 @@ index 284fcec..c3cec56 100644
  };
  
  #endif
+diff --git a/src/gui/memory/memdata.cpp b/src/gui/memory/memdata.cpp
+--- a/src/gui/memory/memdata.cpp
++++ b/src/gui/memory/memdata.cpp
+@@ -160,7 +160,7 @@
+ 
+         type = line.mid( 6, 2 ).toInt( &ok, 16 );
+         if     ( type == 1 ) return true; // Reached End Of File
+-        else if( type == 4 );             // Extended Linear Address
++        else if( type == 2 || type == 4 ); // Extended Segment / Linear Address
+         else if( type != 0 )
+         {
+             qDebug() <<"    Warning: Not supported Record type:"<<type<<"at line"<<QString::number(nLine);
+@@ -178,9 +178,9 @@
+                 data += (hiByte<<8);
+                 checksum += hiByte;
+             }
+-            if( type == 4 )
++            if( type == 2 || type == 4 )
+             {
+-                addrBase = (line.mid( 8, 4 ).toInt( &ok, 16 ))<<16;
++                addrBase = (line.mid( 8, 4 ).toInt( &ok, 16 )) << (type == 2 ? 4 : 16);
+-                qDebug() <<"    Extended Linear Address:"<< "0x"+QString::number( addrBase, 16 ).toUpper();
++                qDebug() <<"    Extended HEX address base:"<< "0x"+QString::number( addrBase, 16 ).toUpper();
+                 continue;
+             }
 diff --git a/src/main.cpp b/src/main.cpp
 index d7b8571..ee35201 100644
 --- a/src/main.cpp
@@ -309,7 +334,7 @@ new file mode 100644
 index 0000000..ef6e2a9
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,453 @@
+@@ -0,0 +1,454 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -372,8 +397,9 @@ index 0000000..ef6e2a9
 +        const uint32_t offset = (uint32_t(uint8_t(record[1])) << 8) | uint8_t(record[2]);
 +        const int type = uint8_t(record[3]);
 +        if (type == 1) break;
-+        if (type == 4 && size == 2) {
-+            base = ((uint32_t(uint8_t(record[4])) << 8) | uint8_t(record[5])) << 16;
++        if ((type == 2 || type == 4) && size == 2) {
++            base = ((uint32_t(uint8_t(record[4])) << 8) | uint8_t(record[5]))
++                   << (type == 2 ? 4 : 16);
 +            continue;
 +        }
 +        if (type != 0) continue;

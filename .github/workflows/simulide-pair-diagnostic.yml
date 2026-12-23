@@ -165,6 +165,11 @@ jobs:
                       from core.hex_utils import load_firmware_image
                       import hashlib
                       image = load_firmware_image(root / 'candidate/candidate.hex')
+                      from collections import Counter
+                      records = (line for line in (root / 'candidate/candidate.hex').read_text().splitlines()
+                                 if line.startswith(':') and len(line) >= 9)
+                      types = Counter(line[7:9] for line in records)
+                      print(f'::notice title=Candidate Intel HEX record types::{dict(types)}')
                       observed = comparison['runs'][1]['response']
                       words = observed.get('flash_size_words', 0)
                       check = observed.get('flash_populated_byte_check') or {}
