@@ -98,14 +98,40 @@ def validate_physical_sp(reply: dict, duration_s: float) -> dict:
             raise SimulIDEError("Неверная запись о выходе SP за границы SRAM.")
     elif first_outside is not None or first_pc is not None or first_at is not None:
         raise SimulIDEError("Выход SP за границы SRAM не подтверждён счётчиком.")
+    def check_sp_changes(changes: object, *, until: int) -> None:
+        if not isinstance(changes, list) or len(changes) > 32:
+            raise SimulIDEError("Неверная история изменений физического SP.")
+        previous_time = -1
+        for change in changes:
+            if not isinstance(change, dict) or set(change) != {"before", "after", "pc_word_after", "time_ps"}:
+                raise SimulIDEError("Неверная запись изменения физического SP.")
+            before, after, pc, when = (change[k] for k in ("before", "after", "pc_word_after", "time_ps"))
+            if (type(before) is not int or type(after) is not int or
+                    not 0 <= before <= 65535 or not 0 <= after <= 65535 or before == after or
+                    type(pc) is not int or not 0 <= pc < 131072 or
+                    type(when) not in (int, float) or not math.isfinite(when) or int(when) != when or
+                    not previous_time <= when <= until):
+                raise SimulIDEError("Неверные адреса или время изменения физического SP.")
+            previous_time = when
+
+    if "first_outside_sp_changes" in samples:
+        changes = samples["first_outside_sp_changes"]
+        check_sp_changes(changes, until=int(first_at) if outside else math.ceil(duration_s * 1e12))
+        if not outside and changes:
+            raise SimulIDEError("История выхода SP без события выхода за SRAM.")
+        if outside and changes and changes[-1]["after"] != first_outside:
+            raise SimulIDEError("Последнее изменение SP не соответствует выходу за SRAM.")
     checkpoints = samples.get("checkpoints")
     if not isinstance(checkpoints, list) or len(checkpoints) > 8:
         raise SimulIDEError("Неверные контрольные точки физического стека AVR.")
     previous_sp, previous_time = 65536, -1
     for item in checkpoints:
-        if not isinstance(item, dict) or set(item) != {"sp", "pc_word", "time_ps", "top_word_candidate"}:
+        keys = {"sp", "pc_word", "time_ps", "top_word_candidate"}
+        if not isinstance(item, dict) or set(item) not in (keys, keys | {"recent_sp_changes"}):
             raise SimulIDEError("Неверная контрольная точка физического стека AVR.")
         sp, pc, when = item["sp"], item["pc_word"], item["time_ps"]
+        if "recent_sp_changes" in item:
+            check_sp_changes(item["recent_sp_changes"], until=int(when) if type(when) in (int, float) and math.isfinite(when) else -1)
         raw_top = item["top_word_candidate"]
         if (raw_top is not None and (type(raw_top) is not int or not 0 <= raw_top <= 0xFFFFFF)):
             raise SimulIDEError("Неверное слово на вершине физического стека AVR.")

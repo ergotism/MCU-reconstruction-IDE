@@ -190,13 +190,28 @@ jobs:
                                                 f'{nearest["name"] if nearest else "unknown"}'
                                                 f' raw-top={raw_note}')
                               print(f'::notice title={label} stack depth symbols::' + '; '.join(depths)[:850])
+                              # These are observed post-instruction SP transitions, not unwound frames.
+                              for point in sp['checkpoints'][:4]:
+                                  changes = point.get('recent_sp_changes', [])
+                                  sites = []
+                                  for change in changes[-12:]:
+                                      sym = resolve_pc_symbol(change['pc_word_after'], symbol_map['symbols'])
+                                      sites.append(f'{change["before"]:04X}>{change["after"]:04X}@'
+                                                   f'{change["pc_word_after"]:05X}:'
+                                                   f'{sym["name"] if sym else "?"}')
+                                  print(f'::notice title={label} SP changes at 0x{point["sp"]:04X}::'
+                                        + ', '.join(sites)[:850])
                               static_end = json.loads((root / 'stack-map/diagnostic.json').read_text()).get(
                                   'ram_static_end_exclusive')
                               if static_end is not None:
                                   crossings = [p for p in sp['checkpoints'] if p['sp'] < static_end]
+                                  first_crossing = crossings[0] if crossings else None
+                                  crossing_note = (f'SP=0x{first_crossing["sp"]:04X}, '
+                                                   f'time_ms={first_crossing["time_ps"] / 1e9:.3f}'
+                                                   if first_crossing else 'none in observed milestones')
                                   print(f'::notice title={label} static SRAM overlap probe::'
                                         f'end_exclusive=0x{static_end:04X}; first milestone below end='
-                                        f'{crossings[0] if crossings else "none in observed milestones"}')
+                                        f'{crossing_note}')
                               if label == 'pair-result':
                                   import re, subprocess
                                   elf = root / 'stack-map/candidate.elf'

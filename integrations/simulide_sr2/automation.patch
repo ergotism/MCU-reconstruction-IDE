@@ -309,7 +309,7 @@ new file mode 100644
 index 0000000..ef6e2a9
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,380 @@
+@@ -0,0 +1,393 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -564,11 +564,21 @@ index 0000000..ef6e2a9
 +    quint16 firstSp = 0, lastSp = 0, minSp = 0xFFFF, firstOutsideSp = 0;
 +    quint32 firstOutsidePcWord = 0;
 +    QJsonArray stackCheckpoints;
++    QJsonArray recentSpChanges, firstOutsideSpChanges;
 +    const quint32 stackStep = qMax(quint32(1), (ramSize - sramStart) / 8);
 +    selected->setStepObserver([&](){
 +        const uint8_t* ram = selected->getRam();
 +        const quint16 sp = quint16(ram[spl]) | (quint16(ram[sph]) << 8);
 +        if (!spSamples) firstSp = sp;
++        // Bounded history of *observed* physical SP changes. PC is the
++        // post-instruction PC (the next instruction), not a call-stack frame.
++        if (spSamples && sp != lastSp) {
++            const quint64 tick = sim->circTime();
++            recentSpChanges.append(QJsonObject{{"before", int(lastSp)}, {"after", int(sp)},
++                {"pc_word_after", int(mcu->cpu()->getPC())},
++                {"time_ps", double(tick ? tick - 1 : 0)}});
++            if (recentSpChanges.size() > 32) recentSpChanges.removeAt(0);
++        }
 +        lastSp = sp;
 +        ++spSamples;
 +        if (sp < sramStart || sp >= ramSize) {
@@ -577,6 +587,7 @@ index 0000000..ef6e2a9
 +                firstOutsidePcWord = mcu->cpu()->getPC();
 +                const quint64 tick = sim->circTime();
 +                firstOutsideAtPs = tick ? tick - 1 : 0;
++                firstOutsideSpChanges = recentSpChanges;
 +            }
 +            ++outsideCount;
 +        }
@@ -588,7 +599,8 @@ index 0000000..ef6e2a9
 +            while (stackCheckpoints.size() < 8 &&
 +                   sp <= ramSize - 1 - stackStep * (stackCheckpoints.size() + 1)) {
 +                QJsonObject point{{"sp", int(sp)},
-+                    {"pc_word", int(mcu->cpu()->getPC())}, {"time_ps", double(minSpAtPs)}};
++                    {"pc_word", int(mcu->cpu()->getPC())}, {"time_ps", double(minSpAtPs)},
++                    {"recent_sp_changes", recentSpChanges}};
 +                // AVR Mega has a 3-byte return address. Only when stopped at
 +                // a CALL target can these raw stack bytes be a return PC;
 +                // otherwise this is just uninterpreted data, never proof.
@@ -667,12 +679,13 @@ index 0000000..ef6e2a9
 +        {"physical_sp_samples", QJsonObject{{"count", double(spSamples)},
 +            {"first", int(firstSp)}, {"last", int(lastSp)}, {"min", int(minSp)},
 +            {"min_time_ps", double(minSpAtPs)}, {"checkpoints", stackCheckpoints},
++            {"first_outside_sp_changes", firstOutsideSpChanges},
 +            {"ram_start", int(sramStart)},
 +            {"ram_end", int(ramSize - 1)}, {"outside_sram_count", double(outsideCount)},
 +            {"first_outside_sp", outsideCount ? QJsonValue(int(firstOutsideSp)) : QJsonValue::Null},
 +            {"first_outside_pc_word", outsideCount ? QJsonValue(int(firstOutsidePcWord)) : QJsonValue::Null},
 +            {"first_outside_time_ps", outsideCount ? QJsonValue(double(firstOutsideAtPs)) : QJsonValue::Null},
-+            {"scope", "selected AVR post-instruction SP only; heap and memory writes not measured"}}}};
++            {"scope", "selected AVR post-instruction SP and bounded SP-change history; PC is next instruction, not a call stack; heap and memory writes not measured"}}}};
 +    if (hasUart) {
 +        reply.insert("applied_serial", appliedSerial);
 +        reply.insert("serial_terminal_id", uart.value("terminal_id"));
