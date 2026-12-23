@@ -47,7 +47,11 @@ jobs:
           timeout 720s python tools/profile_avr_reconstruction.py \
             --firmware "$RUNNER_TEMP/reference/convey15.hex" \
             --mcu atmega2560 --f-cpu 16000000 \
-            --output "$RUNNER_TEMP/reconstruction-diagnostic"
+            --output "$RUNNER_TEMP/reconstruction-diagnostic" || diagnostic_exit=$?
+          if ! test -f "$RUNNER_TEMP/reconstruction-diagnostic/diagnostic.json"; then
+            echo "::error title=Diagnostic did not finish::Exit code ${diagnostic_exit:-0}; no report (timeout or crash)."
+            exit 1
+          fi
           python - <<'PY'
           import json, os
           from pathlib import Path
@@ -57,6 +61,9 @@ jobs:
               print('::notice title=Reconstruction not yet available::IR/C++ blocked; see diagnostic.json for reasons. No equivalence test was run.')
           elif report['status'] == 'candidate_unverified':
               print('::notice title=Unverified candidate::Compiled candidate is not equivalent until real two-HEX I/O verification passes.')
+          elif report['status'] == 'analysis_error':
+              print('::error title=AVR reconstruction diagnostic::' + report['error'][:900].replace('\\n', ' '))
+              raise SystemExit('Diagnostic failed; see bounded JSON artifact')
           elif report['status'] != 'compile_failed':
               raise SystemExit('Diagnostic did not complete successfully')
           PY
