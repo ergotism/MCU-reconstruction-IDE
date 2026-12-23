@@ -29,7 +29,7 @@ TRANSLATIONS = {
         "btn_reasm_verify": "Пересобрать ASM",
         "btn_ai_reconstruct": "Запустить AI-реконструкцию",
         "btn_compile_cpp": "Скомпилировать C++",
-        "btn_verify_io": "Верификация Вход/Выход",
+        "btn_verify_io": "I/O (внешний simavr, диагностика)",
         "btn_settings": "Настройки",
 
         "tab_asm": "ASM (GNU)",
@@ -159,7 +159,7 @@ TRANSLATIONS = {
         "btn_reasm_verify": "Reassemble ASM",
         "btn_ai_reconstruct": "Run AI Reconstruction",
         "btn_compile_cpp": "Compile C++",
-        "btn_verify_io": "Run I/O Verification",
+        "btn_verify_io": "I/O (external simavr, diagnostics)",
         "btn_settings": "Settings",
 
         "tab_asm": "ASM (GNU)",

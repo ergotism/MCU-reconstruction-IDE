@@ -10,6 +10,7 @@ __pycache__/
 *$py.class
 *.egg-info/
 .venv/
+.cache/
 venv/
 env/
 build/

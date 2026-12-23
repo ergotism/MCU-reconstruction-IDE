@@ -33,7 +33,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "custom_toolchain_dir": "",
     "custom_avrdude_path": "",
     "custom_simavr_path": "",
-    "custom_picsimlab_path": "",
+    "custom_simulide_path": "",
+    "simulide_automation_runner": "",  # отдельная управляемая сборка; НЕ обычный simulide.exe
+    "simulide_circuit_path": "",
     "custom_arm_toolchain_dir": "",
     "custom_rizin_path": "",
     "custom_ghidra_dir": "",
