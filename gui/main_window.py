@@ -2031,8 +2031,10 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
         if edit or not scenario_path.is_file():
             text, ok = QInputDialog.getMultiLineText(
                 self, "Сценарий автоматического I/O-теста",
-                "Для SR2-адаптера: вход — подключённый Voltage Source -outPin; "
-                "каналы — точные pinid подключённых выводов (другие сборки могут поддерживать иные сигналы):",
+                "Для SR2: вход — подключённый Voltage Source -outPin; каналы — точные pinid. "
+                "Для UART0 добавьте в схему SerialTerm и поле serial: terminal_id, baudrate, "
+                "inputs [{time_s, text}], capture_from_s, required_outputs. "
+                "UART подключается к MCU RX/TX, а не к физическому COM-порту:",
                 json.dumps(example, ensure_ascii=False, indent=2))
             if not ok:
                 return

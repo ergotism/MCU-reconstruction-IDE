@@ -1,0 +1,90 @@
+# Stress the general AVR reconstruction pipeline with a large reference firmware.
+# A green job means diagnostic completion, NOT firmware equivalence.
+name: AVR reconstruction diagnostic (convey15 workload)
+
+on:
+  push:
+    branches:
+      - arena/7996ce83-mcu-reconstruction-ide
+    paths:
+      - '.github/workflows/avr-reconstruction-diagnostic.yml'
+      - 'tools/profile_avr_reconstruction.py'
+      - 'core/analysis/**'
+      - 'core/backends/avr_backend.py'
+      - 'core/cpp_compiler.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  mega-diagnostic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install AVR tools and Python dependencies
+        run: |
+          timeout 180s sudo apt-get update
+          timeout 180s sudo apt-get install -y --no-install-recommends gcc-avr binutils-avr avr-libc
+          python -m pip install -r requirements.txt
+      - name: Fetch experimental reference HEX
+        uses: actions/download-artifact@v4
+        with:
+          name: convey15-mega2560-reference-experimental
+          run-id: 51313623532
+          repository: ${{ github.repository }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}/reference
+      - name: Diagnose reconstruction, without claiming equivalence
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/reference"
+          sha256sum -c SHA256SUMS.txt
+          cd "$GITHUB_WORKSPACE"
+          timeout 720s python tools/profile_avr_reconstruction.py \
+            --firmware "$RUNNER_TEMP/reference/convey15.hex" \
+            --mcu atmega2560 --f-cpu 16000000 \
+            --output "$RUNNER_TEMP/reconstruction-diagnostic" || diagnostic_exit=$?
+          if ! test -f "$RUNNER_TEMP/reconstruction-diagnostic/diagnostic.json"; then
+            echo "::error title=Diagnostic did not finish::Exit code ${diagnostic_exit:-0}; no report (timeout or crash)."
+            exit 1
+          fi
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          report = json.loads((Path(os.environ['RUNNER_TEMP']) / 'reconstruction-diagnostic/diagnostic.json').read_text())
+          print('Reconstruction diagnostic status:', report['status'])
+          if report['status'] == 'blocked':
+              reasons = ', '.join(f'{count}x {reason}' for reason, count in report['unsupported_reasons'].items())
+              problems = '; '.join(report['emitter_problems'][:3])
+              examples = '; '.join(item['address'] + ' [' + ','.join(
+                  r['address'] + ':' + r['mnemonic'] + '(' + str(r['operands']) + ')' for r in item['nearby']) + ']'
+                  for item in report['unsupported_examples'][:4])
+              detail = (f"{report['reachable_instructions']} insns; {report['function_count']} functions; "
+                        f"{report['unsupported_count']} unsupported at {examples}; {reasons}; {problems}")[:900]
+              print('::notice title=Reconstruction blocked::' + detail.replace('\\n', ' '))
+              print('No equivalence test was run.')
+          elif report['status'] == 'candidate_unverified':
+              used = report.get('ram_static_used')
+              total = report.get('ram_size')
+              print(f"::notice title=Unverified candidate RAM::Static SRAM={used}/{total}; "
+                    f"virtual buffers={report.get('virtual_sram')}; "
+                    'runtime stack and heap are NOT measured. Firmware equivalence is not established.')
+          elif report['status'] == 'analysis_error':
+              print('::error title=AVR reconstruction diagnostic::' + report['error'][:900].replace('\\n', ' '))
+              raise SystemExit('Diagnostic failed; see bounded JSON artifact')
+          elif report['status'] != 'compile_failed':
+              raise SystemExit('Diagnostic did not complete successfully')
+          PY
+      - name: Publish bounded diagnostics and candidate only if built
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: avr-reconstruction-diagnostic-experimental
+          path: |
+            ${{ runner.temp }}/reconstruction-diagnostic/diagnostic.json
+            ${{ runner.temp }}/reconstruction-diagnostic/candidate.hex
+          if-no-files-found: ignore

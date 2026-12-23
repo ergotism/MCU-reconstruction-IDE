@@ -26,18 +26,110 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def require_uart_transcript(received: bytes, fragments: list[str]) -> None:
+    """Each expected fragment must occupy its own ordered span of the TX stream.
+
+    Ordered fragments alone cannot establish which RX event caused a response.
+    Even with byte timestamps, temporal order is not proof of causality.
+    """
+    offset = 0
+    for index, required in enumerate(fragments, start=1):
+        needle = required.encode("ascii")
+        found = received.find(needle, offset)
+        if found < 0:
+            raise SimulIDEError(
+                f"UART-ответ не содержит ожидаемый фрагмент #{index} "
+                f"в заданном порядке: {required!r}")
+        offset = found + len(needle)
+
+
+def decode_uart_times(reply: dict, byte_count: int, duration_s: float,
+                      capture_from_s: float) -> list[int]:
+    """Validate one simulated picosecond timestamp per TX byte (LE uint64 hex)."""
+    raw = reply.get("serial_tx_time_ps_le64_hex")
+    if not isinstance(raw, str) or len(raw) != 16 * byte_count:
+        raise SimulIDEError("Runner не подтвердил метку времени каждого UART-байта.")
+    try:
+        packed = bytes.fromhex(raw)
+    except ValueError as exc:
+        raise SimulIDEError("Runner вернул неверные метки времени UART.") from exc
+    if len(packed) != 8 * byte_count:
+        raise SimulIDEError("Runner вернул неполные метки времени UART.")
+    times = [int.from_bytes(packed[i:i+8], "little") for i in range(0, len(packed), 8)]
+    lower = math.ceil(capture_from_s * 1e12) - 1  # solver tick may round by 1 ps
+    upper = math.ceil(duration_s * 1e12)
+    if any(t < lower or t > upper or (i and t < times[i-1]) for i, t in enumerate(times)):
+        raise SimulIDEError("Метки UART не упорядочены или выходят за время захвата.")
+    return times
+
+
+def validate_physical_sp(reply: dict, duration_s: float) -> dict:
+    """Check a runner's per-instruction AVR SP summary, not heap or collision."""
+    samples = reply.get("physical_sp_samples")
+    if not isinstance(samples, dict):
+        raise SimulIDEError("Runner не подтвердил измерение физического стека AVR.")
+    count = samples.get("count")
+    if (type(count) not in (int, float) or not math.isfinite(count) or
+            int(count) != count or not 0 < count < 1e12):
+        raise SimulIDEError("Неверное число отсчётов физического стека AVR.")
+    for key in ("first", "last", "min", "ram_start", "ram_end"):
+        value = samples.get(key)
+        if type(value) is not int or not 0 <= value <= 65535:
+            raise SimulIDEError(f"Неверный адрес физического стека AVR: {key}.")
+    at = samples.get("min_time_ps")
+    if (type(at) not in (int, float) or not math.isfinite(at) or int(at) != at or
+            not 0 <= at <= math.ceil(duration_s * 1e12)):
+        raise SimulIDEError("Неверное время минимума физического стека AVR.")
+    if samples["ram_start"] >= samples["ram_end"] or samples["min"] > min(samples["first"], samples["last"]):
+        raise SimulIDEError("Отсчёты физического стека AVR противоречат границам SRAM.")
+    outside = samples.get("outside_sram_count")
+    if (type(outside) not in (int, float) or not math.isfinite(outside) or
+            int(outside) != outside or not 0 <= outside <= count):
+        raise SimulIDEError("Неверное число выходов SP за границы SRAM.")
+    first_outside = samples.get("first_outside_sp")
+    first_pc = samples.get("first_outside_pc_word")
+    first_at = samples.get("first_outside_time_ps")
+    if outside:
+        if (type(first_outside) is not int or not 0 <= first_outside <= 65535 or
+                samples["ram_start"] <= first_outside <= samples["ram_end"] or
+                type(first_pc) is not int or not 0 <= first_pc < 131072 or
+                type(first_at) not in (int, float) or not math.isfinite(first_at) or
+                int(first_at) != first_at or not 0 <= first_at <= math.ceil(duration_s * 1e12)):
+            raise SimulIDEError("Неверная запись о выходе SP за границы SRAM.")
+    elif first_outside is not None or first_pc is not None or first_at is not None:
+        raise SimulIDEError("Выход SP за границы SRAM не подтверждён счётчиком.")
+    checkpoints = samples.get("checkpoints")
+    if not isinstance(checkpoints, list) or len(checkpoints) > 8:
+        raise SimulIDEError("Неверные контрольные точки физического стека AVR.")
+    previous_sp, previous_time = 65536, -1
+    for item in checkpoints:
+        if not isinstance(item, dict) or set(item) != {"sp", "pc_word", "time_ps", "top_word_candidate"}:
+            raise SimulIDEError("Неверная контрольная точка физического стека AVR.")
+        sp, pc, when = item["sp"], item["pc_word"], item["time_ps"]
+        raw_top = item["top_word_candidate"]
+        if (raw_top is not None and (type(raw_top) is not int or not 0 <= raw_top <= 0xFFFFFF)):
+            raise SimulIDEError("Неверное слово на вершине физического стека AVR.")
+        if (type(sp) is not int or not 0 <= sp <= previous_sp or
+                type(pc) is not int or not 0 <= pc < 131072 or
+                type(when) not in (int, float) or not math.isfinite(when) or
+                int(when) != when or not previous_time <= when <= math.ceil(duration_s * 1e12)):
+            raise SimulIDEError("Неверная глубина, PC или время контрольной точки стека AVR.")
+        previous_sp, previous_time = sp, when
+    # An out-of-range SP is a finding, not a malformed runner response.
+    return samples
+
+
 def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
     """Use explicit circuit endpoint IDs; never infer stimuli from a HEX."""
     if not isinstance(scenario, dict):
         raise SimulIDEError("Сценарий должен быть JSON-объектом.")
-    # A silently ignored UART/G-code field could produce a false PASS for a
-    # firmware whose command parser was never exercised. Reject extensions
-    # until both the runner and the comparison report attest to their use.
-    unsupported = set(scenario) - {"duration_s", "tolerance_s", "inputs", "channels"}
+    # Unknown fields must fail closed: silently ignoring a requested stimulus
+    # could report a false PASS for an untested command parser.
+    unsupported = set(scenario) - {"duration_s", "tolerance_s", "inputs", "channels", "serial"}
     if unsupported:
         raise SimulIDEError("Сценарий содержит неподдерживаемые поля: "
                             + ", ".join(sorted(map(str, unsupported)))
-                            + ". UART/строки пока не подаются в симулятор.")
+                            + ". Неподтверждённые воздействия запрещены.")
     try:
         duration = float(scenario["duration_s"])
         tolerance = float(scenario.get("tolerance_s", 0.01))
@@ -73,7 +165,68 @@ def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
         inputs.append({"time_s": time_s, "pinid": item["pinid"], "value": item["value"]})
     if circ_id not in {m["CircId"] for m in inventory["mcus"]}:
         raise SimulIDEError("Выбранный MCU отсутствует в схеме.")
-    return {"duration_s": duration, "tolerance_s": tolerance, "inputs": inputs, "channels": channels}
+    plan = {"duration_s": duration, "tolerance_s": tolerance, "inputs": inputs, "channels": channels}
+    if "serial" in scenario:
+        serial = scenario["serial"]
+        if not isinstance(serial, dict) or set(serial) - {"terminal_id", "baudrate", "inputs", "capture_from_s", "required_outputs"}:
+            raise SimulIDEError("serial: неизвестные поля или неверный формат.")
+        terminal_id = serial.get("terminal_id")
+        terminal = next((c for c in inventory["components"] if c["id"] == terminal_id), None)
+        if not terminal or terminal["type"] != "SerialTerm":
+            raise SimulIDEError("serial.terminal_id должен указывать на SerialTerm в схеме.")
+        baud = serial.get("baudrate")
+        if type(baud) is not int or not 300 <= baud <= 1000000:
+            raise SimulIDEError("serial.baudrate должен быть целым в диапазоне 300..1000000.")
+        # SimulIDE serialises IntProp with units, e.g. "115200 _Bauds".
+        if str(terminal["properties"].get("Baudrate", "")).split(" ", 1)[0] != str(baud):
+            raise SimulIDEError("Baudrate терминала в схеме и сценарии не совпадают.")
+        # Terminal TX is MCU RX; terminal RX is MCU TX. Never attach the
+        # virtual terminal to an unrelated circuit silently.
+        rx, tx = ({"mega2560": ("PORTE0", "PORTE1"),
+                   "mega328": ("PORTD0", "PORTD1")}.get(
+                           next((m["id"] or m["CircId"].rsplit("-", 1)[0]
+                                 for m in inventory["mcus"] if m["CircId"] == circ_id), ""), (None, None)))
+        if rx is None:
+            raise SimulIDEError("serial: MCU не поддерживается текущим UART runner.")
+        for terminal_pin, mcu_pin in (("pin0", rx), ("pin1", tx)):
+            if not any({f"{terminal_id}-{terminal_pin}", f"{circ_id}-{mcu_pin}"} <= set(net["pins"])
+                       for net in inventory["nets"]):
+                raise SimulIDEError(f"serial: {terminal_pin} не соединён с {mcu_pin} выбранного MCU.")
+        try:
+            capture_from = float(serial.get("capture_from_s", 0))
+        except (TypeError, ValueError) as exc:
+            raise SimulIDEError("serial.capture_from_s должен быть числом.") from exc
+        if not math.isfinite(capture_from) or not 0 <= capture_from < duration:
+            raise SimulIDEError("serial.capture_from_s вне времени симуляции.")
+        events = serial.get("inputs")
+        if not isinstance(events, list) or not 1 <= len(events) <= 100:
+            raise SimulIDEError("serial.inputs: требуется 1..100 строк.")
+        cleaned, last_time, total_bytes = [], -1.0, 0
+        for event in events:
+            if not isinstance(event, dict) or set(event) != {"time_s", "text"}:
+                raise SimulIDEError("serial.inputs: нужны time_s и text.")
+            try:
+                when = float(event["time_s"])
+            except (TypeError, ValueError) as exc:
+                raise SimulIDEError("serial.inputs: неверное время.") from exc
+            text = event["text"]
+            if (not math.isfinite(when) or not capture_from <= when < duration or when < last_time or
+                    not isinstance(text, str) or not text or len(text) > 256 or
+                    any(ord(ch) > 126 or (ord(ch) < 32 and ch not in "\r\n") for ch in text)):
+                raise SimulIDEError("serial.inputs: нужны упорядоченные ASCII-строки в пределах длительности.")
+            total_bytes += len(text)
+            last_time = when
+            cleaned.append({"time_s": when, "text": text})
+        if total_bytes > 4096:
+            raise SimulIDEError("serial.inputs: не более 4096 байт за прогон.")
+        required = serial.get("required_outputs", [])
+        if (not isinstance(required, list) or len(required) > 100 or
+                any(not isinstance(x, str) or not x or len(x) > 256 or not x.isascii() for x in required)):
+            raise SimulIDEError("serial.required_outputs: список непустых ASCII-фрагментов.")
+        plan["serial"] = {"terminal_id": terminal_id, "baudrate": baud,
+                          "capture_from_s": capture_from, "inputs": cleaned,
+                          "required_outputs": required}
+    return plan
 
 
 class SimulIDEAutomation:
@@ -124,6 +277,8 @@ class SimulIDEAutomation:
         caps = self.capabilities()  # fail before preparing circuits or claiming results
         if mcu.lower() not in [str(x).lower() for x in caps.get("mcus", [])]:
             raise SimulIDEError(f"Runner не заявил поддержку MCU {mcu}.")
+        if "serial" in scenario and caps.get("serial_uart") is not True:
+            raise SimulIDEError("Runner не подтвердил UART-подачу и захват байтов.")
         source = Path(circuit).resolve()
         inventory = inspect_circuit(source)
         plan = validate_scenario(scenario, inventory, circ_id)
@@ -131,6 +286,7 @@ class SimulIDEAutomation:
         root = Path(output_dir) / uuid.uuid4().hex[:12]
         suffix = source.suffix.lower()
         runs = []
+        uart_times: list[list[int]] = []
         for label, firmware in (("original", original), ("reconstructed", reconstructed)):
             if _sha256(source) != template_hash:
                 raise SimulIDEError("Исходная схема изменилась между запусками.")
@@ -153,6 +309,29 @@ class SimulIDEAutomation:
             if (reply.get("vcd_path") != str(capture) or not capture.is_file() or
                     capture.stat().st_size > 8 * 1024 * 1024 or reply.get("vcd_sha256") != _sha256(capture)):
                 raise SimulIDEError("Runner не записал подтверждённый VCD в каталог текущего запуска.")
+            if caps.get("physical_sp_samples") is True:
+                validate_physical_sp(reply, plan["duration_s"])
+            elif "physical_sp_samples" in reply:
+                raise SimulIDEError("Runner вернул отсчёты стека без заявленной возможности.")
+            if "serial" in plan:
+                uart = plan["serial"]
+                if (reply.get("applied_serial") != uart["inputs"] or
+                        reply.get("serial_terminal_id") != uart["terminal_id"] or
+                        reply.get("serial_baudrate") != uart["baudrate"] or
+                        not isinstance(reply.get("serial_tx_hex"), str)):
+                    raise SimulIDEError("Runner не подтвердил UART-входы и захват ответов.")
+                try:
+                    received = bytes.fromhex(reply["serial_tx_hex"])
+                except ValueError as exc:
+                    raise SimulIDEError("Runner вернул неверный UART HEX.") from exc
+                if not received or len(received) > 65536:
+                    raise SimulIDEError("UART-ответ отсутствует или превышен лимит.")
+                require_uart_transcript(received, uart["required_outputs"])
+                if caps.get("serial_timestamps") is True:
+                    uart_times.append(decode_uart_times(reply, len(received), plan["duration_s"],
+                                                        uart["capture_from_s"]))
+                elif "serial_tx_time_ps_le64_hex" in reply:
+                    raise SimulIDEError("Runner вернул UART-метки без заявленной возможности.")
             runs.append({"label": label, "prepared": prepared, "request": request, "response": reply})
         result = compare_vcd(runs[0]["request"]["output_vcd"], runs[1]["request"]["output_vcd"],
                              tolerance_s=plan["tolerance_s"], signal_map=plan["channels"])
@@ -162,6 +341,52 @@ class SimulIDEAutomation:
                 clock_error = max(1e-9, plan["duration_s"] * 1e-6)
                 if abs(signal["duration_s"] - plan["duration_s"]) > clock_error:
                     raise SimulIDEError("VCD не охватывает заявленное время симуляции; тест не подтверждён.")
+        if "serial" in plan:
+            left = bytes.fromhex(runs[0]["response"]["serial_tx_hex"])
+            right = bytes.fromhex(runs[1]["response"]["serial_tx_hex"])
+            result["serial_matched"] = left == right
+            result["serial_original_hex"] = left.hex()
+            result["serial_reconstructed_hex"] = right.hex()
+            result["serial_original_text"] = left.decode("ascii", errors="replace")
+            result["serial_reconstructed_text"] = right.decode("ascii", errors="replace")
+            result["serial_timestamps_available"] = len(uart_times) == 2
+            if uart_times:
+                result["serial_original_time_ps"] = uart_times[0]
+                result["serial_reconstructed_time_ps"] = uart_times[1]
+                # Per-byte timing is diagnostic, not an automatic timing PASS:
+                # no UART timing tolerance is specified by this scenario.
+                result["serial_timing_note"] = ("Decoded TX byte times in simulated ps; "
+                                                "temporal order alone does not prove RX causality.")
+            if left != right:
+                first_difference = next((i for i, (a, b) in enumerate(zip(left, right)) if a != b),
+                                        min(len(left), len(right)))
+                result["mismatches"].append({"signal": "UART", "field": "bytes",
+                                             "first_difference_byte": first_difference,
+                                             "original_length": len(left), "reconstructed_length": len(right),
+                                             "original_first_difference_time_ps":
+                                                 (uart_times[0][first_difference] if uart_times and first_difference < len(left) else None),
+                                             "reconstructed_first_difference_time_ps":
+                                                 (uart_times[1][first_difference] if uart_times and first_difference < len(right) else None),
+                                             "original_prefix_hex": left[:128].hex(),
+                                             "reconstructed_prefix_hex": right[:128].hex()})
+                result["mismatch_count"] += 1
+                result["matched_observations"] = False
+        if caps.get("physical_sp_samples") is True:
+            result["physical_sp_original"] = runs[0]["response"]["physical_sp_samples"]
+            result["physical_sp_reconstructed"] = runs[1]["response"]["physical_sp_samples"]
+            result["physical_sp_note"] = ("Minimum SP sampled after each selected MCU instruction and "
+                                          "interrupt; this is not a heap watermark, SRAM collision test, "
+                                          "or guarantee against transient memory corruption.")
+            for name in ("original", "reconstructed"):
+                sp = result[f"physical_sp_{name}"]
+                if sp["outside_sram_count"]:
+                    result["mismatches"].append({"signal": "physical_sp", "field": "outside_sram",
+                                                 "firmware": name, "count": sp["outside_sram_count"],
+                                                 "first_sp": sp["first_outside_sp"],
+                                                 "first_pc_word": sp["first_outside_pc_word"],
+                                                 "first_time_ps": sp["first_outside_time_ps"]})
+                    result["mismatch_count"] += 1
+                    result["matched_observations"] = False
         result.update({"runner_protocol": PROTOCOL, "scenario": plan, "runs": runs,
                        "circuit_source_sha256": template_hash, "equivalence_proven": False,
                        "scope_note": "Runner attested to isolated runs, input events and simulated time; "

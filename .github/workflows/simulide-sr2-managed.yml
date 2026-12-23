@@ -15,6 +15,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   linux-avr:
@@ -26,7 +27,7 @@ jobs:
         run: |
           timeout 180s sudo apt-get update
           timeout 240s sudo apt-get install -y --no-install-recommends \
-            build-essential gdb qtbase5-dev qt5-qmake qttools5-dev-tools \
+            build-essential gdb gcc-avr avr-libc binutils-avr qtbase5-dev qt5-qmake qttools5-dev-tools \
             libqt5svg5-dev libqt5serialport5-dev qtmultimedia5-dev libgl1-mesa-dev
       - name: Prepare SR2 source and patch
         shell: bash
@@ -100,12 +101,76 @@ jobs:
             fi
             exit 1
           fi
+      - name: Mega 2560 GPIO smoke (not convey15)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          if ! python integrations/simulide_sr2/mega_smoke.py \
+            --source-tree "$RUNNER_TEMP/simulide-sr2" \
+            --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+            --output "$RUNNER_TEMP/mega-smoke" > "$RUNNER_TEMP/mega-smoke.log" 2>&1; then
+            cat "$RUNNER_TEMP/mega-smoke.log"
+            echo "::error title=Mega GPIO smoke::$(tail -n 9 "$RUNNER_TEMP/mega-smoke.log" | tr '\n' ' ' | cut -c1-1300)"
+            exit 1
+          fi
+      - name: Mega UART0 echo smoke (not convey15)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/uart-hex"
+          for mode in 0 1; do
+            avr-gcc -mmcu=atmega2560 -std=gnu11 -Os -DF_CPU=16000000UL -DINVERT="$mode" \
+              integrations/simulide_sr2/uart_smoke.c -o "$RUNNER_TEMP/uart-hex/uart-$mode.elf"
+            avr-objcopy -O ihex -R .eeprom "$RUNNER_TEMP/uart-hex/uart-$mode.elf" \
+              "$RUNNER_TEMP/uart-hex/uart-$mode.hex"
+          done
+          if ! python integrations/simulide_sr2/uart_smoke.py \
+            --source-tree "$RUNNER_TEMP/simulide-sr2" \
+            --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+            --normal "$RUNNER_TEMP/uart-hex/uart-0.hex" \
+            --inverse "$RUNNER_TEMP/uart-hex/uart-1.hex" \
+            --output "$RUNNER_TEMP/uart-smoke" > "$RUNNER_TEMP/uart-smoke.log" 2>&1; then
+            cat "$RUNNER_TEMP/uart-smoke.log"
+            echo "::error title=Mega UART smoke::$(tail -n 10 "$RUNNER_TEMP/uart-smoke.log" | tr '\n' ' ' | cut -c1-1300)"
+            exit 1
+          fi
+      - name: Fetch pinned convey15 reference HEX from successful source-build job
+        uses: actions/download-artifact@v4
+        with:
+          name: convey15-mega2560-reference-experimental
+          run-id: 51313623532
+          repository: ${{ github.repository }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}/convey15-reference
+      - name: Exercise two convey15 UART commands on minimal Mega jig (same HEX twice)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          set -euo pipefail
+          echo '582b1f7b6bc0a127c8511026fe260550dbf19a8a2a87d306463b948677cde395  convey15.ino' | sha256sum -c -
+          cd "$RUNNER_TEMP/convey15-reference"
+          sha256sum -c SHA256SUMS.txt
+          cd "$GITHUB_WORKSPACE"
+          if ! python integrations/simulide_sr2/convey15_smoke.py \
+            --source-tree "$RUNNER_TEMP/simulide-sr2" \
+            --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+            --firmware "$RUNNER_TEMP/convey15-reference/convey15.hex" \
+            --output "$RUNNER_TEMP/convey15-smoke" > "$RUNNER_TEMP/convey15-smoke.log" 2>&1; then
+            cat "$RUNNER_TEMP/convey15-smoke.log"
+            echo "::error title=convey15 reference UART smoke::$(tail -n 10 "$RUNNER_TEMP/convey15-smoke.log" | tr '\n' ' ' | cut -c1-1300)"
+            exit 1
+          fi
       - name: Publish smoke reports (not firmware equivalence proof)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: sr2-avr-smoke-reports
-          path: ${{ runner.temp }}/avr-smoke/**
+          path: |
+            ${{ runner.temp }}/avr-smoke/**
+            ${{ runner.temp }}/mega-smoke/**
+            ${{ runner.temp }}/uart-smoke/**
+            ${{ runner.temp }}/convey15-smoke/**
           if-no-files-found: ignore
 
   windows-avr:
@@ -193,6 +258,56 @@ jobs:
             Write-Output "::error title=Windows AVR smoke::$tail"
             exit 1
           }
+      - name: Mega 2560 GPIO smoke on Windows (not convey15)
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          MANAGED_EXE: ${{ steps.build.outputs.runner }}
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          $env:Path = "$env:MSYS2_LOCATION\ucrt64\bin;$env:Path"
+          python integrations/simulide_sr2/mega_smoke.py `
+            --source-tree "$env:RUNNER_TEMP\simulide-sr2" `
+            --runner "$env:MANAGED_EXE" `
+            --output "$env:RUNNER_TEMP\mega-smoke-windows" 2>&1 | Tee-Object "$env:RUNNER_TEMP\mega-smoke-windows.log"
+          if ($LASTEXITCODE -ne 0) {
+            $tail = (Get-Content "$env:RUNNER_TEMP\mega-smoke-windows.log" -Tail 9) -join ' '
+            Write-Output "::error title=Windows Mega GPIO smoke::$tail"
+            exit 1
+          }
+      - name: Fetch pinned convey15 reference for Windows UART check
+        uses: actions/download-artifact@v4
+        with:
+          name: convey15-mega2560-reference-experimental
+          run-id: 51313623532
+          repository: ${{ github.repository }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}/convey15-reference
+      - name: Exercise convey15 UART commands on Windows (same HEX twice)
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          MANAGED_EXE: ${{ steps.build.outputs.runner }}
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          # Linux verifies the pinned source hash. Windows checkout may convert
+          # .ino line endings to CRLF, changing its byte hash without changing code.
+          $reference = "$env:RUNNER_TEMP\convey15-reference"
+          $expected = ((Get-Content "$reference\SHA256SUMS.txt" -Raw).Split(' ')[0]).ToLower()
+          if ((Get-FileHash "$reference\convey15.hex" -Algorithm SHA256).Hash.ToLower() -ne $expected) {
+            Write-Output '::error title=Reference HEX::Digest mismatch'
+            exit 1
+          }
+          $env:Path = "$env:MSYS2_LOCATION\ucrt64\bin;$env:Path"
+          python integrations/simulide_sr2/convey15_smoke.py `
+            --source-tree "$env:RUNNER_TEMP\simulide-sr2" `
+            --runner "$env:MANAGED_EXE" --firmware "$reference\convey15.hex" `
+            --output "$env:RUNNER_TEMP\convey15-smoke-windows" 2>&1 | Tee-Object "$env:RUNNER_TEMP\convey15-windows.log"
+          if ($LASTEXITCODE -ne 0) {
+            $tail = (Get-Content "$env:RUNNER_TEMP\convey15-windows.log" -Tail 10) -join ' '
+            Write-Output "::error title=Windows convey15 UART smoke::$tail"
+            exit 1
+          }
       - name: Assemble portable candidate with Qt runtime
         shell: msys2 {0}
         run: |
@@ -259,6 +374,8 @@ jobs:
           path: |
             ${{ runner.temp }}/avr-smoke-windows/**
             ${{ runner.temp }}/avr-smoke-portable/**
+            ${{ runner.temp }}/mega-smoke-windows/**
+            ${{ runner.temp }}/convey15-smoke-windows/**
           if-no-files-found: ignore
       - name: Publish managed Windows candidate only after portable smoke passes
         if: success()

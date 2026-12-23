@@ -1,0 +1,714 @@
+# Actual two-HEX experiment on the convey15 UART test jig. This is NOT a
+# full RAMPS/firmware equivalence check; never assert PASS on missing responses.
+name: Two-HEX SimulIDE UART diagnostic
+
+on:
+  push:
+    branches:
+      - arena/7996ce83-mcu-reconstruction-ide
+    paths:
+      - '.github/workflows/simulide-pair-diagnostic.yml'
+      - 'tools/compare_simulide_pair.py'
+      - 'core/emulator/simulide_*.py'
+      - 'integrations/simulide_sr2/automation.patch'
+      - 'integrations/simulide_sr2/uart_smoke.c'
+      - 'integrations/simulide_sr2/uart_data_smoke.c'
+      - 'integrations/simulide_sr2/uart_irq_smoke.c'
+      - 'integrations/simulide_sr2/uart_rx_irq_smoke.c'
+      - 'integrations/simulide_sr2/arduino_uart_smoke/**'
+      - 'integrations/simulide_sr2/arduino_poll_smoke/**'
+      - 'integrations/simulide_sr2/arduino_banner_smoke/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  linux-pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Qt5 build tools
+        run: |
+          timeout 600s sudo apt-get update
+          timeout 600s sudo apt-get install -y --no-install-recommends \
+            build-essential gcc-avr binutils-avr avr-libc qtbase5-dev qt5-qmake qttools5-dev-tools \
+            libqt5svg5-dev libqt5serialport5-dev qtmultimedia5-dev libgl1-mesa-dev
+          # IR reachability imports AnalysisDB (Pydantic), unlike the runner-only harness.
+          python -m pip install intelhex 'pydantic>=2'
+      - name: Build isolated managed SR2
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone https://github.com/EvonyMaster/SimulIDE-FreeBSD.git "$RUNNER_TEMP/simulide-sr2"
+          git -C "$RUNNER_TEMP/simulide-sr2" checkout --detach f0d26330790b783c2929a01c2f7b10c565af63b9
+          git -C "$RUNNER_TEMP/simulide-sr2" apply "$GITHUB_WORKSPACE/integrations/simulide_sr2/automation.patch"
+          cd "$RUNNER_TEMP/simulide-sr2"
+          mkdir build-managed
+          cd build-managed
+          qmake ../SimulIDE.pro > "$RUNNER_TEMP/qmake.log" 2>&1 || { tail -n 50 "$RUNNER_TEMP/qmake.log"; exit 1; }
+          make -j2 > "$RUNNER_TEMP/make.log" 2>&1 || { tail -n 70 "$RUNNER_TEMP/make.log"; exit 1; }
+          test -x executables/SimulIDE_1.1.0-SR2/simulide
+      - name: Fetch experimental reference HEX
+        uses: actions/download-artifact@v4
+        with:
+          name: convey15-mega2560-reference-experimental
+          run-id: 51313623532
+          repository: ${{ github.repository }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}/reference
+      - name: Fetch generated but unverified candidate HEX
+        uses: actions/download-artifact@v4
+        with:
+          name: avr-reconstruction-diagnostic-experimental
+          run-id: 51325680017
+          repository: ${{ github.repository }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}/candidate
+      - name: Build an exact candidate symbol map for stack diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 720s python tools/profile_avr_reconstruction.py \
+            --firmware "$RUNNER_TEMP/reference/convey15.hex" \
+            --mcu atmega2560 --f-cpu 16000000 \
+            --output "$RUNNER_TEMP/stack-map" || true
+          python - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          diag = root / 'stack-map/diagnostic.json'
+          symbols = root / 'stack-map/candidate_symbols.json'
+          candidate = root / 'candidate/candidate.hex'
+          if not diag.is_file() or not symbols.is_file():
+              print('::notice title=Stack map unavailable::Reconstruction did not emit an ELF symbol map.')
+          else:
+              summary = json.loads(diag.read_text())
+              image = json.loads(symbols.read_text())
+              matches = image['candidate_sha256'] == hashlib.sha256(candidate.read_bytes()).hexdigest()
+              print(f'::notice title=Stack map identity::same HEX={matches}, '
+                    f'status={summary["status"]}, symbols={summary.get("candidate_symbol_count")}, '
+                    f'candidate static SRAM end excl={summary.get("ram_static_end_exclusive")}, '
+                    f'possible indirect call cycles={summary.get("possible_call_cycles", [])[:3]}')
+          PY
+      - name: Compare two distinct images on a minimal UART jig
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd "$RUNNER_TEMP/reference" && sha256sum -c SHA256SUMS.txt)
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from integrations.simulide_sr2.uart_smoke import fixture, MCU, TERM
+          root = Path(os.environ['RUNNER_TEMP'])
+          setup = root / 'pair-setup'
+          fixture(root / 'simulide-sr2', setup)
+          scenario = {'duration_s': .09, 'tolerance_s': .00002, 'inputs': [],
+                      'channels': {f'{MCU}-PORTE1': f'{MCU}-PORTE1'},
+                      'serial': {'terminal_id': TERM, 'baudrate': 115200,
+                                 'capture_from_s': .012,
+                                 'inputs': [{'time_s': .025, 'text': 'I6\n'},
+                                            {'time_s': .05, 'text': 'G5 S1000\n'}],
+                                 'required_outputs': []}}
+          (setup / 'scenario.json').write_text(json.dumps(scenario))
+          # Independent timing probe: wait longer, include startup TX and send
+          # the same I command late. This diagnoses timing; it is not a looser
+          # equivalence criterion or a replacement for the original test.
+          late = {**scenario, 'duration_s': .5,
+                  'serial': {**scenario['serial'], 'capture_from_s': 0,
+                             'inputs': [{'time_s': .25, 'text': 'I6\n'}]}}
+          (setup / 'late.json').write_text(json.dumps(late))
+          PY
+          if ! timeout 300s python tools/compare_simulide_pair.py \
+            --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+            --circuit "$RUNNER_TEMP/pair-setup/circuit.sim1" \
+            --circ-id mega2560-63 --mcu atmega2560 \
+            --original "$RUNNER_TEMP/reference/convey15.hex" \
+            --candidate "$RUNNER_TEMP/candidate/candidate.hex" \
+            --scenario "$RUNNER_TEMP/pair-setup/scenario.json" \
+            --output "$RUNNER_TEMP/pair-result" --timeout-s 120; then
+            echo '::notice title=Comparison not verified::See comparison.json for reason. No PASS is claimed.'
+          fi
+          if ! timeout 300s python tools/compare_simulide_pair.py \
+            --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+            --circuit "$RUNNER_TEMP/pair-setup/circuit.sim1" \
+            --circ-id mega2560-63 --mcu atmega2560 \
+            --original "$RUNNER_TEMP/reference/convey15.hex" \
+            --candidate "$RUNNER_TEMP/candidate/candidate.hex" \
+            --scenario "$RUNNER_TEMP/pair-setup/late.json" \
+            --output "$RUNNER_TEMP/pair-late" --timeout-s 120; then
+            echo '::notice title=Late timing probe not verified::See comparison.json. No PASS is claimed.'
+          fi
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          symbol_path = root / 'stack-map/candidate_symbols.json'
+          symbol_map = json.loads(symbol_path.read_text()) if symbol_path.is_file() else None
+          from tools.profile_avr_reconstruction import resolve_pc_symbol
+          for label in ('pair-result', 'pair-late'):
+              path = root / label / 'comparison.json'
+              if not path.is_file():
+                  print('::error title=Pair run crashed::Comparison manifest missing (timeout/crash).')
+                  raise SystemExit(1)
+              report = json.loads(path.read_text())
+              detail = report.get('error', f"mismatches: {report.get('mismatch_count', '?')}")
+              if report.get('report_path'):
+                  comparison = json.loads(Path(report['report_path']).read_text())
+                  mismatch = comparison['mismatches'][:5]
+                  detail += '; ' + str(mismatch)[:360]
+                  if 'physical_sp_original' in comparison:
+                      for name in ('original', 'reconstructed'):
+                          sp = comparison[f'physical_sp_{name}']
+                          extra = (f', first-outside=0x{sp["first_outside_sp"]:04X}, '
+                                   f'pc-word=0x{sp["first_outside_pc_word"]:05X}, '
+                                   f'at_ms={sp["first_outside_time_ps"] / 1e9:.3f}'
+                                   if sp['outside_sram_count'] else '')
+                          print(f'::notice title={label} {name} physical SP::'
+                                f'first=0x{sp["first"]:04X}, min=0x{sp["min"]:04X}, '
+                                f'last=0x{sp["last"]:04X}, min-at-ms={sp["min_time_ps"] / 1e9:.3f}, '
+                                f'RAM-end=0x{sp["ram_end"]:04X}, count={sp["count"]}, '
+                                f'outside={sp["outside_sram_count"]}{extra}')
+                          if (name == 'reconstructed' and sp['outside_sram_count'] and symbol_map and
+                                  symbol_map['candidate_sha256'] == report['candidate_sha256']):
+                              site = resolve_pc_symbol(sp['first_outside_pc_word'], symbol_map['symbols'])
+                              print(f'::notice title={label} stack PC candidate symbol::'
+                                    f'{site if site else "no preceding text symbol"}')
+                              depths = []
+                              for point in sp['checkpoints']:
+                                  nearest = resolve_pc_symbol(point['pc_word'], symbol_map['symbols'])
+                                  raw = point['top_word_candidate']
+                                  caller = (resolve_pc_symbol(raw, symbol_map['symbols'])
+                                            if raw is not None and raw < 131072 else None)
+                                  raw_note = (f'0x{raw:X}:{caller["name"] if caller else "?"}'
+                                              if raw is not None else 'unavailable')
+                                  depths.append(f'0x{point["sp"]:04X}@{point["time_ps"] / 1e9:.3f}ms:'
+                                                f'{nearest["name"] if nearest else "unknown"}'
+                                                f' raw-top={raw_note}')
+                              print(f'::notice title={label} stack depth symbols::' + '; '.join(depths)[:850])
+                              static_end = json.loads((root / 'stack-map/diagnostic.json').read_text()).get(
+                                  'ram_static_end_exclusive')
+                              if static_end is not None:
+                                  crossings = [p for p in sp['checkpoints'] if p['sp'] < static_end]
+                                  print(f'::notice title={label} static SRAM overlap probe::'
+                                        f'end_exclusive=0x{static_end:04X}; first milestone below end='
+                                        f'{crossings[0] if crossings else "none in observed milestones"}')
+                              if label == 'pair-result':
+                                  import re, subprocess
+                                  elf = root / 'stack-map/candidate.elf'
+                                  if elf.is_file():
+                                      listing = subprocess.run(['avr-objdump', '-d', '-C', str(elf)],
+                                                               capture_output=True, text=True, timeout=30, check=True).stdout
+                                      addresses = {sp['first_outside_pc_word'] * 2}
+                                      addresses.update(p['top_word_candidate'] * 2 for p in sp['checkpoints']
+                                                       if p['top_word_candidate'] is not None and
+                                                       p['top_word_candidate'] < 131072)
+                                      windows = []
+                                      for line in listing.splitlines():
+                                          match = re.match(r'^\s*([0-9a-f]+):\s', line)
+                                          if match and any(abs(int(match.group(1), 16) - a) <= 8 for a in addresses):
+                                              windows.append(line.strip())
+                                      print('::notice title=Exact candidate stack-site disassembly::'
+                                            + ' | '.join(windows)[:850])
+                  if 'serial_original_text' in comparison:
+                      detail += '; ref UART=' + repr(comparison['serial_original_text'][:100])
+                      detail += '; candidate UART=' + repr(comparison['serial_reconstructed_text'][:100])
+                      if comparison.get('serial_timestamps_available'):
+                          for name in ('original', 'reconstructed'):
+                              times = comparison[f'serial_{name}_time_ps']
+                              detail += f'; {name} TX ps={times[:8]} (count={len(times)})'
+              print(f"::notice title={label} status {report['status']}::{detail[:900]}")
+              if report['original_sha256'] == report['candidate_sha256']:
+                  raise SystemExit('Identical inputs are not an independent comparison')
+          PY
+      - name: Isolate generic IR UART behavior with a small firmware
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          trap 'echo "::error title=Small UART diagnostic command::line $LINENO: $BASH_COMMAND"' ERR
+          mkdir -p "$RUNNER_TEMP/ir-uart"
+          avr-gcc -mmcu=atmega2560 -std=gnu11 -Os -DF_CPU=16000000UL -DINVERT=0 \
+            integrations/simulide_sr2/uart_smoke.c -o "$RUNNER_TEMP/ir-uart/echo.elf"
+          avr-objcopy -O ihex -R .eeprom "$RUNNER_TEMP/ir-uart/echo.elf" "$RUNNER_TEMP/ir-uart/echo.hex"
+          python tools/profile_avr_reconstruction.py --firmware "$RUNNER_TEMP/ir-uart/echo.hex" \
+            --mcu atmega2560 --f-cpu 16000000 --output "$RUNNER_TEMP/ir-uart/diagnostic" || diagnostic_rc=$?
+          echo "::notice title=Small AVR profile exit::rc=${diagnostic_rc:-0}; files=$(find "$RUNNER_TEMP/ir-uart/diagnostic" -maxdepth 1 -type f -printf '%f ' 2>/dev/null || true)"
+          if ! test -f "$RUNNER_TEMP/ir-uart/diagnostic/diagnostic.json"; then
+            echo '::error title=Small AVR profile::No diagnostic JSON; profile did not complete.'
+            exit 1
+          fi
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          diag = json.loads((root / 'ir-uart/diagnostic/diagnostic.json').read_text())
+          print('::notice title=Small UART IR diagnostic::' + str({k: diag.get(k) for k in (
+              'status', 'reachable_instructions', 'unsupported_reasons', 'compiler_error', 'error')})[:850])
+          scenario = json.loads((root / 'pair-setup/scenario.json').read_text())
+          scenario['duration_s'] = .09
+          scenario['serial']['capture_from_s'] = 0
+          scenario['serial']['inputs'] = [{'time_s': .025, 'text': 'G5 S1000\n'}]
+          (root / 'ir-uart/echo-scenario.json').write_text(json.dumps(scenario))
+          PY
+          if test -f "$RUNNER_TEMP/ir-uart/diagnostic/candidate.hex"; then
+            python tools/compare_simulide_pair.py \
+              --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+              --circuit "$RUNNER_TEMP/pair-setup/circuit.sim1" \
+              --circ-id mega2560-63 --mcu atmega2560 \
+              --original "$RUNNER_TEMP/ir-uart/echo.hex" \
+              --candidate "$RUNNER_TEMP/ir-uart/diagnostic/candidate.hex" \
+              --scenario "$RUNNER_TEMP/ir-uart/echo-scenario.json" \
+              --output "$RUNNER_TEMP/ir-uart/compare" --timeout-s 120 || true
+            python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'ir-uart/compare'
+          summary = json.loads((root / 'comparison.json').read_text())
+          detail = summary.get('error', f"mismatches={summary.get('mismatch_count')}")
+          if summary.get('report_path'):
+              report = json.loads(Path(summary['report_path']).read_text())
+              detail += '; echo=' + repr(report.get('serial_original_text', '')[:60])
+              detail += '; candidate=' + repr(report.get('serial_reconstructed_text', '')[:60])
+          print(f"::notice title=Small UART comparison {summary['status']}::{detail[:800]}")
+          PY
+          fi
+      - name: Separate initialized data and flash-copy behavior from UART transport
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ir-data"
+          avr-gcc -mmcu=atmega2560 -std=gnu11 -Os -DF_CPU=16000000UL \
+            integrations/simulide_sr2/uart_data_smoke.c -o "$RUNNER_TEMP/ir-data/data.elf"
+          avr-objcopy -O ihex -R .eeprom "$RUNNER_TEMP/ir-data/data.elf" "$RUNNER_TEMP/ir-data/data.hex"
+          python tools/profile_avr_reconstruction.py --firmware "$RUNNER_TEMP/ir-data/data.hex" \
+            --mcu atmega2560 --f-cpu 16000000 --output "$RUNNER_TEMP/ir-data/diagnostic"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          diag = json.loads((root / 'ir-data/diagnostic/diagnostic.json').read_text())
+          print('::notice title=Initialized data IR diagnostic::' + str({k: diag.get(k) for k in (
+              'status', 'reachable_instructions', 'unsupported_reasons', 'compiler_error')})[:700])
+          scenario = json.loads((root / 'ir-uart/echo-scenario.json').read_text())
+          (root / 'ir-data/scenario.json').write_text(json.dumps(scenario))
+          PY
+          if test -f "$RUNNER_TEMP/ir-data/diagnostic/candidate.hex"; then
+            python tools/compare_simulide_pair.py \
+              --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+              --circuit "$RUNNER_TEMP/pair-setup/circuit.sim1" \
+              --circ-id mega2560-63 --mcu atmega2560 \
+              --original "$RUNNER_TEMP/ir-data/data.hex" \
+              --candidate "$RUNNER_TEMP/ir-data/diagnostic/candidate.hex" \
+              --scenario "$RUNNER_TEMP/ir-data/scenario.json" \
+              --output "$RUNNER_TEMP/ir-data/compare" --timeout-s 120 || true
+            python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'ir-data/compare'
+          summary = json.loads((root / 'comparison.json').read_text())
+          detail = summary.get('error', f"mismatches={summary.get('mismatch_count')}")
+          if summary.get('report_path'):
+              report = json.loads(Path(summary['report_path']).read_text())
+              detail += '; original=' + repr(report.get('serial_original_text', '')[:60])
+              detail += '; candidate=' + repr(report.get('serial_reconstructed_text', '')[:60])
+          print(f"::notice title=Initialized data comparison {summary['status']}::{detail[:800]}")
+          PY
+          fi
+      - name: Isolate generic UART interrupt and ring-buffer behavior
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ir-irq"
+          avr-gcc -mmcu=atmega2560 -std=gnu11 -Os -DF_CPU=16000000UL \
+            integrations/simulide_sr2/uart_irq_smoke.c -o "$RUNNER_TEMP/ir-irq/irq.elf"
+          avr-objcopy -O ihex -R .eeprom "$RUNNER_TEMP/ir-irq/irq.elf" "$RUNNER_TEMP/ir-irq/irq.hex"
+          python tools/profile_avr_reconstruction.py --firmware "$RUNNER_TEMP/ir-irq/irq.hex" \
+            --mcu atmega2560 --f-cpu 16000000 --output "$RUNNER_TEMP/ir-irq/diagnostic" || true
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          diag = json.loads((root / 'ir-irq/diagnostic/diagnostic.json').read_text())
+          print('::notice title=IRQ IR diagnostic::' + str({k: diag.get(k) for k in (
+              'status', 'reachable_instructions', 'unsupported_reasons', 'compiler_error', 'error')})[:700])
+          scenario = json.loads((root / 'ir-uart/echo-scenario.json').read_text())
+          (root / 'ir-irq/scenario.json').write_text(json.dumps(scenario))
+          PY
+          if test -f "$RUNNER_TEMP/ir-irq/diagnostic/candidate.hex"; then
+            python tools/compare_simulide_pair.py \
+              --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+              --circuit "$RUNNER_TEMP/pair-setup/circuit.sim1" \
+              --circ-id mega2560-63 --mcu atmega2560 \
+              --original "$RUNNER_TEMP/ir-irq/irq.hex" \
+              --candidate "$RUNNER_TEMP/ir-irq/diagnostic/candidate.hex" \
+              --scenario "$RUNNER_TEMP/ir-irq/scenario.json" \
+              --output "$RUNNER_TEMP/ir-irq/compare" --timeout-s 120 || true
+            python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'ir-irq/compare'
+          summary = json.loads((root / 'comparison.json').read_text())
+          detail = summary.get('error', f"mismatches={summary.get('mismatch_count')}")
+          if summary.get('report_path'):
+              report = json.loads(Path(summary['report_path']).read_text())
+              detail += '; original=' + repr(report.get('serial_original_text', '')[:60])
+              detail += '; candidate=' + repr(report.get('serial_reconstructed_text', '')[:60])
+          print(f"::notice title=IRQ comparison {summary['status']}::{detail[:800]}")
+          PY
+          fi
+      - name: Isolate generic UART receive interrupt from Arduino ring buffer
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ir-rx-irq"
+          avr-gcc -mmcu=atmega2560 -std=gnu11 -Os -DF_CPU=16000000UL \
+            integrations/simulide_sr2/uart_rx_irq_smoke.c -o "$RUNNER_TEMP/ir-rx-irq/rx.elf"
+          avr-objcopy -O ihex -R .eeprom "$RUNNER_TEMP/ir-rx-irq/rx.elf" "$RUNNER_TEMP/ir-rx-irq/rx.hex"
+          python tools/profile_avr_reconstruction.py --firmware "$RUNNER_TEMP/ir-rx-irq/rx.hex" \
+            --mcu atmega2560 --f-cpu 16000000 --output "$RUNNER_TEMP/ir-rx-irq/diagnostic" || true
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          diag = json.loads((root / 'ir-rx-irq/diagnostic/diagnostic.json').read_text())
+          print('::notice title=RX IRQ IR diagnostic::' + str({k: diag.get(k) for k in (
+              'status', 'reachable_instructions', 'unsupported_reasons', 'compiler_error', 'error')})[:700])
+          scenario = json.loads((root / 'ir-uart/echo-scenario.json').read_text())
+          (root / 'ir-rx-irq/scenario.json').write_text(json.dumps(scenario))
+          PY
+          if test -f "$RUNNER_TEMP/ir-rx-irq/diagnostic/candidate.hex"; then
+            python tools/compare_simulide_pair.py \
+              --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+              --circuit "$RUNNER_TEMP/pair-setup/circuit.sim1" \
+              --circ-id mega2560-63 --mcu atmega2560 \
+              --original "$RUNNER_TEMP/ir-rx-irq/rx.hex" \
+              --candidate "$RUNNER_TEMP/ir-rx-irq/diagnostic/candidate.hex" \
+              --scenario "$RUNNER_TEMP/ir-rx-irq/scenario.json" \
+              --output "$RUNNER_TEMP/ir-rx-irq/compare" --timeout-s 120 || true
+            python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'ir-rx-irq/compare'
+          summary = json.loads((root / 'comparison.json').read_text())
+          detail = summary.get('error', f"mismatches={summary.get('mismatch_count')}")
+          if summary.get('report_path'):
+              report = json.loads(Path(summary['report_path']).read_text())
+              detail += '; original=' + repr(report.get('serial_original_text', '')[:60])
+              detail += '; candidate=' + repr(report.get('serial_reconstructed_text', '')[:60])
+          print(f"::notice title=RX IRQ comparison {summary['status']}::{detail[:800]}")
+          PY
+          fi
+      - name: Probe Arduino HardwareSerial and String in an independent sketch
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          trap 'echo "::error title=Arduino UART probe command::line $LINENO: $BASH_COMMAND"' ERR
+          mkdir -p "$RUNNER_TEMP/arduino-uart/bin" "$RUNNER_TEMP/arduino-uart/build"
+          curl -fL --retry 3 --max-time 180 \
+            https://github.com/arduino/arduino-cli/releases/download/v1.6.1/arduino-cli_1.6.1_Linux_64bit.tar.gz \
+            -o "$RUNNER_TEMP/arduino-uart/cli.tar.gz"
+          echo 'dfc19ec8da960ac5ab8b527a8964ce1ba9252b29bf025971c496efc3294f24c4  '"$RUNNER_TEMP/arduino-uart/cli.tar.gz" | sha256sum -c -
+          tar -xzOf "$RUNNER_TEMP/arduino-uart/cli.tar.gz" arduino-cli > "$RUNNER_TEMP/arduino-uart/bin/arduino-cli"
+          chmod +x "$RUNNER_TEMP/arduino-uart/bin/arduino-cli"
+          export ARDUINO_DIRECTORIES_DATA="$RUNNER_TEMP/arduino-uart/data"
+          timeout 240s "$RUNNER_TEMP/arduino-uart/bin/arduino-cli" core update-index
+          timeout 300s "$RUNNER_TEMP/arduino-uart/bin/arduino-cli" core install arduino:avr@1.8.8
+          timeout 360s "$RUNNER_TEMP/arduino-uart/bin/arduino-cli" compile \
+            --fqbn arduino:avr:mega:cpu=atmega2560 \
+            --build-path "$RUNNER_TEMP/arduino-uart/build" \
+            --output-dir "$RUNNER_TEMP/arduino-uart/output" \
+            integrations/simulide_sr2/arduino_uart_smoke
+          test -s "$RUNNER_TEMP/arduino-uart/output/arduino_uart_smoke.ino.hex"
+          python tools/profile_avr_reconstruction.py \
+            --firmware "$RUNNER_TEMP/arduino-uart/output/arduino_uart_smoke.ino.hex" \
+            --mcu atmega2560 --f-cpu 16000000 \
+            --output "$RUNNER_TEMP/arduino-uart/diagnostic" || true
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          diag = json.loads((root / 'arduino-uart/diagnostic/diagnostic.json').read_text())
+          print('::notice title=Arduino Serial IR diagnostic::' + str({k: diag.get(k) for k in (
+              'status', 'reachable_instructions', 'unsupported_reasons', 'compiler_error', 'error')})[:850])
+          scenario = json.loads((root / 'ir-uart/echo-scenario.json').read_text())
+          (root / 'arduino-uart/scenario.json').write_text(json.dumps(scenario))
+          late = {**scenario, 'duration_s': .5,
+                  'serial': {**scenario['serial'],
+                             'inputs': [{'time_s': .25, 'text': 'G5 S1000\n'}]}}
+          (root / 'arduino-uart/late.json').write_text(json.dumps(late))
+          PY
+          if test -f "$RUNNER_TEMP/arduino-uart/diagnostic/candidate.hex"; then
+            python tools/compare_simulide_pair.py \
+              --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+              --circuit "$RUNNER_TEMP/pair-setup/circuit.sim1" \
+              --circ-id mega2560-63 --mcu atmega2560 \
+              --original "$RUNNER_TEMP/arduino-uart/output/arduino_uart_smoke.ino.hex" \
+              --candidate "$RUNNER_TEMP/arduino-uart/diagnostic/candidate.hex" \
+              --scenario "$RUNNER_TEMP/arduino-uart/scenario.json" \
+              --output "$RUNNER_TEMP/arduino-uart/compare" --timeout-s 120 || true
+            python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'arduino-uart/compare'
+          summary = json.loads((root / 'comparison.json').read_text())
+          detail = summary.get('error', f"mismatches={summary.get('mismatch_count')}")
+          if summary.get('report_path'):
+              report = json.loads(Path(summary['report_path']).read_text())
+              detail += '; original=' + repr(report.get('serial_original_text', '')[:65])
+              detail += '; candidate=' + repr(report.get('serial_reconstructed_text', '')[:65])
+          print(f"::notice title=Arduino Serial comparison {summary['status']}::{detail[:800]}")
+          PY
+            python tools/compare_simulide_pair.py \
+              --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+              --circuit "$RUNNER_TEMP/pair-setup/circuit.sim1" \
+              --circ-id mega2560-63 --mcu atmega2560 \
+              --original "$RUNNER_TEMP/arduino-uart/output/arduino_uart_smoke.ino.hex" \
+              --candidate "$RUNNER_TEMP/arduino-uart/diagnostic/candidate.hex" \
+              --scenario "$RUNNER_TEMP/arduino-uart/late.json" \
+              --output "$RUNNER_TEMP/arduino-uart/late-compare" --timeout-s 120 || true
+            python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'arduino-uart/late-compare'
+          summary = json.loads((root / 'comparison.json').read_text())
+          detail = summary.get('error', f"mismatches={summary.get('mismatch_count')}")
+          if summary.get('report_path'):
+              report = json.loads(Path(summary['report_path']).read_text())
+              detail += '; original=' + repr(report.get('serial_original_text', '')[:65])
+              detail += '; candidate=' + repr(report.get('serial_reconstructed_text', '')[:65])
+          print(f"::notice title=Arduino late input {summary['status']}::{detail[:800]}")
+          PY
+          fi
+      - name: Isolate Arduino Serial.available without String or heap
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ARDUINO_DIRECTORIES_DATA="$RUNNER_TEMP/arduino-uart/data"
+          mkdir -p "$RUNNER_TEMP/arduino-poll"
+          timeout 360s "$RUNNER_TEMP/arduino-uart/bin/arduino-cli" compile \
+            --fqbn arduino:avr:mega:cpu=atmega2560 \
+            --build-path "$RUNNER_TEMP/arduino-poll/build" \
+            --output-dir "$RUNNER_TEMP/arduino-poll/output" \
+            integrations/simulide_sr2/arduino_poll_smoke
+          test -s "$RUNNER_TEMP/arduino-poll/output/arduino_poll_smoke.ino.hex"
+          python tools/profile_avr_reconstruction.py \
+            --firmware "$RUNNER_TEMP/arduino-poll/output/arduino_poll_smoke.ino.hex" \
+            --mcu atmega2560 --f-cpu 16000000 \
+            --output "$RUNNER_TEMP/arduino-poll/diagnostic" || true
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          diag = json.loads((root / 'arduino-poll/diagnostic/diagnostic.json').read_text())
+          print('::notice title=Arduino polling IR diagnostic::' + str({k: diag.get(k) for k in (
+              'status', 'reachable_instructions', 'unsupported_reasons', 'compiler_error', 'error')})[:700])
+          PY
+          if test -f "$RUNNER_TEMP/arduino-poll/diagnostic/candidate.hex"; then
+            python tools/compare_simulide_pair.py \
+              --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+              --circuit "$RUNNER_TEMP/pair-setup/circuit.sim1" \
+              --circ-id mega2560-63 --mcu atmega2560 \
+              --original "$RUNNER_TEMP/arduino-poll/output/arduino_poll_smoke.ino.hex" \
+              --candidate "$RUNNER_TEMP/arduino-poll/diagnostic/candidate.hex" \
+              --scenario "$RUNNER_TEMP/arduino-uart/late.json" \
+              --output "$RUNNER_TEMP/arduino-poll/compare" --timeout-s 120 || true
+            python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'arduino-poll/compare'
+          summary = json.loads((root / 'comparison.json').read_text())
+          detail = summary.get('error', f"mismatches={summary.get('mismatch_count')}")
+          if summary.get('report_path'):
+              report = json.loads(Path(summary['report_path']).read_text())
+              detail += '; original=' + repr(report.get('serial_original_text', '')[:65])
+              detail += '; candidate=' + repr(report.get('serial_reconstructed_text', '')[:65])
+          print(f"::notice title=Arduino polling comparison {summary['status']}::{detail[:800]}")
+          PY
+          fi
+      - name: Isolate startup banner and probe longer Arduino RX window
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ARDUINO_DIRECTORIES_DATA="$RUNNER_TEMP/arduino-uart/data"
+          mkdir -p "$RUNNER_TEMP/arduino-banner"
+          timeout 360s "$RUNNER_TEMP/arduino-uart/bin/arduino-cli" compile \
+            --fqbn arduino:avr:mega:cpu=atmega2560 \
+            --build-path "$RUNNER_TEMP/arduino-banner/build" \
+            --output-dir "$RUNNER_TEMP/arduino-banner/output" \
+            integrations/simulide_sr2/arduino_banner_smoke
+          test -s "$RUNNER_TEMP/arduino-banner/output/arduino_banner_smoke.ino.hex"
+          python tools/profile_avr_reconstruction.py \
+            --firmware "$RUNNER_TEMP/arduino-banner/output/arduino_banner_smoke.ino.hex" \
+            --mcu atmega2560 --f-cpu 16000000 \
+            --output "$RUNNER_TEMP/arduino-banner/diagnostic"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          scenario = json.loads((root / 'arduino-uart/late.json').read_text())
+          extended = {**scenario, 'duration_s': .9}
+          (root / 'arduino-uart/extended.json').write_text(json.dumps(extended))
+          # Short input probes whether the parser/heap works at all. Pacing
+          # individual bytes tests RX overrun separately from delayed TX.
+          short = {**extended, 'serial': {**scenario['serial'],
+                  'inputs': [{'time_s': .25, 'text': 'A\n'}]}}
+          paced = {**extended, 'duration_s': 1.2, 'serial': {**scenario['serial'],
+                  'inputs': [{'time_s': round(.25 + i * .06, 3), 'text': ch}
+                             for i, ch in enumerate('G5 S1000\n')]}}
+          (root / 'arduino-uart/short.json').write_text(json.dumps(short))
+          (root / 'arduino-uart/paced.json').write_text(json.dumps(paced))
+          PY
+          runner="$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide"
+          circuit="$RUNNER_TEMP/pair-setup/circuit.sim1"
+          for item in arduino-banner arduino-uart arduino-poll; do
+            original="$RUNNER_TEMP/$item/output/${item//-/_}_smoke.ino.hex"
+            # banner's output name is arduino_banner_smoke, while existing
+            # fixtures use arduino_uart_smoke / arduino_poll_smoke.
+            candidate="$RUNNER_TEMP/$item/diagnostic/candidate.hex"
+            if test -s "$candidate"; then
+              if ! timeout 600s python tools/compare_simulide_pair.py \
+                --runner "$runner" --circuit "$circuit" \
+                --circ-id mega2560-63 --mcu atmega2560 \
+                --original "$original" --candidate "$candidate" \
+                --scenario "$RUNNER_TEMP/arduino-uart/extended.json" \
+                --output "$RUNNER_TEMP/$item/extended-compare" --timeout-s 240; then
+                echo "::notice title=Extended $item not verified::Check comparison.json; no PASS claimed."
+              fi
+            else
+              echo "::notice title=Extended $item not verified::Candidate not built."
+            fi
+          done
+          for input_mode in short paced; do
+            for item in arduino-uart arduino-poll; do
+              original="$RUNNER_TEMP/$item/output/${item//-/_}_smoke.ino.hex"
+              candidate="$RUNNER_TEMP/$item/diagnostic/candidate.hex"
+              if test -s "$candidate"; then
+                if ! timeout 600s python tools/compare_simulide_pair.py \
+                  --runner "$runner" --circuit "$circuit" \
+                  --circ-id mega2560-63 --mcu atmega2560 \
+                  --original "$original" --candidate "$candidate" \
+                  --scenario "$RUNNER_TEMP/arduino-uart/$input_mode.json" \
+                  --output "$RUNNER_TEMP/$item/$input_mode-compare" --timeout-s 240; then
+                  echo "::notice title=$input_mode $item not verified::Check comparison.json."
+                fi
+              fi
+            done
+          done
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          banner_manifest = json.loads((root / 'arduino-banner/extended-compare/comparison.json').read_text())
+          if not banner_manifest.get('report_path'):
+              raise SystemExit('Managed runner stack/UART probe not verified: ' + str(banner_manifest.get('error')))
+          banner = json.loads(Path(banner_manifest['report_path']).read_text())
+          for name in ('original', 'reconstructed'):
+              sp = banner.get(f'physical_sp_{name}')
+              if sp is None:
+                  raise SystemExit(f'Missing attested physical SP for {name}')
+              print(f'::notice title=Banner {name} physical SP::'
+                    f'first=0x{sp["first"]:04X}, min=0x{sp["min"]:04X}, '
+                    f'last=0x{sp["last"]:04X}, at_ms={sp["min_time_ps"] / 1e9:.3f}, '
+                    f'RAM-end=0x{sp["ram_end"]:04X}, count={sp["count"]}')
+          for label, mode in ([(item, mode) for mode in ('paced', 'short')
+                               for item in ('arduino-uart', 'arduino-poll')] +
+                              [(item, 'extended') for item in
+                               ('arduino-banner', 'arduino-uart', 'arduino-poll')]):
+              title = f'{mode} {label}'
+              manifest = root / label / f'{mode}-compare/comparison.json'
+              if not manifest.is_file():
+                  print(f'::notice title={title} not verified::Comparison not executed.')
+                  continue
+              summary = json.loads(manifest.read_text())
+              if not summary.get('report_path'):
+                  print(f"::notice title={title} not verified::{summary.get('error')}")
+                  continue
+              report = json.loads(Path(summary['report_path']).read_text())
+              for name in ('original', 'reconstructed'):
+                  times = report.get(f'serial_{name}_time_ps', [])
+                  text = report.get(f'serial_{name}_text', '')
+                  print(f'::notice title={title} {name}::'
+                        f'status={summary["status"]}, count={len(times)}, '
+                        f'first_ms={times[0] / 1e9 if times else None}, '
+                        f'last_ms={times[-1] / 1e9 if times else None}, text={text[:100]!r}')
+          PY
+      - name: Summarize timed UART captures for generic fixtures
+        if: always()
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          paths = {'echo': 'ir-uart/compare', 'data': 'ir-data/compare',
+                   'tx-irq': 'ir-irq/compare', 'rx-irq': 'ir-rx-irq/compare',
+                   'arduino-string': 'arduino-uart/compare',
+                   'arduino-string-late': 'arduino-uart/late-compare',
+                   'arduino-poll': 'arduino-poll/compare'}
+          for label, location in paths.items():
+              manifest = root / location / 'comparison.json'
+              if not manifest.is_file():
+                  print(f'{label}: no manifest (not verified)')
+                  continue
+              summary = json.loads(manifest.read_text())
+              if not summary.get('report_path'):
+                  print(f"{label}: {summary['status']}: {summary.get('error')}")
+                  continue
+              report = json.loads(Path(summary['report_path']).read_text())
+              for name in ('original', 'reconstructed'):
+                  times = report.get(f'serial_{name}_time_ps', [])
+                  text = report.get(f'serial_{name}_text', '')
+                  print(f'::notice title=Timed UART {label} {name}::'
+                        f'bytes={len(times)}, first_ps={times[:10]}, '
+                        f'last_ps={times[-1] if times else None}, text={text[:80]!r}')
+          PY
+      - name: Publish two-HEX report (not equivalence proof)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: simulide-two-hex-uart-diagnostic
+          path: |
+            ${{ runner.temp }}/stack-map/diagnostic.json
+            ${{ runner.temp }}/stack-map/candidate_symbols.json
+            ${{ runner.temp }}/pair-result/**
+            ${{ runner.temp }}/pair-late/**
+            ${{ runner.temp }}/ir-uart/diagnostic/diagnostic.json
+            ${{ runner.temp }}/ir-uart/compare/**
+            ${{ runner.temp }}/ir-data/diagnostic/diagnostic.json
+            ${{ runner.temp }}/ir-data/compare/**
+            ${{ runner.temp }}/ir-irq/diagnostic/diagnostic.json
+            ${{ runner.temp }}/ir-irq/compare/**
+            ${{ runner.temp }}/ir-rx-irq/diagnostic/diagnostic.json
+            ${{ runner.temp }}/ir-rx-irq/compare/**
+            ${{ runner.temp }}/arduino-uart/diagnostic/diagnostic.json
+            ${{ runner.temp }}/arduino-uart/compare/**
+            ${{ runner.temp }}/arduino-uart/late-compare/**
+            ${{ runner.temp }}/arduino-poll/diagnostic/diagnostic.json
+            ${{ runner.temp }}/arduino-poll/compare/**
+            ${{ runner.temp }}/arduino-banner/diagnostic/diagnostic.json
+            ${{ runner.temp }}/arduino-banner/extended-compare/**
+            ${{ runner.temp }}/arduino-uart/extended-compare/**
+            ${{ runner.temp }}/arduino-poll/extended-compare/**
+            ${{ runner.temp }}/arduino-uart/short-compare/**
+            ${{ runner.temp }}/arduino-poll/short-compare/**
+            ${{ runner.temp }}/arduino-uart/paced-compare/**
+            ${{ runner.temp }}/arduino-poll/paced-compare/**
+          if-no-files-found: ignore

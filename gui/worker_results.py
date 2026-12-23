@@ -163,6 +163,11 @@ class WorkerResultsMixin:
                             f" Код заходит в область загрузчика ({boot} байт): "
                             "через бутлоадер такая прошивка не запишется."
                         )
+                static_ram = res.get("ram_static_used")
+                if static_ram is not None and res.get("ram_size"):
+                    message += (f"\nСтатическая SRAM: {static_ram} из {res['ram_size']} байт. "
+                                "Стек и динамический heap не измерены; успешная сборка не "
+                                "подтверждает безопасность SRAM при выполнении.")
                 QMessageBox.information(self, "Компиляция успешна", message)
             else:
                 self.statusBar().showMessage("Ошибка компиляции C++.")
@@ -492,10 +497,12 @@ class WorkerResultsMixin:
                 QMessageBox.warning(self, title, "Недостаточно наблюдений/есть неопределённые каналы.\n"
                                     + f"Отчёт: {res['report_path']}")
             else:
-                title = "SimulIDE I/O: наблюдаемые каналы совпали"
+                title = "SimulIDE I/O: выбранные наблюдения совпали"
+                observations = ("выбранные цифровые каналы и UART-ответы"
+                                if "serial_matched" in report else "выбранные цифровые каналы")
                 QMessageBox.information(self, title,
-                    "Два изолированных запуска выполнили один сценарий; совпали только "
-                    "выбранные цифровые каналы. Это не доказательство полной эквивалентности.\n"
+                    f"Два изолированных запуска выполнили один сценарий; совпали {observations}. "
+                    "Это не доказательство полной эквивалентности.\n"
                     + f"Отчёт: {res['report_path']}")
             self.statusBar().showMessage(title)
 

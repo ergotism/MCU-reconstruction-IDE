@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -41,6 +42,44 @@ _FORBIDDEN_ASM_DIRECTIVE_RE = re.compile(
 
 _COMPILE_TIMEOUT_SEC = 30
 _OBJCOPY_TIMEOUT_SEC = 30
+
+
+def parse_avr_static_sram(objdump_headers: str) -> int | None:
+    """Count allocated AVR .data/.bss/.noinit in ELF section headers.
+
+    This is only static allocation; runtime stack and heap growth cannot be
+    inferred from ELF section sizes. Missing section headers mean unknown,
+    not zero. We do not confuse flash-resident PROGMEM with SRAM usage.
+    """
+    sections: dict[str, int] = {}
+    for line in objdump_headers.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[0].isdigit() and parts[1] in {".data", ".bss", ".noinit"}:
+            try:
+                sections[parts[1]] = int(parts[2], 16)
+            except ValueError:
+                return None
+    return sum(sections.values()) if sections else None
+
+
+def parse_avr_static_sram_end(objdump_headers: str) -> int | None:
+    """Exclusive physical AVR SRAM address of the highest allocated RAM section.
+
+    AVR ELF uses a 0x800000 data-space offset. This is not heap usage.
+    """
+    ends = []
+    for line in objdump_headers.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0].isdigit() and parts[1] in {".data", ".bss", ".noinit"}:
+            try:
+                size, vma = int(parts[2], 16), int(parts[3], 16)
+            except ValueError:
+                return None
+            if size and not 0x800000 <= vma <= 0x80ffff:
+                return None
+            if size:
+                ends.append(vma + size - 0x800000)
+    return max(ends, default=None)
 
 
 BUILD_INFO_SUFFIX = ".build.json"
@@ -263,9 +302,10 @@ class CppCompiler:
         output_hex: Path,
         mcu_type: str = "atmega328p",
         f_cpu: int | None = None,
+        *, diagnostic_elf: Path | None = None,
     ) -> dict:
-        """Собирает C++ в HEX и записывает метаданные сборки рядом с HEX."""
-        result = self._compile_cpp(cpp_code, output_hex, mcu_type, f_cpu)
+        """Собирает C++ в HEX; optional exact linked ELF for diagnostics only."""
+        result = self._compile_cpp(cpp_code, output_hex, mcu_type, f_cpu, diagnostic_elf)
         if result.get("success") or result.get("stage") in ("security_check", "compilation", "objcopy", "size"):
             self._record_build(Path(output_hex), cpp_code, mcu_type, f_cpu, result)
         return result
@@ -300,6 +340,7 @@ class CppCompiler:
         output_hex: Path,
         mcu_type: str,
         f_cpu: int | None,
+        diagnostic_elf: Path | None = None,
     ) -> dict:
         safety_err = check_cpp_safety(cpp_code)
         if safety_err:
@@ -325,6 +366,12 @@ class CppCompiler:
                 "success": False, "stage": stage, "error": error,
                 "normalized_source": cpp_code, "normalization_notes": normalization_notes, **extra,
             }
+
+        if diagnostic_elf is not None:
+            diagnostic_elf = Path(diagnostic_elf).resolve()
+            if diagnostic_elf == output_hex:
+                return failure("security_check", "Диагностический ELF не может заменить HEX.")
+            diagnostic_elf.unlink(missing_ok=True)
 
         base_flags = [
             f"-mmcu={gcc_mcu_name}",
@@ -366,6 +413,20 @@ class CppCompiler:
                 if link.returncode != 0:
                     return failure(stage, str(link.stderr or "").strip(), command=command)
 
+                # Record *static* SRAM from the linked ELF before the temporary
+                # directory disappears. It does not measure stack/heap at run
+                # time; a successful link must not be advertised as RAM-safe.
+                ram_size = int(profile.get("sram_size", 0))
+                ram_static_used = None
+                ram_static_end = None
+                objdump = (self.toolchain.avr_objdump if self.toolchain and not self.custom_bin_dir
+                           else find_tool("avr-objdump", self.custom_bin_dir))
+                if objdump and ram_size:
+                    sections = self._run([str(objdump), "-h", str(elf_file)], work_dir)
+                    if sections.returncode == 0:
+                        ram_static_used = parse_avr_static_sram(sections.stdout)
+                        ram_static_end = parse_avr_static_sram_end(sections.stdout)
+
                 stage = "objcopy"
                 objcopy = self.objcopy_path or find_tool("avr-objcopy", self.custom_bin_dir)
                 if not objcopy:
@@ -391,6 +452,11 @@ class CppCompiler:
                             f"Программа не помещается во Flash {mcu_type}: {flash_used} байт "
                             f"из {flash_size}. Такой HEX нельзя прошить или проверить.",
                         )
+                if diagnostic_elf is not None:
+                    # Copy the *same* ELF that produced the verified HEX;
+                    # never correlate a separately rebuilt, potentially different binary.
+                    diagnostic_elf.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(elf_file, diagnostic_elf)
             except subprocess.TimeoutExpired as exc:
                 return failure(stage, f"Компиляция превысила таймаут ({int(exc.timeout)} с).")
             except OSError as exc:
@@ -402,6 +468,10 @@ class CppCompiler:
             "success": True,
             "flash_used": flash_used,
             "flash_size": flash_size,
+            "ram_static_used": ram_static_used,
+            "ram_static_end_exclusive": ram_static_end,
+            "ram_size": ram_size,
+            "ram_free_before_stack_heap": ram_size - ram_static_used if ram_static_used is not None else None,
             "bootloader_size": int(profile.get("bootloader_size", 0)),
             "hex_path": output_hex,
             "normalized_source": cpp_code,

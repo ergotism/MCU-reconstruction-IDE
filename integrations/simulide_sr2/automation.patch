@@ -185,6 +185,47 @@ index b7d4817..4d570cf 100644
  
  QMAKE_EXTRA_TARGETS += runLrelease
  QMAKE_EXTRA_TARGETS += copy2dest
+diff --git a/src/gui/serial/serialterm.cpp b/src/gui/serial/serialterm.cpp
+index 65bfeac..a9ac3cd 100644
+--- a/src/gui/serial/serialterm.cpp
++++ b/src/gui/serial/serialterm.cpp
+@@ -141,6 +141,7 @@ void SerialTerm::sendByte( uint8_t data )
+ void SerialTerm::byteReceived( uint8_t byte )
+ {
+     m_receiver->getData();
++    if( m_capture ) m_capture( byte );
+     if( m_monitor ) m_monitor->printIn( byte );
+     m_receiving = true;
+ }
+diff --git a/src/gui/serial/serialterm.h b/src/gui/serial/serialterm.h
+index 284fcec..c3cec56 100644
+--- a/src/gui/serial/serialterm.h
++++ b/src/gui/serial/serialterm.h
+@@ -9,6 +9,7 @@
+ #include "component.h"
+ #include "e-element.h"
+ #include "usartmodule.h"
++#include <functional>
+ 
+ class LibraryItem;
+ class CustomButton;
+@@ -34,6 +35,8 @@ class SerialTerm : public Component, public UsartModule, public eElement
+         virtual void setIdLabel( QString id ) override;
+ 
+         virtual void byteReceived( uint8_t byte ) override;
++        // Managed runner only: receives decoded bytes at the simulated UART pin.
++        void setCapture( std::function<void(uint8_t)> callback ) { m_capture = callback; }
+         virtual void frameSent( uint8_t data ) override;
+ 
+         virtual void monitorClosed() override;
+@@ -56,6 +59,7 @@ class SerialTerm : public Component, public UsartModule, public eElement
+         QGraphicsProxyWidget* m_proxy;
+ 
+         QByteArray m_uartData;
++        std::function<void(uint8_t)> m_capture;
+ };
+ 
+ #endif
 diff --git a/src/main.cpp b/src/main.cpp
 index d7b8571..ee35201 100644
 --- a/src/main.cpp
@@ -265,10 +306,10 @@ index c380e1a..cdbb89b 100644
          void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..eab1052
+index 0000000..ef6e2a9
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,380 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -292,7 +333,9 @@ index 0000000..eab1052
 +#include "mainwindow.h"
 +#include "simulator.h"
 +#include "mcu.h"
++#include "cpubase.h"
 +#include "voltsource.h"
++#include "serialterm.h"
 +
 +namespace {
 +const char* protocol = "mcu-ide-simulide-runner-v1";
@@ -379,7 +422,9 @@ index 0000000..eab1052
 +    if (mode == "--mcu-ide-capabilities") {
 +        QJsonObject caps{{"protocol", protocol}, {"fresh_instance", true},
 +            {"simulated_time", true}, {"digital_inputs", true}, {"vcd_capture", true},
-+            {"mcus", QJsonArray{"atmega328p"}}};
++            {"serial_uart", true}, {"serial_timestamps", true},
++            {"physical_sp_samples", true},
++            {"mcus", QJsonArray{"atmega328p", "atmega2560"}}};
 +        std::printf("%s\n", QJsonDocument(caps).toJson(QJsonDocument::Compact).constData());
 +        return 0;
 +    }
@@ -392,7 +437,9 @@ index 0000000..eab1052
 +    const QJsonDocument requestDoc = QJsonDocument::fromJson(bytes, &parseError);
 +    if (parseError.error != QJsonParseError::NoError || !requestDoc.isObject()) return fail("Invalid JSON");
 +    const QJsonObject req = requestDoc.object();
-+    if (req.value("protocol").toString() != protocol || req.value("mcu").toString().toLower() != "atmega328p")
++    const QString requestedMcu = req.value("mcu").toString().toLower();
++    if (req.value("protocol").toString() != protocol
++        || (requestedMcu != "atmega328p" && requestedMcu != "atmega2560"))
 +        return fail("Unsupported protocol or MCU");
 +    const QString circuit = req.value("circuit").toString();
 +    const QString firmware = req.value("firmware").toString();
@@ -418,9 +465,50 @@ index 0000000..eab1052
 +    CircuitWidget::self()->loadCirc(circuit);
 +    if (Circuit::self()->getFilePath() != circuit) return fail("Circuit did not load");
 +    auto* mcu = dynamic_cast<Mcu*>(Circuit::self()->getCompById(req.value("circ_id").toString()));
-+    if (!mcu || mcu->device().toLower() != "mega328")
-+        return fail("This SR2 runner supports only a directly addressable ATmega328P MCU");
++    const QString device = requestedMcu == "atmega2560" ? "mega2560" : "mega328";
++    if (!mcu || mcu->device().toLower() != device)
++        return fail("This SR2 runner requires a directly addressable matching AVR MCU");
 +    if (!mcu->load(firmware)) return fail("Firmware did not load");
++
++    const QJsonObject uart = scenario.value("serial").toObject();
++    const bool hasUart = scenario.contains("serial");
++    SerialTerm* terminal = nullptr;
++    QJsonArray serialInputs;
++    QByteArray serialTx;
++    QByteArray serialTimePs; // one little-endian uint64 per decoded byte
++    QJsonArray appliedSerial;
++    bool serialOverflow = false;
++    quint64 captureFromPs = 0;
++    if (hasUart) {
++        const QString terminalId = uart.value("terminal_id").toString();
++        const int baud = uart.value("baudrate").toInt(-1);
++        const double captureFrom = uart.value("capture_from_s").toDouble(-1);
++        terminal = dynamic_cast<SerialTerm*>(Circuit::self()->getCompById(terminalId));
++        if (!terminal || baud < 300 || baud > 1000000 || terminal->baudRate() != baud
++            || !std::isfinite(captureFrom) || captureFrom < 0 || captureFrom >= duration
++            || !pinById(terminalId+"-pin0") || !pinById(terminalId+"-pin1")
++            || !pinById(terminalId+"-pin0")->connector() || !pinById(terminalId+"-pin1")->connector())
++            return fail("UART needs a connected SerialTerm with matching baudrate");
++        captureFromPs = ps(captureFrom);
++        serialInputs = uart.value("inputs").toArray();
++        if (serialInputs.isEmpty() || serialInputs.size() > 100) return fail("Invalid UART event count");
++        quint64 lastSerial = captureFromPs;
++        int bytesTotal = 0;
++        for (const auto &entry : serialInputs) {
++            if (!entry.isObject()) return fail("Invalid UART event");
++            auto obj = entry.toObject();
++            const double t = obj.value("time_s").toDouble(-1);
++            const QString text = obj.value("text").toString();
++            if (!std::isfinite(t) || t < captureFrom || t >= duration || ps(t) < lastSerial
++                || text.isEmpty() || text.size() > 256) return fail("Invalid UART event time or text");
++            lastSerial = ps(t);
++            bytesTotal += text.size();
++            for (QChar ch : text)
++                if (ch.unicode() > 126 || (ch.unicode() < 32 && ch != '\r' && ch != '\n'))
++                    return fail("UART accepts ASCII text only");
++        }
++        if (bytesTotal > 4096) return fail("UART input limit exceeded");
++    }
 +
 +    QMap<QString,VoltSource*> sources;
 +    QJsonArray applied;
@@ -465,39 +553,133 @@ index 0000000..eab1052
 +        applied.append(e);
 +    }
 +    auto* sim = Simulator::self();
++    auto* selected = mcu->automationDataSpace();
++    const auto spl = selected->getRegAddress("SPL");
++    const auto sph = selected->getRegAddress("SPH");
++    const auto ramSize = selected->ramSize();
++    if (spl == 65535 || sph == 65535 || spl >= ramSize || sph >= ramSize || ramSize < 2)
++        return fail("Selected AVR has no readable stack pointer or RAM bounds");
++    quint64 spSamples = 0, minSpAtPs = 0, outsideCount = 0, firstOutsideAtPs = 0;
++    const quint16 sramStart = requestedMcu == "atmega2560" ? 0x200 : 0x100;
++    quint16 firstSp = 0, lastSp = 0, minSp = 0xFFFF, firstOutsideSp = 0;
++    quint32 firstOutsidePcWord = 0;
++    QJsonArray stackCheckpoints;
++    const quint32 stackStep = qMax(quint32(1), (ramSize - sramStart) / 8);
++    selected->setStepObserver([&](){
++        const uint8_t* ram = selected->getRam();
++        const quint16 sp = quint16(ram[spl]) | (quint16(ram[sph]) << 8);
++        if (!spSamples) firstSp = sp;
++        lastSp = sp;
++        ++spSamples;
++        if (sp < sramStart || sp >= ramSize) {
++            if (!outsideCount) {
++                firstOutsideSp = sp;
++                firstOutsidePcWord = mcu->cpu()->getPC();
++                const quint64 tick = sim->circTime();
++                firstOutsideAtPs = tick ? tick - 1 : 0;
++            }
++            ++outsideCount;
++        }
++        if (sp < minSp) {
++            minSp = sp;
++            const quint64 tick = sim->circTime();
++            minSpAtPs = tick ? tick - 1 : 0;
++            // Eight bounded depth milestones, independent of firmware symbols.
++            while (stackCheckpoints.size() < 8 &&
++                   sp <= ramSize - 1 - stackStep * (stackCheckpoints.size() + 1)) {
++                QJsonObject point{{"sp", int(sp)},
++                    {"pc_word", int(mcu->cpu()->getPC())}, {"time_ps", double(minSpAtPs)}};
++                // AVR Mega has a 3-byte return address. Only when stopped at
++                // a CALL target can these raw stack bytes be a return PC;
++                // otherwise this is just uninterpreted data, never proof.
++                if (requestedMcu == "atmega2560" && sp >= sramStart && quint32(sp) + 3 < ramSize) {
++                    const uint8_t* data = selected->getRam();
++                    point.insert("top_word_candidate", int(data[sp+3]) |
++                        (int(data[sp+2]) << 8) | (int(data[sp+1]) << 16));
++                } else point.insert("top_word_candidate", QJsonValue::Null);
++                stackCheckpoints.append(point);
++            }
++        }
++    });
 +    sim->startSim(false, true);
 +    for (VoltSource* source : sources) source->updateStep();
 +    for (auto it=samples.begin(); it!=samples.end(); ++it) {
 +        if (!it.value()->pin->getEnode()) return fail("Disconnected capture node");
 +        it.value()->pin->getEnode()->voltChangedCallback(it.value().get());
 +    }
++    if (terminal) terminal->setCapture([&](uint8_t byte){
++        // The solver's first tick is the reset edge; use the same origin as
++        // the VCD and requested input times. Avoid unsigned underflow at zero.
++        const quint64 tick = sim->circTime();
++        const quint64 at = tick ? tick - 1 : 0;
++        if (at < captureFromPs) return;
++        if (serialTx.size() >= 65536) { serialOverflow = true; return; }
++        serialTx.append(char(byte));
++        for (int i=0; i<8; ++i) serialTimePs.append(char((at >> (8*i)) & 0xFF));
++    });
 +    if (!sim->advanceControlled(2)) return fail("Simulation failed at reset");
 +    for (auto it=samples.begin(); it!=samples.end(); ++it) {
 +        it.value()->record();
 +        it.value()->edges[0].first = 0;
 +    }
-+    while (index < inputs.size()) {
-+        QJsonObject e = inputs[index++].toObject();
-+        if (!sim->advanceControlled(ps(e.value("time_s").toDouble())+1)) return fail("Simulation stopped early");
-+        auto* source = sources[e.value("pinid").toString()];
-+        source->setRunning(true);
-+        source->setVal(e.value("value").toInt() ? 5.0 : 0.0);
-+        source->updateStep();
-+        applied.append(e);
++    int serialIndex = 0;
++    while (index < inputs.size() || serialIndex < serialInputs.size()) {
++        const quint64 digitalAt = index < inputs.size()
++            ? ps(inputs[index].toObject().value("time_s").toDouble()) : durationPs;
++        const quint64 uartAt = serialIndex < serialInputs.size()
++            ? ps(serialInputs[serialIndex].toObject().value("time_s").toDouble()) : durationPs;
++        const quint64 at = qMin(digitalAt, uartAt);
++        if (!sim->advanceControlled(at+1)) return fail("Simulation stopped early");
++        while (index < inputs.size() && digitalAt == ps(inputs[index].toObject().value("time_s").toDouble())) {
++            QJsonObject e = inputs[index++].toObject();
++            auto* source = sources[e.value("pinid").toString()];
++            source->setRunning(true);
++            source->setVal(e.value("value").toInt() ? 5.0 : 0.0);
++            source->updateStep();
++            applied.append(e);
++        }
++        while (serialIndex < serialInputs.size() && uartAt == ps(serialInputs[serialIndex].toObject().value("time_s").toDouble())) {
++            QJsonObject e = serialInputs[serialIndex++].toObject();
++            const QByteArray text = e.value("text").toString().toLatin1();
++            for (char ch : text) terminal->sendByte(uint8_t(ch));
++            terminal->updateStep();
++            appliedSerial.append(e);
++        }
 +    }
 +    if (!sim->advanceControlled(durationPs+1)) return fail("Simulation stopped early");
 +    for (auto it=samples.begin(); it!=samples.end(); ++it) {
 +        it.value()->record();
 +        if (it.value()->edges.size() > 200000) return fail("Capture overflow");
 +    }
++    if (!spSamples) return fail("No selected AVR instruction was observed");
++    if (serialOverflow) return fail("UART capture exceeded 64 KiB");
++    if (hasUart && serialTx.isEmpty()) return fail("No UART response was received");
 +    if (!writeVcd(output, samples, durationPs)) return fail("VCD write failed or exceeded 8 MiB");
 +    for (auto it=samples.begin(); it!=samples.end(); ++it)
 +        it.value()->pin->getEnode()->remFromChangedCallback(it.value().get());
++    if (terminal) terminal->setCapture({});
++    selected->setStepObserver({});
 +    sim->stopSim();
 +    QJsonObject reply{{"protocol", protocol}, {"circuit_sha256", hashFile(circuit)},
 +        {"firmware_sha256", hashFile(firmware)}, {"mcu", req.value("mcu")},
 +        {"circ_id", req.value("circ_id")}, {"applied_inputs", applied},
-+        {"simulation_time_s", duration}, {"vcd_path", output}, {"vcd_sha256", hashFile(output)}};
++        {"simulation_time_s", duration}, {"vcd_path", output}, {"vcd_sha256", hashFile(output)},
++        {"physical_sp_samples", QJsonObject{{"count", double(spSamples)},
++            {"first", int(firstSp)}, {"last", int(lastSp)}, {"min", int(minSp)},
++            {"min_time_ps", double(minSpAtPs)}, {"checkpoints", stackCheckpoints},
++            {"ram_start", int(sramStart)},
++            {"ram_end", int(ramSize - 1)}, {"outside_sram_count", double(outsideCount)},
++            {"first_outside_sp", outsideCount ? QJsonValue(int(firstOutsideSp)) : QJsonValue::Null},
++            {"first_outside_pc_word", outsideCount ? QJsonValue(int(firstOutsidePcWord)) : QJsonValue::Null},
++            {"first_outside_time_ps", outsideCount ? QJsonValue(double(firstOutsideAtPs)) : QJsonValue::Null},
++            {"scope", "selected AVR post-instruction SP only; heap and memory writes not measured"}}}};
++    if (hasUart) {
++        reply.insert("applied_serial", appliedSerial);
++        reply.insert("serial_terminal_id", uart.value("terminal_id"));
++        reply.insert("serial_baudrate", uart.value("baudrate"));
++        reply.insert("serial_tx_hex", QString::fromLatin1(serialTx.toHex()));
++        reply.insert("serial_tx_time_ps_le64_hex", QString::fromLatin1(serialTimePs.toHex()));
++    }
 +    std::printf("%s\n", QJsonDocument(reply).toJson(QJsonDocument::Compact).constData());
 +    std::fflush(stdout);
 +    // SR2 destroys Circuit's pin registry before QGraphicsScene destroys Pin
@@ -508,3 +690,57 @@ index 0000000..eab1052
 +    profile.remove();
 +    std::_Exit(0);
 +}
+diff --git a/src/microsim/e_mcu.cpp b/src/microsim/e_mcu.cpp
+index e0e5ab1..1cd4e62 100644
+--- a/src/microsim/e_mcu.cpp
++++ b/src/microsim/e_mcu.cpp
+@@ -110,6 +110,7 @@ void eMcu::stepCpu()
+     {
+         if( m_state == mcuRunning ) m_cpu->runStep();
+         m_interrupts.runInterrupts();
++        if( m_stepObserver ) m_stepObserver();
+     }else{
+         m_state = mcuError;
+         m_component->crash( true );
+diff --git a/src/microsim/e_mcu.h b/src/microsim/e_mcu.h
+index 923100d..566d1e1 100644
+--- a/src/microsim/e_mcu.h
++++ b/src/microsim/e_mcu.h
+@@ -6,6 +6,7 @@
+ #ifndef EMCU_H
+ #define EMCU_H
+ 
++#include <functional>
+ #include "e_iou.h"
+ #include "mcutimer.h"
+ #include "mcuuart.h"
+@@ -60,6 +61,8 @@ class eMcu : public DataSpace, public eIou
+         inline int sleepMode() { return m_sleepModule->mode(); }
+ 
+         void stepCpu();
++        // Optional managed-runner hook, after each instruction and interrupt.
++        void setStepObserver( std::function<void()> callback ) { m_stepObserver = callback; }
+ 
+         void setDebugger( BaseDebugger* deb );
+         void setDebugging( bool d );
+@@ -158,6 +161,7 @@ class eMcu : public DataSpace, public eIou
+         // Debugger:
+         BaseDebugger* m_debugger;
+         bool          m_debugging;
++        std::function<void()> m_stepObserver;
+ };
+ 
+ #endif
+diff --git a/src/microsim/mcu.h b/src/microsim/mcu.h
+index 1e79369..45ae822 100644
+--- a/src/microsim/mcu.h
++++ b/src/microsim/mcu.h
+@@ -92,6 +92,8 @@ class Mcu : public Chip, public Linker
+         QString device() { return m_device; }
+         bool isScripted() { return m_scripted; }
+         CpuBase* cpu() { return m_eMcu.cpu(); }
++        // Selected-device access for isolated, opt-in runner observations.
++        eMcu* automationDataSpace() { return &m_eMcu; }
+ 
+         void reset() { m_eMcu.hardReset( true ); }
+         void crash( bool c) { m_crashed = c; update(); }
