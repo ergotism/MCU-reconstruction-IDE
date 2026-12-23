@@ -167,6 +167,8 @@ def generate_c_skeleton(
     regular_funcs = []
     isr_funcs = []
     for fn in funcs:
+        if fn.original_name == "__bad_interrupt":  # обработчик по умолчанию добавляет сам crt
+            continue
         rn = db.resolve_function_name(fn.address_hex)
         eff = str(rn["name"] or fn.original_name)
         if fn.original_name.startswith(("ISR_", "__vector_")) and arch == "avr":

@@ -494,7 +494,9 @@ class AnalysisDB:
             if existing is not None:
                 updated = existing.model_copy(
                     update={
-                        "original_name": existing.original_name or name,
+                        # старые дизассемблеры называли общий обработчик именем свободного вектора
+                        "original_name": name if name == "__bad_interrupt" and existing.original_name.startswith("ISR_")
+                        else existing.original_name or name,
                         "callers": list(callers) if callers else existing.callers,
                         "callees": list(callees) if callees else existing.callees,
                         "is_entry": existing.is_entry or is_entry,

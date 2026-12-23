@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -42,6 +43,12 @@ _INST_PATTERN = re.compile(
     r"^\s*([0-9a-fA-F]+):\s+([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s+(\S+)(?:\s+(.*))?$"
 )
 _ELIDED_ZEROS_PATTERN = re.compile(r"^\s*\.\.\.\s*$")
+# Команда, обрезанная концом образа: вместо неё objdump пишет «Address ... is out of bounds».
+_TRUNCATED_PATTERN = re.compile(
+    r"^([ \t]*([0-9a-fA-F]+):\t)((?:[0-9a-fA-F]{2} )+)[ \t]*Address 0x[0-9a-fA-F]+ is out of bounds\..*$",
+    re.MULTILINE,
+)
+_MIN_ERASED_RUN = 32  # байт 0xFF подряд: в листинге одной строкой .fill
 _HEX_ADDR_PATTERN = re.compile(r"0x([0-9a-fA-F]+)")
 _REL_OFFSET_PATTERN = re.compile(r"\.\s*([+-]\s*\d+)")
 _DANGEROUS_ASM_DIRECTIVE_PATTERN = re.compile(r"(?im)^\s*\.(?:incbin|include)\b")
@@ -54,6 +61,25 @@ _SUBPROCESS_TIMEOUT_SEC = 60
 
 def _win_creation_flags() -> int:
     return 0x08000000 if sys.platform == "win32" else 0
+
+
+def _objdump_machine(avr_arch: str) -> str:
+    """Имя архитектуры для ``avr-objdump -m``.
+
+    BFD разбирает avr5/avr51/avr6 как номер машины, а имя avrxmegaN не знает:
+    у него номер 100 + N (ATmega4809 — avrxmega3, это ``avr:103``).
+    """
+    match = re.fullmatch(r"avrxmega(\d)", avr_arch.lower())
+    return f"avr:{100 + int(match.group(1))}" if match else avr_arch
+
+
+def _truncated_as_data(objdump_text: str, end: int) -> str:
+    """Команду, не уместившуюся до конца образа, выдаёт как данные — только её настоящие байты."""
+    def as_data(match: "re.Match[str]") -> str:
+        real = match.group(3).split()[:max(0, end - int(match.group(2), 16))]
+        return f"{match.group(1)}{' '.join(real)} \t.word" if real else ""
+
+    return _TRUNCATED_PATTERN.sub(as_data, objdump_text)
 
 
 def _unsupported_mnemonics(avr_arch: str) -> frozenset[str]:
@@ -138,6 +164,48 @@ def _extract_segments_from_asm(asm_text: str) -> List[Dict[str, Any]]:
             if _SAFE_SECTION_NAME_PATTERN.match(sec_name) and sec_addr >= 0:
                 result.append({"name": sec_name, "start": sec_addr})
     return result
+
+
+def _erased_runs(
+    instructions: List[Tuple[int, List[str], str, str, str, bool]],
+    sections: Dict[int, str],
+    breaks: set[int],
+) -> Dict[int, Tuple[int, int]]:
+    """Длинные участки стёртой flash: {первый индекс: (индекс после, байт)}.
+
+    Участок не проходит через метки и векторы (``breaks``), но может начинаться с них.
+    """
+    runs: Dict[int, Tuple[int, int]] = {}
+    index = 0
+    while index < len(instructions):
+        addr, tokens, *_, is_raw = instructions[index]
+        end, size = index, 0
+        while end < len(instructions):
+            current, current_tokens, *_, current_raw = instructions[end]
+            if not (current_raw and current == addr + size and all(b == "ff" for b in current_tokens)
+                    and sections.get(current) == sections.get(addr) and (end == index or current not in breaks)):
+                break
+            size += len(current_tokens)
+            end += 1
+        if size >= _MIN_ERASED_RUN:
+            runs[index] = (end, size)
+        index = max(end, index + 1)
+    return runs
+
+
+def _drop_alignment_byte(output: Path, start: int, size: int) -> None:
+    """Убирает 0x00, которым линкер выравнивает .text нечётной длины (только в конце образа)."""
+    if size % 2 == 0:
+        return
+    if is_hex_path(output):
+        image, _ = load_intel_hex(output)
+        if image.maxaddr() == start + size and image[start + size] == 0:
+            del image[start + size]
+            image.write_hex_file(str(output))
+        return
+    data = output.read_bytes()
+    if len(data) == size + 1 and data[-1] == 0:
+        output.write_bytes(data[:-1])
 
 
 class AVRBackend(BaseBackend):
@@ -227,7 +295,7 @@ class AVRBackend(BaseBackend):
     def _run_objdump(self, avr_arch: str, base_addr: int, bin_file: Path) -> str:
         cmd = [
             str(self.tools.avr_objdump),
-            "-m", avr_arch,
+            "-m", _objdump_machine(avr_arch),
             "-D",
             "-z",  # не сворачивать нулевые блоки в '...'
             "-b", "binary",
@@ -251,7 +319,24 @@ class AVRBackend(BaseBackend):
 
         if proc.returncode != 0:
             raise RuntimeError(f"avr-objdump вернул ошибку: {proc.stderr.strip()}")
-        return proc.stdout
+        return _truncated_as_data(proc.stdout, base_addr + bin_file.stat().st_size)
+
+    def _section_size(self, obj_file: Path, name: str) -> Optional[int]:
+        if not self.tools.avr_objdump:
+            return None
+        try:
+            proc = subprocess.run(
+                [str(self.tools.avr_objdump), "-h", str(obj_file)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
+                creationflags=_win_creation_flags(), timeout=_SUBPROCESS_TIMEOUT_SEC,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        for line in proc.stdout.splitlines():
+            parts = line.split()
+            if len(parts) > 2 and parts[1] == name:
+                return int(parts[2], 16)
+        return None
 
     def disassemble(
         self,
@@ -440,6 +525,12 @@ class AVRBackend(BaseBackend):
             if vec_name == "RESET":
                 assign_label(target, "reset_handler")
 
+        # Свободные векторы ведут на общий переход (jmp 0 или jmp __vector_default).
+        shared = Counter(target for _vec, vec_name, target in vector_targets if vec_name != "RESET")
+        for target, count in shared.most_common():
+            if count > 1 and insn_by_addr[target][2] in ("jmp", "rjmp"):
+                assign_label(target, "__bad_interrupt")
+
         # 2. Остальные векторы прерываний -> ISR_<NAME>
         for vec_addr, vec_name, target in vector_targets:
             if vec_name != "RESET":
@@ -461,7 +552,7 @@ class AVRBackend(BaseBackend):
         # Определяем принадлежность инструкции к функции по ближайшему предыдущему entry-label
         entry_addrs = sorted(
             a for a, nm in labels.items()
-            if nm == "reset_handler" or nm.startswith(("ISR_", "sub_"))
+            if nm in ("reset_handler", "__bad_interrupt") or nm.startswith(("ISR_", "sub_"))
         )
 
         def enclosing_func_name(insn_addr: int) -> str:
@@ -523,7 +614,11 @@ class AVRBackend(BaseBackend):
         asm_out.append("__vectors:")
 
         current_sec = first_sec_name
-        for addr, byte_tokens, mnem, ops, comment, is_raw_data in instructions:
+        erased = _erased_runs(instructions, insn_section, set(labels) | set(active_vectors))
+        skip_until = 0
+        for index, (addr, byte_tokens, mnem, ops, comment, is_raw_data) in enumerate(instructions):
+            if index < skip_until:
+                continue
             sec = insn_section.get(addr, first_sec_name)
             if sec != current_sec:
                 asm_out.append("")
@@ -532,6 +627,13 @@ class AVRBackend(BaseBackend):
 
             if addr in labels:
                 asm_out.append(f"\n{labels[addr]}:")
+
+            if index in erased:
+                skip_until, size = erased[index]
+                asm_out.append(
+                    f"    .fill {size}, 1, 0xff  ; 0x{addr:04X}: erased flash 0x{addr:04X}..0x{addr + size - 1:04X}"
+                )
+                continue
 
             vec_note = f"  ; Vector 0x{addr:04X}: {active_vectors[addr]}" if addr in active_vectors else ""
 
@@ -722,7 +824,10 @@ class AVRBackend(BaseBackend):
 
             if p_copy.returncode != 0:
                 return {"success": False, "output_path": None, "error": f"Ошибка avr-objcopy:\n{p_copy.stderr}"}
+            text_size = self._section_size(obj_file, ".text")
 
+        if text_size is not None:
+            _drop_alignment_byte(out_p, dict(normalized_segments).get(".text", 0), text_size)
         return {"success": True, "output_path": out_p, "error": ""}
 
     # Алиас для обратной совместимости (возвращает кортеж)
