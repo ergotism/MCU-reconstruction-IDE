@@ -306,10 +306,10 @@ index c380e1a..cdbb89b 100644
          void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..7a949c1
+index 0000000..39ebc41
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,319 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -421,7 +421,7 @@ index 0000000..7a949c1
 +    if (mode == "--mcu-ide-capabilities") {
 +        QJsonObject caps{{"protocol", protocol}, {"fresh_instance", true},
 +            {"simulated_time", true}, {"digital_inputs", true}, {"vcd_capture", true},
-+            {"serial_uart", true},
++            {"serial_uart", true}, {"serial_timestamps", true},
 +            {"mcus", QJsonArray{"atmega328p", "atmega2560"}}};
 +        std::printf("%s\n", QJsonDocument(caps).toJson(QJsonDocument::Compact).constData());
 +        return 0;
@@ -473,6 +473,7 @@ index 0000000..7a949c1
 +    SerialTerm* terminal = nullptr;
 +    QJsonArray serialInputs;
 +    QByteArray serialTx;
++    QByteArray serialTimePs; // one little-endian uint64 per decoded byte
 +    QJsonArray appliedSerial;
 +    bool serialOverflow = false;
 +    quint64 captureFromPs = 0;
@@ -557,9 +558,14 @@ index 0000000..7a949c1
 +        it.value()->pin->getEnode()->voltChangedCallback(it.value().get());
 +    }
 +    if (terminal) terminal->setCapture([&](uint8_t byte){
-+        if (sim->circTime() - 1 < captureFromPs) return;
-+        if (serialTx.size() >= 65536) serialOverflow = true;
-+        else serialTx.append(char(byte));
++        // The solver's first tick is the reset edge; use the same origin as
++        // the VCD and requested input times. Avoid unsigned underflow at zero.
++        const quint64 tick = sim->circTime();
++        const quint64 at = tick ? tick - 1 : 0;
++        if (at < captureFromPs) return;
++        if (serialTx.size() >= 65536) { serialOverflow = true; return; }
++        serialTx.append(char(byte));
++        for (int i=0; i<8; ++i) serialTimePs.append(char((at >> (8*i)) & 0xFF));
 +    });
 +    if (!sim->advanceControlled(2)) return fail("Simulation failed at reset");
 +    for (auto it=samples.begin(); it!=samples.end(); ++it) {
@@ -611,6 +617,7 @@ index 0000000..7a949c1
 +        reply.insert("serial_terminal_id", uart.value("terminal_id"));
 +        reply.insert("serial_baudrate", uart.value("baudrate"));
 +        reply.insert("serial_tx_hex", QString::fromLatin1(serialTx.toHex()));
++        reply.insert("serial_tx_time_ps_le64_hex", QString::fromLatin1(serialTimePs.toHex()));
 +    }
 +    std::printf("%s\n", QJsonDocument(reply).toJson(QJsonDocument::Compact).constData());
 +    std::fflush(stdout);

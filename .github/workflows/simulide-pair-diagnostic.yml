@@ -134,6 +134,10 @@ jobs:
                   if 'serial_original_text' in comparison:
                       detail += '; ref UART=' + repr(comparison['serial_original_text'][:100])
                       detail += '; candidate UART=' + repr(comparison['serial_reconstructed_text'][:100])
+                      if comparison.get('serial_timestamps_available'):
+                          for name in ('original', 'reconstructed'):
+                              times = comparison[f'serial_{name}_time_ps']
+                              detail += f'; {name} TX ps={times[:8]} (count={len(times)})'
               print(f"::notice title={label} status {report['status']}::{detail[:900]}")
               if report['original_sha256'] == report['candidate_sha256']:
                   raise SystemExit('Identical inputs are not an independent comparison')

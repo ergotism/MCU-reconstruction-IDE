@@ -29,8 +29,8 @@ def _sha256(path: Path) -> str:
 def require_uart_transcript(received: bytes, fragments: list[str]) -> None:
     """Each expected fragment must occupy its own ordered span of the TX stream.
 
-    This cannot establish *which* RX event caused a fragment: output byte
-    timestamps are not available in runner-v1. Do not infer causality here.
+    Ordered fragments alone cannot establish which RX event caused a response.
+    Even with byte timestamps, temporal order is not proof of causality.
     """
     offset = 0
     for index, required in enumerate(fragments, start=1):
@@ -41,6 +41,24 @@ def require_uart_transcript(received: bytes, fragments: list[str]) -> None:
                 f"UART-ответ не содержит ожидаемый фрагмент #{index} "
                 f"в заданном порядке: {required!r}")
         offset = found + len(needle)
+
+
+def decode_uart_times(reply: dict, byte_count: int, duration_s: float,
+                      capture_from_s: float) -> list[int]:
+    """Validate one simulated picosecond timestamp per TX byte (LE uint64 hex)."""
+    raw = reply.get("serial_tx_time_ps_le64_hex")
+    if not isinstance(raw, str) or len(raw) != 16 * byte_count:
+        raise SimulIDEError("Runner не подтвердил метку времени каждого UART-байта.")
+    try:
+        packed = bytes.fromhex(raw)
+    except ValueError as exc:
+        raise SimulIDEError("Runner вернул неверные метки времени UART.") from exc
+    times = [int.from_bytes(packed[i:i+8], "little") for i in range(0, len(packed), 8)]
+    lower = math.ceil(capture_from_s * 1e12) - 1  # solver tick may round by 1 ps
+    upper = math.ceil(duration_s * 1e12)
+    if any(t < lower or t > upper or (i and t < times[i-1]) for i, t in enumerate(times)):
+        raise SimulIDEError("Метки UART не упорядочены или выходят за время захвата.")
+    return times
 
 
 def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
@@ -210,6 +228,7 @@ class SimulIDEAutomation:
         root = Path(output_dir) / uuid.uuid4().hex[:12]
         suffix = source.suffix.lower()
         runs = []
+        uart_times: list[list[int]] = []
         for label, firmware in (("original", original), ("reconstructed", reconstructed)):
             if _sha256(source) != template_hash:
                 raise SimulIDEError("Исходная схема изменилась между запусками.")
@@ -246,6 +265,11 @@ class SimulIDEAutomation:
                 if not received or len(received) > 65536:
                     raise SimulIDEError("UART-ответ отсутствует или превышен лимит.")
                 require_uart_transcript(received, uart["required_outputs"])
+                if caps.get("serial_timestamps") is True:
+                    uart_times.append(decode_uart_times(reply, len(received), plan["duration_s"],
+                                                        uart["capture_from_s"]))
+                elif "serial_tx_time_ps_le64_hex" in reply:
+                    raise SimulIDEError("Runner вернул UART-метки без заявленной возможности.")
             runs.append({"label": label, "prepared": prepared, "request": request, "response": reply})
         result = compare_vcd(runs[0]["request"]["output_vcd"], runs[1]["request"]["output_vcd"],
                              tolerance_s=plan["tolerance_s"], signal_map=plan["channels"])
@@ -263,12 +287,24 @@ class SimulIDEAutomation:
             result["serial_reconstructed_hex"] = right.hex()
             result["serial_original_text"] = left.decode("ascii", errors="replace")
             result["serial_reconstructed_text"] = right.decode("ascii", errors="replace")
+            result["serial_timestamps_available"] = len(uart_times) == 2
+            if uart_times:
+                result["serial_original_time_ps"] = uart_times[0]
+                result["serial_reconstructed_time_ps"] = uart_times[1]
+                # Per-byte timing is diagnostic, not an automatic timing PASS:
+                # no UART timing tolerance is specified by this scenario.
+                result["serial_timing_note"] = ("Decoded TX byte times in simulated ps; "
+                                                "temporal order alone does not prove RX causality.")
             if left != right:
                 first_difference = next((i for i, (a, b) in enumerate(zip(left, right)) if a != b),
                                         min(len(left), len(right)))
                 result["mismatches"].append({"signal": "UART", "field": "bytes",
                                              "first_difference_byte": first_difference,
                                              "original_length": len(left), "reconstructed_length": len(right),
+                                             "original_first_difference_time_ps":
+                                                 (uart_times[0][first_difference] if uart_times and first_difference < len(left) else None),
+                                             "reconstructed_first_difference_time_ps":
+                                                 (uart_times[1][first_difference] if uart_times and first_difference < len(right) else None),
                                              "original_prefix_hex": left[:128].hex(),
                                              "reconstructed_prefix_hex": right[:128].hex()})
                 result["mismatch_count"] += 1
