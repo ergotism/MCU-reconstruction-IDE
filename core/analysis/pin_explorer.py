@@ -8,23 +8,62 @@
 """
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple, Union
 
-from core.analysis.analysis_db import AnalysisDB
+from core.analysis.avr_jump_tables import (
+    Instruction, is_trampoline, previous_address, switch_targets, table_jump, table_jump_before,
+)
 from core.analysis.avr_semantics import execute_alu
-from core.analysis.dataflow import parse_disp_operand, parse_imm, parse_ptr_operand, parse_reg, resolve_branch_target
-from core.analysis.static_analyzer import AnalysisContext, _parse_asm_into_context
+from core.analysis.dataflow import parse_disp_operand, parse_imm, parse_ptr_operand, parse_reg
 
-_ADMUX, _ADCSRA, UCSR0B, SPCR, TWCR = 0x7C, 0x7A, 0xC1, 0x4C, 0xBC
+_ADMUX, _ADCSRB, _ADCSRA, SPCR, TWCR = 0x7C, 0x7B, 0x7A, 0x4C, 0xBC
 EIMSK, PCICR = 0x3D, 0x68
-PCMSK = {0x6B: (0, "B"), 0x6C: (1, "C"), 0x6D: (2, "D")}
-_PWM = {
-    0x44: ((7, "D", 6), (6, "D", 6), (5, "D", 5), (4, "D", 5)),     # TCCR0A
-    0x80: ((7, "B", 1), (6, "B", 1), (5, "B", 2), (4, "B", 2)),     # TCCR1A
-    0xB0: ((7, "B", 3), (6, "B", 3), (5, "D", 3), (4, "D", 3)),     # TCCR2A
-}
-_SPL, _SPH, _SREG, _RAMPZ = 0x5D, 0x5E, 0x5F, 0x5B
+_SPL, _SPH, _SREG, _RAMPZ, _EIND = 0x5D, 0x5E, 0x5F, 0x5B, 0x5C
+
+
+class Peripherals(NamedTuple):
+    """Выводы аппаратных блоков семейства AVR; регистры — адреса в памяти данных."""
+    pwm: Dict[int, tuple]    # TCCRnA -> ((бит COMnx, порт, бит порта), ...)
+    uarts: tuple             # (UCSRnB, вывод RX, вывод TX)
+    spi: tuple               # выводы SS, MOSI, MISO, SCK
+    i2c: tuple               # выводы SDA, SCL
+    extint: tuple            # выводы INT0, INT1, ...
+    pcint: Dict[int, tuple]  # PCMSKn -> (бит PCIEn, выводы битов маски 0..7)
+    adc: tuple               # вывод каждого канала; старше 8 каналов — бит MUX5 в ADCSRB
+
+
+def _port(letter: str, bits=range(8)) -> tuple:
+    return tuple((letter, bit) for bit in bits)
+
+
+def _compare(*outputs: Tuple[str, int]) -> tuple:
+    """Биты COMnA1:0, COMnB1:0, COMnC1:0 регистра TCCRnA и управляемые ими выводы."""
+    return tuple((7 - 2 * channel - half, port, bit)
+                 for channel, (port, bit) in enumerate(outputs) for half in (0, 1))
+
+
+M328 = Peripherals(
+    pwm={0x44: _compare(("D", 6), ("D", 5)), 0x80: _compare(("B", 1), ("B", 2)),
+         0xB0: _compare(("B", 3), ("D", 3))},
+    uarts=((0xC1, ("D", 0), ("D", 1)),),
+    spi=(("B", 2), ("B", 3), ("B", 4), ("B", 5)),
+    i2c=(("C", 4), ("C", 5)),
+    extint=(("D", 2), ("D", 3)),
+    pcint={0x6B: (0, _port("B")), 0x6C: (1, _port("C")), 0x6D: (2, _port("D"))},
+    adc=_port("C", range(6)) + (("ADC", 6), ("ADC", 7)),
+)
+MEGA = Peripherals(
+    pwm={0x44: _compare(("B", 7), ("G", 5)), 0x80: _compare(("B", 5), ("B", 6), ("B", 7)),
+         0xB0: _compare(("B", 4), ("H", 6)), 0x90: _compare(("E", 3), ("E", 4), ("E", 5)),
+         0xA0: _compare(("H", 3), ("H", 4), ("H", 5)), 0x120: _compare(("L", 3), ("L", 4), ("L", 5))},
+    uarts=((0xC1, ("E", 0), ("E", 1)), (0xC9, ("D", 2), ("D", 3)),
+           (0xD1, ("H", 0), ("H", 1)), (0x131, ("J", 0), ("J", 1))),
+    spi=(("B", 0), ("B", 2), ("B", 3), ("B", 1)),
+    i2c=(("D", 1), ("D", 0)),
+    extint=_port("D", range(4)) + _port("E", range(4, 8)),
+    pcint={0x6B: (0, _port("B")), 0x6C: (1, (("E", 0),) + _port("J", range(7))), 0x6D: (2, _port("K"))},
+    adc=_port("F") + _port("K"),
+)
 
 # В точке слияния регистр или ячейка, принявшие больше значений, становятся
 # неизвестными (счётчики задержек); реже меняющиеся (номер пина) сохраняются.
@@ -165,38 +204,6 @@ def _bit(v: Value, bit: int) -> Optional[int]:
     return 1 if ones & mask else 0 if zeros & mask else None
 
 
-# --- разбор ASM --------------------------------------------------------------
-
-class _Insn(NamedTuple):
-    mnemonic: str
-    operands: Tuple[str, ...]
-    size: int
-    target: Optional[int]
-
-
-_TWO_WORDS = {"call", "jmp", "lds", "sts"}
-
-
-def parse_instructions(raw_asm: str, mcu_type: str, f_cpu: int, hw) -> Dict[int, _Insn]:
-    ctx = AnalysisContext(raw_asm, AnalysisDB(mcu_type=mcu_type, architecture="avr"),
-                          mcu_type=mcu_type, architecture="avr", f_cpu=f_cpu, hw_defs=hw)
-    _parse_asm_into_context(ctx)
-    labels = {name: int(address, 16) for name, address in ctx.label_to_addr.items()
-              if str(address).lower().startswith("0x")}
-    result: Dict[int, _Insn] = {}
-    for item in ctx.instructions:
-        if item.is_raw:
-            continue
-        mnemonic = item.mnemonic.lower()
-        target = None
-        if mnemonic in ("jmp", "rjmp", "call", "rcall") or mnemonic.startswith("br"):
-            jump = replace(item, operands=item.operands[1:]) if mnemonic in ("brbs", "brbc") else item
-            target = resolve_branch_target(jump, labels)
-        result.setdefault(int(item.addr), _Insn(
-            mnemonic, tuple(item.operands), 4 if mnemonic in _TWO_WORDS else 2, target))
-    return result
-
-
 # --- состояние исполнения ----------------------------------------------------
 
 class _Frame(NamedTuple):
@@ -211,8 +218,8 @@ _CALL_SAVED = tuple(range(2, 18)) + (28, 29)
 
 
 class _State:
-    __slots__ = ("regs", "flags", "sp", "low", "base", "delta", "clobbered", "mux", "rampz", "stack", "root",
-                 "main", "no_pin")
+    __slots__ = ("regs", "flags", "sp", "low", "base", "delta", "clobbered", "mux", "adcsrb", "rampz", "stack",
+                 "root", "main", "no_pin")
 
     def __init__(self, root: int, base: dict, sp: int, main: bool = False):
         self.regs: list = [UNKNOWN] * 32
@@ -223,6 +230,7 @@ class _State:
         self.delta: dict = {}
         self.clobbered = False  # была запись по неизвестному адресу
         self.mux: Value = 0     # ADMUX после сброса
+        self.adcsrb: Value = 0  # ADCSRB: бит MUX5 выбирает каналы 8..15
         self.rampz: Value = 0
         self.stack: Tuple[_Frame, ...] = ()
         self.root = root
@@ -232,12 +240,12 @@ class _State:
     def copy(self) -> "_State":
         other = _State.__new__(_State)
         other.regs, other.flags, other.delta = list(self.regs), list(self.flags), dict(self.delta)
-        for name in ("sp", "low", "base", "clobbered", "mux", "rampz", "stack", "root", "main", "no_pin"):
+        for name in ("sp", "low", "base", "clobbered", "mux", "adcsrb", "rampz", "stack", "root", "main", "no_pin"):
             setattr(other, name, getattr(self, name))
         return other
 
     def snapshot(self) -> tuple:
-        return (tuple(self.regs), tuple(self.flags), self.sp, self.clobbered, self.mux, self.rampz,
+        return (tuple(self.regs), tuple(self.flags), self.sp, self.clobbered, self.mux, self.adcsrb, self.rampz,
                 frozenset(self.delta.items()), self.no_pin)
 
 
@@ -296,9 +304,19 @@ class _Point:
 
 
 class Explorer:
-    def __init__(self, insns: Dict[int, _Insn], flash: Dict[int, int], hw, isr_roots: List[int],
-                 should_stop: Optional[Callable[[], bool]] = None):
+    def __init__(self, insns: Dict[int, Instruction], flash: Dict[int, int], hw, isr_roots: List[int],
+                 should_stop: Optional[Callable[[], bool]] = None, chip: Peripherals = M328,
+                 return_size: int = 2):
         self.should_stop = should_stop
+        self.chip = chip
+        self.pcint, self.pwm = chip.pcint, chip.pwm
+        # регистры, установленные биты которых включают аппаратный блок
+        self.enable_registers = frozenset((SPCR, TWCR, EIMSK, PCICR, *(ucsrb for ucsrb, _, _ in chip.uarts)))
+        # MUX5 в ADCSRB остаётся 0, если программа этот регистр не пишет (только командой sts)
+        self.writes_adcsrb = any(insn.mnemonic == "sts" and parse_imm(insn.operands[0]) == _ADCSRB
+                                 for insn in insns.values())
+        self.return_size = return_size  # байт адреса возврата в стеке: 3 при flash больше 128 КБ
+        self.extended_jumps = True      # EIND не меняется: eijmp/eicall идут по адресу Z
         self.insns = insns
         self.flash = flash
         self.sram_start = hw.sram_start
@@ -324,7 +342,7 @@ class Explorer:
         self.may_values: Dict[int, Set[int]] = {}
         self.unknown_cells: Set[int] = set()
         self.pairs: Dict[int, Set[int]] = {}  # 16-битные значения, записанные двумя байтами подряд
-        self.last_store: Tuple[int, Value] = (-1, UNKNOWN)
+        self.last_store: tuple = (-1, UNKNOWN, -1, ())  # адрес, значение, место и стек записи
         self.consulted: Set[int] = set()  # ячейки, чьи значения влияли на разбор
         self.image: Dict[int, Value] = {}
         self.data_bytes: Set[int] = set()
@@ -338,7 +356,7 @@ class Explorer:
             if insn.target is not None:
                 points.add(insn.target)
                 points.add(address + insn.size)
-            elif insn.mnemonic in ("cpse", "sbrc", "sbrs", "sbic", "sbis", "icall"):
+            elif insn.mnemonic in ("cpse", "sbrc", "sbrs", "sbic", "sbis", "icall", "eicall"):
                 points.update((address + 2, address + 4, address + 6))
         return points
 
@@ -370,6 +388,8 @@ class Explorer:
                 base = {a: v for a, v in self.image.items() if a not in volatile}
                 state = _State(root, base, _ISR_STACK, main=True)
                 state.mux = state.rampz = UNKNOWN
+                if self.writes_adcsrb:
+                    state.adcsrb = UNKNOWN
                 state.clobbered = ("unknown_store",) in self.events
                 self._explore(root, state, written_by_isr)
             self.isr_written = written_by_isr
@@ -458,7 +478,8 @@ class Explorer:
         state = point.merged.pop(key, None)
         if state is None:
             state = template.copy()
-            regs, flags, state.sp, state.clobbered, state.mux, state.rampz, delta, state.no_pin = snapshot
+            regs, flags, state.sp, state.clobbered, state.mux, state.adcsrb, state.rampz, delta, state.no_pin = \
+                snapshot
             state.regs, state.flags, state.delta = list(regs), list(flags), dict(delta)
         else:
             state = state.copy()
@@ -493,13 +514,14 @@ class Explorer:
             return False
         if any(g is not None and g != s for g, s in zip(general.flags, st.flags)):
             return False
-        if not _covers(general.mux, st.mux) or not _covers(general.rampz, st.rampz):
+        if not _covers(general.mux, st.mux) or not _covers(general.adcsrb, st.adcsrb) \
+                or not _covers(general.rampz, st.rampz):
             return False
         return all(_covers(self._lookup(general, a), self._lookup(st, a))
                    for a in set(general.delta) | set(st.delta))
 
     def _merge_into(self, merged: _State, snapshot: tuple) -> None:
-        regs, flags, sp, clobbered, mux, rampz, delta, no_pin = snapshot
+        regs, flags, sp, clobbered, mux, adcsrb, rampz, delta, no_pin = snapshot
         merged.no_pin = merged.no_pin and no_pin
         merged.regs = list(map(_join, merged.regs, regs))
         merged.flags = [a if a == b else None for a, b in zip(merged.flags, flags)]
@@ -510,7 +532,8 @@ class Explorer:
         joined = {a: _join(self._lookup(merged, a), self._lookup(other, a)) for a in keys}
         merged.clobbered = merged.clobbered or clobbered
         merged.delta = joined
-        merged.mux, merged.rampz = _join(merged.mux, mux), _join(merged.rampz, rampz)
+        merged.mux, merged.adcsrb = _join(merged.mux, mux), _join(merged.adcsrb, adcsrb)
+        merged.rampz = _join(merged.rampz, rampz)
 
     # --- события -------------------------------------------------------------
 
@@ -556,7 +579,7 @@ class Explorer:
                 elif st.flags[flag] == 1:
                     ones |= 1 << index
             return _make(zeros, ones)
-        if address in self.ports or address in PCMSK:
+        if address in self.ports or address in self.pcint:
             return Sym(same=0xFF, origin=address)
         if address == _ADMUX:
             return st.mux
@@ -592,24 +615,32 @@ class Explorer:
         ones = _parts(value)[1]
         if address == _ADMUX:
             st.mux = value
-            self._event(("admux", self._channel(value)), pc, st)
+            self._event(("admux", self._channel(st)), pc, st)
         elif address == _ADCSRA and ones & 0x60:  # ADSC или автозапуск
-            self._event(("adc", self._channel(st.mux)), pc, st)
+            if ones & 0x20:  # ADATE: дальше канал меняют без нового запуска
+                self._event(("adc_auto",), pc, st)
+            self._event(("adc", self._channel(st)), pc, st)
+        elif address == _ADCSRB:
+            st.adcsrb = value
         elif address == _RAMPZ:
             st.rampz = value
-        elif address in (UCSR0B, SPCR, TWCR, EIMSK, PCICR):
+        elif address == _EIND:
+            if value != 0:
+                self.extended_jumps = False
+        elif address in self.enable_registers:
             for bit in range(8):
                 if ones >> bit & 1:
                     self._event(("reg", address, bit), pc, st)
-        elif address in PCMSK:
+        elif address in self.pcint:
+            group = self.pcint[address][0]
             zeros, ones, same = _parts(value)[:3]
             for bit in range(8):
                 if ones >> bit & 1:
-                    self._event(("pcint", PCMSK[address][0], bit), pc, st)
+                    self._event(("pcint", group, bit), pc, st)
                 elif not (zeros | same) >> bit & 1:
-                    self._event(("pcint_runtime", PCMSK[address][0]), pc, st)
-        elif address in _PWM:
-            for bit, letter, pin in _PWM[address]:
+                    self._event(("pcint_runtime", group), pc, st)
+        elif address in self.pwm:
+            for bit, letter, pin in self.pwm[address]:
                 if ones >> bit & 1:
                     self._event(("pwm", letter, pin), pc, st)
         if address >= self.sram_start:
@@ -626,13 +657,14 @@ class Explorer:
                     values.add(value)
             else:
                 self.unknown_cells.add(address)
-            other_address, other = self.last_store
+            other_address, other, other_pc, other_stack = self.last_store
             startup = not st.stack and not st.main and not self._in_isr  # копия .data и обнуление .bss
+            # 16-битное значение пишется соседними командами одной функции
             if abs(other_address - address) == 1 and type(value) is int and type(other) is int \
-                    and not startup:
+                    and 0 < pc - other_pc <= 16 and other_stack == st.stack and not startup:
                 low, high = (value, other) if address < other_address else (other, value)
                 self.pairs.setdefault(min(address, other_address), set()).add(high << 8 | low)
-            self.last_store = (address, value)
+            self.last_store = (address, value, pc, st.stack)
 
     def _stored(self, cell: Optional[int]) -> Set[int]:
         """Все константы, которые программа кладёт в ячейку SRAM; пусто, если бывает и другое."""
@@ -672,15 +704,20 @@ class Explorer:
     def _resolve_mask(self, value: Value, other: Value) -> Value:
         """Маска бита, сохранённая в переменной, когда вторая сторона операции — регистр порта."""
         if type(value) is int or type(other) is int or (
-                other.origin not in self.ports and other.origin not in PCMSK):
+                other.origin not in self.ports and other.origin not in self.pcint):
             return value
         found = self._stored(value.source) - {0}
         return found.pop() if len(found) == 1 else value
 
-    @staticmethod
-    def _channel(mux: Value) -> Optional[int]:
-        zeros, ones = _parts(mux)[:2]
-        return ones & 0x0F if (zeros | ones) & 0x0F == 0x0F else None
+    def _channel(self, st: _State) -> Optional[int]:
+        """Выбранный вход АЦП; None, если он неизвестен или это не одиночный вход."""
+        zeros, ones = _parts(st.mux)[:2]
+        if len(self.chip.adc) <= 8:
+            return ones & 0x0F if (zeros | ones) & 0x0F == 0x0F else None
+        high_zeros, high_ones = _parts(st.adcsrb)[:2]
+        if (zeros | ones) & 0x1F != 0x1F or ones & 0x18 or not (high_zeros | high_ones) & 0x08:
+            return None
+        return ones & 0x07 | high_ones & 0x08
 
     def _port_write(self, address: int, value: Value, pc: int, st: _State) -> None:
         letter, kind = self.ports[address]
@@ -706,6 +743,9 @@ class Explorer:
         """Чтение (value is None) или запись по указателю."""
         if type(pointer) is int and type(high) is int:
             address = pointer | (high << 8)
+            if st.no_pin and address in self.ports:
+                # digitalWrite/Read(255) читает за концом таблиц пинов: адрес порта случайный
+                return UNKNOWN if value is None else value
             if value is None:
                 return self._read(address, pc, st)
             self._write(address, value, pc, st)
@@ -725,13 +765,6 @@ class Explorer:
                 self._event(("unknown_port",), pc, st)
         return value
 
-    def _previous(self, address: int) -> Optional[int]:
-        for size in (2, 4):
-            insn = self.insns.get(address - size)
-            if insn is not None and insn.size == size:
-                return address - size
-        return None
-
     def _looks_like_port_write(self, pc: int, st: _State) -> bool:
         """``*p |= mask`` по указателю, прочитанному из переменной, а не вычисленному:
         так меняют порт, выбранный во время работы (массивы элементов это не делают)."""
@@ -741,7 +774,7 @@ class Explorer:
             return False
         source, changed, address = parse_reg(insn.operands[1]), False, pc
         for _ in range(4):
-            address = self._previous(address)
+            address = previous_address(self.insns, address)
             if address is None:
                 return False
             m, ops = self.insns[address].mnemonic, self.insns[address].operands
@@ -759,7 +792,7 @@ class Explorer:
         for _ in range(24):
             if frames and address == frames[-1].target:
                 address = frames.pop().call
-            address = self._previous(address)
+            address = previous_address(self.insns, address)
             if address is None:
                 return False
             m, ops = self.insns[address].mnemonic, self.insns[address].operands
@@ -818,7 +851,7 @@ class Explorer:
             self.image = dict(st.base)  # последним вызовом из reset будет main
         frame = _Frame(pc, target, ret, tuple(st.regs[i] for i in _CALL_SAVED), st.sp)
         if st.sp is not None:
-            st.sp -= 2
+            st.sp -= self.return_size
             st.low = min(st.low, st.sp)
         st.stack = st.stack + (frame,)
         return target
@@ -960,18 +993,18 @@ class Explorer:
                     work.extend((address + 4, address + 6))
                 if insn.target is not None and m not in ("call", "rcall"):
                     work.append(insn.target)
-                if m not in ("ret", "reti", "rjmp", "jmp", "ijmp"):
+                if m not in ("ret", "reti", "rjmp", "jmp", "ijmp", "eijmp"):
                     work.append(address + insn.size)
             cached = cached or table and pointer  # таблица пинов Arduino и запись по указателю
             self.may_touch[entry] = cached
         return cached
 
     def _is_prologue_save(self, address: Optional[int]) -> bool:
-        """__prologue_saves__ из libgcc: push ..., выделение кадра и ijmp обратно."""
+        """__prologue_saves__ из libgcc: push ..., выделение кадра и ijmp (eijmp) обратно."""
         while address in self.insns and self.insns[address].mnemonic in ("push", "in", "sub", "sbc", "cli", "out"):
             address += 2
         insn = self.insns.get(address)
-        return insn is not None and insn.mnemonic == "ijmp" and \
+        return insn is not None and insn.mnemonic in ("ijmp", "eijmp") and \
             getattr(self.insns.get(address - 2), "mnemonic", "") == "out"
 
     def _clobber_call(self, st: _State) -> None:
@@ -1001,7 +1034,10 @@ class Explorer:
         st.no_pin = st.no_pin or (sentinel and values[0] == 0xFF)
 
     def _indirect(self, st: _State) -> List[int]:
-        """Цели icall/ijmp: точный Z или функции, чьи адреса программа кладёт в SRAM."""
+        """Цели icall/ijmp: точный Z или функции, чьи адреса программа кладёт в SRAM.
+
+        Для eicall/eijmp адрес тот же, пока в EIND остаётся 0 (так делает avr-gcc:
+        функции дальше 128 КБ вызываются через трамплины в начале flash)."""
         low, high = st.regs[30], st.regs[31]
         if type(low) is int and type(high) is int:
             return [(low | (high << 8)) * 2]
@@ -1011,20 +1047,29 @@ class Explorer:
         self.consulted.update(sources)
         lows = self.may_values.get(sources[0], set()) | {self.image.get(sources[0])}
         highs = self.may_values.get(sources[1], set()) | {self.image.get(sources[1])}
+        words = {h << 8 | l for l in lows if type(l) is int for h in highs if type(h) is int}
+        if sources[1] == sources[0] + 1 and sources[0] in self.pairs:
+            # указатель пишется целиком: байты разных записей не смешиваются
+            initial = self.image.get(sources[0]), self.image.get(sources[1])
+            words = set(self.pairs[sources[0]])
+            if type(initial[0]) is int and type(initial[1]) is int:
+                words.add(initial[1] << 8 | initial[0])
         return sorted(
-            address for address in {(h << 8 | l) * 2 for l in lows if type(l) is int
-                                    for h in highs if type(h) is int}
+            address for address in {word * 2 for word in words}
             if address and address in self.insns and self._is_function_start(address)
         )
 
-    def _is_trampoline(self, start: int, jump: int) -> bool:
-        return 0 <= jump - start <= 16 and all(
-            self.insns[a].mnemonic in ("add", "adc", "lsl", "rol", "lpm", "elpm", "mov", "movw", "ijmp")
-            for a in range(start, jump + 1, 2) if a in self.insns)
+    def _enter_cases(self, targets: List[int], st: _State, work: list) -> int:
+        st.regs[0] = st.regs[30] = st.regs[31] = UNKNOWN
+        if self.return_size == 3:
+            st.regs[24] = UNKNOWN
+        for target in targets[1:]:
+            work.append((target, st.copy()))
+        return targets[0]
 
     def _is_function_start(self, address: int) -> bool:
         previous = self.insns.get(address - 2) or self.insns.get(address - 4)
-        return previous is None or previous.mnemonic in ("ret", "reti", "jmp", "rjmp", "ijmp")
+        return previous is None or previous.mnemonic in ("ret", "reti", "jmp", "rjmp", "ijmp", "eijmp")
 
     def _skip(self, pc: int, st: _State, condition: Optional[bool], work: list) -> int:
         following = self.insns.get(pc + 2)
@@ -1034,7 +1079,7 @@ class Explorer:
             return pc + 2
         return target if condition else pc + 2
 
-    def _execute(self, insn: _Insn, pc: int, st: _State, work: list) -> Optional[int]:
+    def _execute(self, insn: Instruction, pc: int, st: _State, work: list) -> Optional[int]:
         m, ops = insn.mnemonic, insn.operands
         nxt = pc + insn.size
         r, f = st.regs, st.flags
@@ -1175,6 +1220,12 @@ class Explorer:
                 if ops and ops[-1] == "Z+":
                     step = (z_low | z_high << 8) + 1
                     r[30], r[31] = step & 0xFF, step >> 8 & 0xFF
+                    if m == "elpm" and step > 0xFFFF and type(st.rampz) is int:
+                        st.rampz = (st.rampz + 1) & 0xFF
+            elif ops and ops[-1] == "Z+":
+                r[30] = r[31] = _unknown(z_low, z_high)
+                if m == "elpm":
+                    st.rampz = UNKNOWN
             r[d if d is not None else 0] = value
         elif m == "push":
             if st.sp is not None:
@@ -1232,46 +1283,54 @@ class Explorer:
                 self._event(("read", letter, bit), pc, st)
             return self._skip(pc, st, None, work)
         elif m in ("rjmp", "jmp"):
-            return None if insn.target in (None, 0) else insn.target
+            if insn.target in (None, 0):
+                return None
+            if (type(r[30]) is not int or type(r[31]) is not int) and table_jump(self.insns, insn.target) is not None:
+                targets = switch_targets(self.insns, self.flash, pc)
+                if targets:
+                    return self._enter_cases(targets, st, work)
+            return insn.target
         elif m in ("call", "rcall"):
             if insn.target is None:
                 self._clobber_call(st)
                 return nxt
             if insn.target == nxt:  # rcall .+0: место в стеке
                 if st.sp is not None:
-                    st.sp -= 2
+                    st.sp -= self.return_size
                     st.low = min(st.low, st.sp)
                 return nxt
             return self._call(insn.target, pc, nxt, st)
-        elif m in ("icall", "ijmp"):
-            targets = self._indirect(st)
+        elif m in ("icall", "ijmp", "eicall", "eijmp"):
+            call = m.endswith("call")
+            usable = m[0] != "e" or self.extended_jumps
+            targets = self._indirect(st) if usable else []
+            if not targets and not call and usable:
+                start = table_jump_before(self.insns, pc)  # таблица, развёрнутая прямо в функции
+                cases = [] if start is None else switch_targets(self.insns, self.flash, start)
+                if cases:
+                    return self._enter_cases(cases, st, work)
             if not targets:
                 self._event(("indirect", m), pc, st)
-                if m == "ijmp":
+                if not call:
                     return None
                 self._clobber_call(st)
                 return nxt
-            if m == "ijmp" and st.stack and self._is_trampoline(st.stack[-1].target, pc):
+            if not call and st.stack and is_trampoline(self.insns, st.stack[-1].target, pc):
                 # __tablejump2__: дальше выполняется уже вызванная функция, а не трамплин
                 st.stack = st.stack[:-1] + (st.stack[-1]._replace(target=targets[0]),)
             for target in targets[1:]:
                 other = st.copy()
-                entry = self._call(target, pc, nxt, other) if m == "icall" else target
+                entry = self._call(target, pc, nxt, other) if call else target
                 if entry is not None:
                     work.append((entry, other))
-            return self._call(targets[0], pc, nxt, st) if m == "icall" else targets[0]
-        elif m in ("eicall", "eijmp"):
-            self._event(("indirect", m), pc, st)
-            if m == "eijmp":
-                return None
-            self._clobber_call(st)
+            return self._call(targets[0], pc, nxt, st) if call else targets[0]
         elif m in ("ret", "reti"):
             if not st.stack:
                 return None
             frame = st.stack[-1]
             st.stack = st.stack[:-1]
             if st.sp is not None:
-                st.sp += 2
+                st.sp += self.return_size
             st.regs[1] = 0  # ABI: после возврата нулевой регистр снова 0
             return frame.ret
         elif m not in ("nop", "sleep", "wdr", "break", "spm", "sei", "cli"):

@@ -405,6 +405,7 @@ _PINMAP_MEGA: Dict[Tuple[str, int], str] = {
     ("D", 1): "D20 / SDA", ("D", 0): "D21 / SCL",
     **{("A", i): f"D{22 + i}" for i in range(8)},
     **{("C", 7 - i): f"D{30 + i}" for i in range(8)},
+    ("D", 7): "D38", ("G", 2): "D39", ("G", 1): "D40", ("G", 0): "D41",
     **{("L", 7 - i): f"D{42 + i}" for i in range(8)},
     ("B", 3): "D50 / MISO", ("B", 2): "D51 / MOSI", ("B", 1): "D52 / SCK", ("B", 0): "D53 / SS",
     **{("F", i): f"A{i}" for i in range(8)},
