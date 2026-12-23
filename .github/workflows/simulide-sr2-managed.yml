@@ -26,7 +26,7 @@ jobs:
         run: |
           timeout 180s sudo apt-get update
           timeout 240s sudo apt-get install -y --no-install-recommends \
-            build-essential gdb qtbase5-dev qt5-qmake qttools5-dev-tools \
+            build-essential gdb gcc-avr avr-libc binutils-avr qtbase5-dev qt5-qmake qttools5-dev-tools \
             libqt5svg5-dev libqt5serialport5-dev qtmultimedia5-dev libgl1-mesa-dev
       - name: Prepare SR2 source and patch
         shell: bash
@@ -112,6 +112,28 @@ jobs:
             echo "::error title=Mega GPIO smoke::$(tail -n 9 "$RUNNER_TEMP/mega-smoke.log" | tr '\n' ' ' | cut -c1-1300)"
             exit 1
           fi
+      - name: Mega UART0 echo smoke (not convey15)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/uart-hex"
+          for mode in 0 1; do
+            avr-gcc -mmcu=atmega2560 -std=gnu11 -Os -DF_CPU=16000000UL -DINVERT="$mode" \
+              integrations/simulide_sr2/uart_smoke.c -o "$RUNNER_TEMP/uart-hex/uart-$mode.elf"
+            avr-objcopy -O ihex -R .eeprom "$RUNNER_TEMP/uart-hex/uart-$mode.elf" \
+              "$RUNNER_TEMP/uart-hex/uart-$mode.hex"
+          done
+          if ! python integrations/simulide_sr2/uart_smoke.py \
+            --source-tree "$RUNNER_TEMP/simulide-sr2" \
+            --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+            --normal "$RUNNER_TEMP/uart-hex/uart-0.hex" \
+            --inverse "$RUNNER_TEMP/uart-hex/uart-1.hex" \
+            --output "$RUNNER_TEMP/uart-smoke" > "$RUNNER_TEMP/uart-smoke.log" 2>&1; then
+            cat "$RUNNER_TEMP/uart-smoke.log"
+            echo "::error title=Mega UART smoke::$(tail -n 10 "$RUNNER_TEMP/uart-smoke.log" | tr '\n' ' ' | cut -c1-1300)"
+            exit 1
+          fi
       - name: Publish smoke reports (not firmware equivalence proof)
         if: always()
         uses: actions/upload-artifact@v4
@@ -120,6 +142,7 @@ jobs:
           path: |
             ${{ runner.temp }}/avr-smoke/**
             ${{ runner.temp }}/mega-smoke/**
+            ${{ runner.temp }}/uart-smoke/**
           if-no-files-found: ignore
 
   windows-avr:

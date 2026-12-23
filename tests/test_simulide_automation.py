@@ -60,7 +60,7 @@ def test_validate_explicit_pins_and_scenario(tmp_path):
 def test_uart_gcode_is_not_silently_ignored(tmp_path):
     scheme, _, _, scenario = _files(tmp_path)
     scenario["serial_inputs"] = [{"time_s": 0.1, "text": "G1 X10\n"}]
-    with pytest.raises(SimulIDEError, match="UART/строки"):
+    with pytest.raises(SimulIDEError, match="неподдерживаемые поля"):
         validate_scenario(scenario, inspect_circuit(scheme), "mega328-1")
 
 

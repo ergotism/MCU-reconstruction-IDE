@@ -185,6 +185,47 @@ index b7d4817..4d570cf 100644
  
  QMAKE_EXTRA_TARGETS += runLrelease
  QMAKE_EXTRA_TARGETS += copy2dest
+diff --git a/src/gui/serial/serialterm.cpp b/src/gui/serial/serialterm.cpp
+index 65bfeac..a9ac3cd 100644
+--- a/src/gui/serial/serialterm.cpp
++++ b/src/gui/serial/serialterm.cpp
+@@ -141,6 +141,7 @@ void SerialTerm::sendByte( uint8_t data )
+ void SerialTerm::byteReceived( uint8_t byte )
+ {
+     m_receiver->getData();
++    if( m_capture ) m_capture( byte );
+     if( m_monitor ) m_monitor->printIn( byte );
+     m_receiving = true;
+ }
+diff --git a/src/gui/serial/serialterm.h b/src/gui/serial/serialterm.h
+index 284fcec..c3cec56 100644
+--- a/src/gui/serial/serialterm.h
++++ b/src/gui/serial/serialterm.h
+@@ -9,6 +9,7 @@
+ #include "component.h"
+ #include "e-element.h"
+ #include "usartmodule.h"
++#include <functional>
+ 
+ class LibraryItem;
+ class CustomButton;
+@@ -34,6 +35,8 @@ class SerialTerm : public Component, public UsartModule, public eElement
+         virtual void setIdLabel( QString id ) override;
+ 
+         virtual void byteReceived( uint8_t byte ) override;
++        // Managed runner only: receives decoded bytes at the simulated UART pin.
++        void setCapture( std::function<void(uint8_t)> callback ) { m_capture = callback; }
+         virtual void frameSent( uint8_t data ) override;
+ 
+         virtual void monitorClosed() override;
+@@ -56,6 +59,7 @@ class SerialTerm : public Component, public UsartModule, public eElement
+         QGraphicsProxyWidget* m_proxy;
+ 
+         QByteArray m_uartData;
++        std::function<void(uint8_t)> m_capture;
+ };
+ 
+ #endif
 diff --git a/src/main.cpp b/src/main.cpp
 index d7b8571..ee35201 100644
 --- a/src/main.cpp
@@ -265,10 +306,10 @@ index c380e1a..cdbb89b 100644
          void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..8143afe
+index 0000000..7a949c1
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,312 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -293,6 +334,7 @@ index 0000000..8143afe
 +#include "simulator.h"
 +#include "mcu.h"
 +#include "voltsource.h"
++#include "serialterm.h"
 +
 +namespace {
 +const char* protocol = "mcu-ide-simulide-runner-v1";
@@ -379,6 +421,7 @@ index 0000000..8143afe
 +    if (mode == "--mcu-ide-capabilities") {
 +        QJsonObject caps{{"protocol", protocol}, {"fresh_instance", true},
 +            {"simulated_time", true}, {"digital_inputs", true}, {"vcd_capture", true},
++            {"serial_uart", true},
 +            {"mcus", QJsonArray{"atmega328p", "atmega2560"}}};
 +        std::printf("%s\n", QJsonDocument(caps).toJson(QJsonDocument::Compact).constData());
 +        return 0;
@@ -424,6 +467,45 @@ index 0000000..8143afe
 +    if (!mcu || mcu->device().toLower() != device)
 +        return fail("This SR2 runner requires a directly addressable matching AVR MCU");
 +    if (!mcu->load(firmware)) return fail("Firmware did not load");
++
++    const QJsonObject uart = scenario.value("serial").toObject();
++    const bool hasUart = scenario.contains("serial");
++    SerialTerm* terminal = nullptr;
++    QJsonArray serialInputs;
++    QByteArray serialTx;
++    QJsonArray appliedSerial;
++    bool serialOverflow = false;
++    quint64 captureFromPs = 0;
++    if (hasUart) {
++        const QString terminalId = uart.value("terminal_id").toString();
++        const int baud = uart.value("baudrate").toInt(-1);
++        const double captureFrom = uart.value("capture_from_s").toDouble(-1);
++        terminal = dynamic_cast<SerialTerm*>(Circuit::self()->getCompById(terminalId));
++        if (!terminal || baud < 300 || baud > 1000000 || terminal->baudRate() != baud
++            || !std::isfinite(captureFrom) || captureFrom < 0 || captureFrom >= duration
++            || !pinById(terminalId+"-pin0") || !pinById(terminalId+"-pin1")
++            || !pinById(terminalId+"-pin0")->connector() || !pinById(terminalId+"-pin1")->connector())
++            return fail("UART needs a connected SerialTerm with matching baudrate");
++        captureFromPs = ps(captureFrom);
++        serialInputs = uart.value("inputs").toArray();
++        if (serialInputs.isEmpty() || serialInputs.size() > 100) return fail("Invalid UART event count");
++        quint64 lastSerial = captureFromPs;
++        int bytesTotal = 0;
++        for (const auto &entry : serialInputs) {
++            if (!entry.isObject()) return fail("Invalid UART event");
++            auto obj = entry.toObject();
++            const double t = obj.value("time_s").toDouble(-1);
++            const QString text = obj.value("text").toString();
++            if (!std::isfinite(t) || t < captureFrom || t >= duration || ps(t) < lastSerial
++                || text.isEmpty() || text.size() > 256) return fail("Invalid UART event time or text");
++            lastSerial = ps(t);
++            bytesTotal += text.size();
++            for (QChar ch : text)
++                if (ch.unicode() > 126 || (ch.unicode() < 32 && ch != '\r' && ch != '\n'))
++                    return fail("UART accepts ASCII text only");
++        }
++        if (bytesTotal > 4096) return fail("UART input limit exceeded");
++    }
 +
 +    QMap<QString,VoltSource*> sources;
 +    QJsonArray applied;
@@ -474,33 +556,62 @@ index 0000000..8143afe
 +        if (!it.value()->pin->getEnode()) return fail("Disconnected capture node");
 +        it.value()->pin->getEnode()->voltChangedCallback(it.value().get());
 +    }
++    if (terminal) terminal->setCapture([&](uint8_t byte){
++        if (sim->circTime() - 1 < captureFromPs) return;
++        if (serialTx.size() >= 65536) serialOverflow = true;
++        else serialTx.append(char(byte));
++    });
 +    if (!sim->advanceControlled(2)) return fail("Simulation failed at reset");
 +    for (auto it=samples.begin(); it!=samples.end(); ++it) {
 +        it.value()->record();
 +        it.value()->edges[0].first = 0;
 +    }
-+    while (index < inputs.size()) {
-+        QJsonObject e = inputs[index++].toObject();
-+        if (!sim->advanceControlled(ps(e.value("time_s").toDouble())+1)) return fail("Simulation stopped early");
-+        auto* source = sources[e.value("pinid").toString()];
-+        source->setRunning(true);
-+        source->setVal(e.value("value").toInt() ? 5.0 : 0.0);
-+        source->updateStep();
-+        applied.append(e);
++    int serialIndex = 0;
++    while (index < inputs.size() || serialIndex < serialInputs.size()) {
++        const quint64 digitalAt = index < inputs.size()
++            ? ps(inputs[index].toObject().value("time_s").toDouble()) : durationPs;
++        const quint64 uartAt = serialIndex < serialInputs.size()
++            ? ps(serialInputs[serialIndex].toObject().value("time_s").toDouble()) : durationPs;
++        const quint64 at = qMin(digitalAt, uartAt);
++        if (!sim->advanceControlled(at+1)) return fail("Simulation stopped early");
++        while (index < inputs.size() && digitalAt == ps(inputs[index].toObject().value("time_s").toDouble())) {
++            QJsonObject e = inputs[index++].toObject();
++            auto* source = sources[e.value("pinid").toString()];
++            source->setRunning(true);
++            source->setVal(e.value("value").toInt() ? 5.0 : 0.0);
++            source->updateStep();
++            applied.append(e);
++        }
++        while (serialIndex < serialInputs.size() && uartAt == ps(serialInputs[serialIndex].toObject().value("time_s").toDouble())) {
++            QJsonObject e = serialInputs[serialIndex++].toObject();
++            const QByteArray text = e.value("text").toString().toLatin1();
++            for (char ch : text) terminal->sendByte(uint8_t(ch));
++            terminal->updateStep();
++            appliedSerial.append(e);
++        }
 +    }
 +    if (!sim->advanceControlled(durationPs+1)) return fail("Simulation stopped early");
 +    for (auto it=samples.begin(); it!=samples.end(); ++it) {
 +        it.value()->record();
 +        if (it.value()->edges.size() > 200000) return fail("Capture overflow");
 +    }
++    if (serialOverflow) return fail("UART capture exceeded 64 KiB");
++    if (hasUart && serialTx.isEmpty()) return fail("No UART response was received");
 +    if (!writeVcd(output, samples, durationPs)) return fail("VCD write failed or exceeded 8 MiB");
 +    for (auto it=samples.begin(); it!=samples.end(); ++it)
 +        it.value()->pin->getEnode()->remFromChangedCallback(it.value().get());
++    if (terminal) terminal->setCapture({});
 +    sim->stopSim();
 +    QJsonObject reply{{"protocol", protocol}, {"circuit_sha256", hashFile(circuit)},
 +        {"firmware_sha256", hashFile(firmware)}, {"mcu", req.value("mcu")},
 +        {"circ_id", req.value("circ_id")}, {"applied_inputs", applied},
 +        {"simulation_time_s", duration}, {"vcd_path", output}, {"vcd_sha256", hashFile(output)}};
++    if (hasUart) {
++        reply.insert("applied_serial", appliedSerial);
++        reply.insert("serial_terminal_id", uart.value("terminal_id"));
++        reply.insert("serial_baudrate", uart.value("baudrate"));
++        reply.insert("serial_tx_hex", QString::fromLatin1(serialTx.toHex()));
++    }
 +    std::printf("%s\n", QJsonDocument(reply).toJson(QJsonDocument::Compact).constData());
 +    std::fflush(stdout);
 +    // SR2 destroys Circuit's pin registry before QGraphicsScene destroys Pin

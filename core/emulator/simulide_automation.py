@@ -30,14 +30,13 @@ def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
     """Use explicit circuit endpoint IDs; never infer stimuli from a HEX."""
     if not isinstance(scenario, dict):
         raise SimulIDEError("Сценарий должен быть JSON-объектом.")
-    # A silently ignored UART/G-code field could produce a false PASS for a
-    # firmware whose command parser was never exercised. Reject extensions
-    # until both the runner and the comparison report attest to their use.
-    unsupported = set(scenario) - {"duration_s", "tolerance_s", "inputs", "channels"}
+    # Unknown fields must fail closed: silently ignoring a requested stimulus
+    # could report a false PASS for an untested command parser.
+    unsupported = set(scenario) - {"duration_s", "tolerance_s", "inputs", "channels", "serial"}
     if unsupported:
         raise SimulIDEError("Сценарий содержит неподдерживаемые поля: "
                             + ", ".join(sorted(map(str, unsupported)))
-                            + ". UART/строки пока не подаются в симулятор.")
+                            + ". Неподтверждённые воздействия запрещены.")
     try:
         duration = float(scenario["duration_s"])
         tolerance = float(scenario.get("tolerance_s", 0.01))
@@ -73,7 +72,68 @@ def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
         inputs.append({"time_s": time_s, "pinid": item["pinid"], "value": item["value"]})
     if circ_id not in {m["CircId"] for m in inventory["mcus"]}:
         raise SimulIDEError("Выбранный MCU отсутствует в схеме.")
-    return {"duration_s": duration, "tolerance_s": tolerance, "inputs": inputs, "channels": channels}
+    plan = {"duration_s": duration, "tolerance_s": tolerance, "inputs": inputs, "channels": channels}
+    if "serial" in scenario:
+        serial = scenario["serial"]
+        if not isinstance(serial, dict) or set(serial) - {"terminal_id", "baudrate", "inputs", "capture_from_s", "required_outputs"}:
+            raise SimulIDEError("serial: неизвестные поля или неверный формат.")
+        terminal_id = serial.get("terminal_id")
+        terminal = next((c for c in inventory["components"] if c["id"] == terminal_id), None)
+        if not terminal or terminal["type"] != "SerialTerm":
+            raise SimulIDEError("serial.terminal_id должен указывать на SerialTerm в схеме.")
+        baud = serial.get("baudrate")
+        if type(baud) is not int or not 300 <= baud <= 1000000:
+            raise SimulIDEError("serial.baudrate должен быть целым в диапазоне 300..1000000.")
+        # SimulIDE serialises IntProp with units, e.g. "115200 _Bauds".
+        if str(terminal["properties"].get("Baudrate", "")).split(" ", 1)[0] != str(baud):
+            raise SimulIDEError("Baudrate терминала в схеме и сценарии не совпадают.")
+        # Terminal TX is MCU RX; terminal RX is MCU TX. Never attach the
+        # virtual terminal to an unrelated circuit silently.
+        rx, tx = ({"mega2560": ("PORTE0", "PORTE1"),
+                   "mega328": ("PORTD0", "PORTD1")}.get(
+                           next((m["id"] or m["CircId"].rsplit("-", 1)[0]
+                                 for m in inventory["mcus"] if m["CircId"] == circ_id), ""), (None, None)))
+        if rx is None:
+            raise SimulIDEError("serial: MCU не поддерживается текущим UART runner.")
+        for terminal_pin, mcu_pin in (("pin0", rx), ("pin1", tx)):
+            if not any({f"{terminal_id}-{terminal_pin}", f"{circ_id}-{mcu_pin}"} <= set(net["pins"])
+                       for net in inventory["nets"]):
+                raise SimulIDEError(f"serial: {terminal_pin} не соединён с {mcu_pin} выбранного MCU.")
+        try:
+            capture_from = float(serial.get("capture_from_s", 0))
+        except (TypeError, ValueError) as exc:
+            raise SimulIDEError("serial.capture_from_s должен быть числом.") from exc
+        if not math.isfinite(capture_from) or not 0 <= capture_from < duration:
+            raise SimulIDEError("serial.capture_from_s вне времени симуляции.")
+        events = serial.get("inputs")
+        if not isinstance(events, list) or not 1 <= len(events) <= 100:
+            raise SimulIDEError("serial.inputs: требуется 1..100 строк.")
+        cleaned, last_time, total_bytes = [], -1.0, 0
+        for event in events:
+            if not isinstance(event, dict) or set(event) != {"time_s", "text"}:
+                raise SimulIDEError("serial.inputs: нужны time_s и text.")
+            try:
+                when = float(event["time_s"])
+            except (TypeError, ValueError) as exc:
+                raise SimulIDEError("serial.inputs: неверное время.") from exc
+            text = event["text"]
+            if (not math.isfinite(when) or not capture_from <= when < duration or when < last_time or
+                    not isinstance(text, str) or not text or len(text) > 256 or
+                    any(ord(ch) > 126 or (ord(ch) < 32 and ch not in "\r\n") for ch in text)):
+                raise SimulIDEError("serial.inputs: нужны упорядоченные ASCII-строки в пределах длительности.")
+            total_bytes += len(text)
+            last_time = when
+            cleaned.append({"time_s": when, "text": text})
+        if total_bytes > 4096:
+            raise SimulIDEError("serial.inputs: не более 4096 байт за прогон.")
+        required = serial.get("required_outputs", [])
+        if (not isinstance(required, list) or len(required) > 100 or
+                any(not isinstance(x, str) or not x or len(x) > 256 or not x.isascii() for x in required)):
+            raise SimulIDEError("serial.required_outputs: список непустых ASCII-фрагментов.")
+        plan["serial"] = {"terminal_id": terminal_id, "baudrate": baud,
+                          "capture_from_s": capture_from, "inputs": cleaned,
+                          "required_outputs": required}
+    return plan
 
 
 class SimulIDEAutomation:
@@ -124,6 +184,8 @@ class SimulIDEAutomation:
         caps = self.capabilities()  # fail before preparing circuits or claiming results
         if mcu.lower() not in [str(x).lower() for x in caps.get("mcus", [])]:
             raise SimulIDEError(f"Runner не заявил поддержку MCU {mcu}.")
+        if "serial" in scenario and caps.get("serial_uart") is not True:
+            raise SimulIDEError("Runner не подтвердил UART-подачу и захват байтов.")
         source = Path(circuit).resolve()
         inventory = inspect_circuit(source)
         plan = validate_scenario(scenario, inventory, circ_id)
@@ -153,6 +215,22 @@ class SimulIDEAutomation:
             if (reply.get("vcd_path") != str(capture) or not capture.is_file() or
                     capture.stat().st_size > 8 * 1024 * 1024 or reply.get("vcd_sha256") != _sha256(capture)):
                 raise SimulIDEError("Runner не записал подтверждённый VCD в каталог текущего запуска.")
+            if "serial" in plan:
+                uart = plan["serial"]
+                if (reply.get("applied_serial") != uart["inputs"] or
+                        reply.get("serial_terminal_id") != uart["terminal_id"] or
+                        reply.get("serial_baudrate") != uart["baudrate"] or
+                        not isinstance(reply.get("serial_tx_hex"), str)):
+                    raise SimulIDEError("Runner не подтвердил UART-входы и захват ответов.")
+                try:
+                    received = bytes.fromhex(reply["serial_tx_hex"])
+                except ValueError as exc:
+                    raise SimulIDEError("Runner вернул неверный UART HEX.") from exc
+                if not received or len(received) > 65536:
+                    raise SimulIDEError("UART-ответ отсутствует или превышен лимит.")
+                for required in uart["required_outputs"]:
+                    if required.encode("ascii") not in received:
+                        raise SimulIDEError(f"UART-ответ не содержит ожидаемый фрагмент: {required!r}")
             runs.append({"label": label, "prepared": prepared, "request": request, "response": reply})
         result = compare_vcd(runs[0]["request"]["output_vcd"], runs[1]["request"]["output_vcd"],
                              tolerance_s=plan["tolerance_s"], signal_map=plan["channels"])
@@ -162,6 +240,17 @@ class SimulIDEAutomation:
                 clock_error = max(1e-9, plan["duration_s"] * 1e-6)
                 if abs(signal["duration_s"] - plan["duration_s"]) > clock_error:
                     raise SimulIDEError("VCD не охватывает заявленное время симуляции; тест не подтверждён.")
+        if "serial" in plan:
+            left = bytes.fromhex(runs[0]["response"]["serial_tx_hex"])
+            right = bytes.fromhex(runs[1]["response"]["serial_tx_hex"])
+            result["serial_matched"] = left == right
+            result["serial_original_hex"] = left.hex()
+            result["serial_reconstructed_hex"] = right.hex()
+            if left != right:
+                result["mismatches"].append({"signal": "UART", "field": "bytes",
+                                             "original_hex": left.hex(), "reconstructed_hex": right.hex()})
+                result["mismatch_count"] += 1
+                result["matched_observations"] = False
         result.update({"runner_protocol": PROTOCOL, "scenario": plan, "runs": runs,
                        "circuit_source_sha256": template_hash, "equivalence_proven": False,
                        "scope_note": "Runner attested to isolated runs, input events and simulated time; "
