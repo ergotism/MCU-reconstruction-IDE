@@ -313,6 +313,10 @@ jobs:
               'status', 'reachable_instructions', 'unsupported_reasons', 'compiler_error', 'error')})[:850])
           scenario = json.loads((root / 'ir-uart/echo-scenario.json').read_text())
           (root / 'arduino-uart/scenario.json').write_text(json.dumps(scenario))
+          late = {**scenario, 'duration_s': .5,
+                  'serial': {**scenario['serial'],
+                             'inputs': [{'time_s': .25, 'text': 'G5 S1000\n'}]}}
+          (root / 'arduino-uart/late.json').write_text(json.dumps(late))
           PY
           if test -f "$RUNNER_TEMP/arduino-uart/diagnostic/candidate.hex"; then
             python tools/compare_simulide_pair.py \
@@ -335,6 +339,26 @@ jobs:
               detail += '; candidate=' + repr(report.get('serial_reconstructed_text', '')[:65])
           print(f"::notice title=Arduino Serial comparison {summary['status']}::{detail[:800]}")
           PY
+            python tools/compare_simulide_pair.py \
+              --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+              --circuit "$RUNNER_TEMP/pair-setup/circuit.sim1" \
+              --circ-id mega2560-63 --mcu atmega2560 \
+              --original "$RUNNER_TEMP/arduino-uart/output/arduino_uart_smoke.ino.hex" \
+              --candidate "$RUNNER_TEMP/arduino-uart/diagnostic/candidate.hex" \
+              --scenario "$RUNNER_TEMP/arduino-uart/late.json" \
+              --output "$RUNNER_TEMP/arduino-uart/late-compare" --timeout-s 120 || true
+            python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'arduino-uart/late-compare'
+          summary = json.loads((root / 'comparison.json').read_text())
+          detail = summary.get('error', f"mismatches={summary.get('mismatch_count')}")
+          if summary.get('report_path'):
+              report = json.loads(Path(summary['report_path']).read_text())
+              detail += '; original=' + repr(report.get('serial_original_text', '')[:65])
+              detail += '; candidate=' + repr(report.get('serial_reconstructed_text', '')[:65])
+          print(f"::notice title=Arduino late input {summary['status']}::{detail[:800]}")
+          PY
           fi
       - name: Publish two-HEX report (not equivalence proof)
         if: always()
@@ -352,4 +376,5 @@ jobs:
             ${{ runner.temp }}/ir-irq/compare/**
             ${{ runner.temp }}/arduino-uart/diagnostic/diagnostic.json
             ${{ runner.temp }}/arduino-uart/compare/**
+            ${{ runner.temp }}/arduino-uart/late-compare/**
           if-no-files-found: ignore
