@@ -167,7 +167,11 @@ jobs:
                       image = load_firmware_image(root / 'candidate/candidate.hex')
                       observed = comparison['runs'][1]['response']
                       words = observed.get('flash_size_words', 0)
-                      if 0 < words <= 131072:
+                      print(f'::notice title=Runner flash span::words={words}; '
+                            f'before={observed.get("flash_sha256_before_sim")}; '
+                            f'after-start={observed.get("flash_sha256_after_start")}; '
+                            f'after-run={observed.get("flash_sha256_after_run")}')
+                      if 0 < words <= 1048576:
                           expected = bytearray(b'\xff') * (2 * words)
                           for addr, value in image.byte_map.items():
                               if addr < len(expected): expected[addr] = value
