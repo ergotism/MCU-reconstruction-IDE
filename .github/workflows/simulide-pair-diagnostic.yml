@@ -1,0 +1,114 @@
+# Actual two-HEX experiment on the convey15 UART test jig. This is NOT a
+# full RAMPS/firmware equivalence check; never assert PASS on missing responses.
+name: Two-HEX SimulIDE UART diagnostic
+
+on:
+  push:
+    branches:
+      - arena/7996ce83-mcu-reconstruction-ide
+    paths:
+      - '.github/workflows/simulide-pair-diagnostic.yml'
+      - 'tools/compare_simulide_pair.py'
+      - 'core/emulator/simulide_*.py'
+      - 'integrations/simulide_sr2/automation.patch'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  linux-pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Qt5 build tools
+        run: |
+          timeout 180s sudo apt-get update
+          timeout 240s sudo apt-get install -y --no-install-recommends \
+            build-essential qtbase5-dev qt5-qmake qttools5-dev-tools \
+            libqt5svg5-dev libqt5serialport5-dev qtmultimedia5-dev libgl1-mesa-dev
+          python -m pip install intelhex
+      - name: Build isolated managed SR2
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone https://github.com/EvonyMaster/SimulIDE-FreeBSD.git "$RUNNER_TEMP/simulide-sr2"
+          git -C "$RUNNER_TEMP/simulide-sr2" checkout --detach f0d26330790b783c2929a01c2f7b10c565af63b9
+          git -C "$RUNNER_TEMP/simulide-sr2" apply "$GITHUB_WORKSPACE/integrations/simulide_sr2/automation.patch"
+          cd "$RUNNER_TEMP/simulide-sr2"
+          mkdir build-managed
+          cd build-managed
+          qmake ../SimulIDE.pro > "$RUNNER_TEMP/qmake.log" 2>&1 || { tail -n 50 "$RUNNER_TEMP/qmake.log"; exit 1; }
+          make -j2 > "$RUNNER_TEMP/make.log" 2>&1 || { tail -n 70 "$RUNNER_TEMP/make.log"; exit 1; }
+          test -x executables/SimulIDE_1.1.0-SR2/simulide
+      - name: Fetch experimental reference HEX
+        uses: actions/download-artifact@v4
+        with:
+          name: convey15-mega2560-reference-experimental
+          run-id: 51313623532
+          repository: ${{ github.repository }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}/reference
+      - name: Fetch generated but unverified candidate HEX
+        uses: actions/download-artifact@v4
+        with:
+          name: avr-reconstruction-diagnostic-experimental
+          run-id: 51325680017
+          repository: ${{ github.repository }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}/candidate
+      - name: Compare two distinct images on a minimal UART jig
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd "$RUNNER_TEMP/reference" && sha256sum -c SHA256SUMS.txt)
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from integrations.simulide_sr2.uart_smoke import fixture, MCU, TERM
+          root = Path(os.environ['RUNNER_TEMP'])
+          setup = root / 'pair-setup'
+          fixture(root / 'simulide-sr2', setup)
+          scenario = {'duration_s': .09, 'tolerance_s': .00002, 'inputs': [],
+                      'channels': {f'{MCU}-PORTE1': f'{MCU}-PORTE1'},
+                      'serial': {'terminal_id': TERM, 'baudrate': 115200,
+                                 'capture_from_s': .012,
+                                 'inputs': [{'time_s': .025, 'text': 'I6\n'},
+                                            {'time_s': .05, 'text': 'G5 S1000\n'}],
+                                 'required_outputs': []}}
+          (setup / 'scenario.json').write_text(json.dumps(scenario))
+          PY
+          if ! timeout 300s python tools/compare_simulide_pair.py \
+            --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+            --circuit "$RUNNER_TEMP/pair-setup/circuit.sim1" \
+            --circ-id mega2560-63 --mcu atmega2560 \
+            --original "$RUNNER_TEMP/reference/convey15.hex" \
+            --candidate "$RUNNER_TEMP/candidate/candidate.hex" \
+            --scenario "$RUNNER_TEMP/pair-setup/scenario.json" \
+            --output "$RUNNER_TEMP/pair-result" --timeout-s 120; then
+            echo '::notice title=Comparison not verified::See comparison.json for reason. No PASS is claimed.'
+          fi
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          path = Path(os.environ['RUNNER_TEMP']) / 'pair-result/comparison.json'
+          if not path.is_file():
+              print('::error title=Pair run crashed::Comparison manifest missing (timeout/crash).')
+              raise SystemExit(1)
+          report = json.loads(path.read_text())
+          detail = report.get('error', f"mismatches: {report.get('mismatch_count', '?')}")
+          print(f"::notice title=Two-HEX status {report['status']}::{detail[:800]}")
+          if report['original_sha256'] == report['candidate_sha256']:
+              raise SystemExit('Identical inputs are not an independent comparison')
+          PY
+      - name: Publish two-HEX report (not equivalence proof)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: simulide-two-hex-uart-diagnostic
+          path: ${{ runner.temp }}/pair-result/**
+          if-no-files-found: ignore
