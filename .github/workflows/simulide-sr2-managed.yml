@@ -26,7 +26,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential qtbase5-dev qt5-qmake qttools5-dev-tools \
+            build-essential gdb qtbase5-dev qt5-qmake qttools5-dev-tools \
             libqt5svg5-dev libqt5serialport5-dev qtmultimedia5-dev libgl1-mesa-dev
       - name: Prepare SR2 source and patch
         shell: bash
@@ -72,6 +72,32 @@ jobs:
             --output "$RUNNER_TEMP/avr-smoke" > "$RUNNER_TEMP/simulide-smoke.log" 2>&1; then
             cat "$RUNNER_TEMP/simulide-smoke.log"
             echo "::error title=Linux AVR smoke::$(tail -n 9 "$RUNNER_TEMP/simulide-smoke.log" | tr '\n' ' ' | cut -c1-1300)"
+            python - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'avr-smoke'
+          circuits = list(root.glob('same/*/original/circuit.sim1'))
+          if circuits:
+              circuit = circuits[0].resolve()
+              firmware = (root / 'normal.hex').resolve()
+              request = dict(protocol='mcu-ide-simulide-runner-v1', circuit=str(circuit),
+                  circuit_sha256=hashlib.sha256(circuit.read_bytes()).hexdigest(),
+                  firmware=str(firmware), firmware_sha256=hashlib.sha256(firmware.read_bytes()).hexdigest(),
+                  mcu='atmega328p', circ_id='mega328-109',
+                  output_vcd=str(circuit.parent / 'capture.vcd'),
+                  scenario=dict(duration_s=.006, tolerance_s=.00002,
+                      inputs=[dict(time_s=t, pinid='Voltage Source-900-outPin', value=v)
+                              for t,v in ((0,0),(.002,1),(.004,0))],
+                      channels={name:name for name in ('mega328-109-PORTB0','mega328-109-PORTB1')}))
+              (Path(os.environ['RUNNER_TEMP']) / 'debug_request.json').write_text(json.dumps(request))
+          PY
+            if test -f "$RUNNER_TEMP/debug_request.json"; then
+              timeout 30s gdb -batch -ex 'set pagination off' -ex run -ex 'thread apply all bt 12' \
+                --args "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+                --mcu-ide-run < "$RUNNER_TEMP/debug_request.json" > "$RUNNER_TEMP/simulide-gdb.log" 2>&1 || true
+              tail -n 50 "$RUNNER_TEMP/simulide-gdb.log"
+              echo "::error title=Linux runner backtrace::$(grep -E '^#[0-9]+' "$RUNNER_TEMP/simulide-gdb.log" | head -n 10 | tr '\n' ' ' | cut -c1-1300)"
+            fi
             exit 1
           fi
       - name: Publish smoke reports (not firmware equivalence proof)
@@ -112,6 +138,8 @@ jobs:
           cd "$root"
           git config core.autocrlf false
           git checkout --detach f0d26330790b783c2929a01c2f7b10c565af63b9
+          # GitHub's Windows checkout may convert the patch itself to CRLF.
+          sed -i 's/\r$//' "$patch"
           if ! git apply --check "$patch" > apply.log 2>&1; then
             cat apply.log
             echo "::error title=Windows SR2 patch::$(tail -n 7 apply.log | tr '\n' ' ' | cut -c1-1300)"
