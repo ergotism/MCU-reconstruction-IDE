@@ -114,6 +114,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install isolated UCRT64 Qt 5 toolchain
+        id: msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
@@ -180,8 +181,9 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
           MANAGED_EXE: ${{ steps.build.outputs.runner }}
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
         run: |
-          $env:Path = "C:\msys64\ucrt64\bin;$env:Path"
+          $env:Path = "$env:MSYS2_LOCATION\ucrt64\bin;$env:Path"
           python integrations/simulide_sr2/smoke.py `
             --source-tree "$env:RUNNER_TEMP\simulide-sr2" `
             --runner "$env:MANAGED_EXE" `
