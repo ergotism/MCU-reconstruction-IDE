@@ -275,6 +275,36 @@ jobs:
             Write-Output "::error title=Windows Mega GPIO smoke::$tail"
             exit 1
           }
+      - name: Fetch pinned convey15 reference for Windows UART check
+        uses: actions/download-artifact@v4
+        with:
+          name: convey15-mega2560-reference-experimental
+          run-id: 51313623532
+          repository: ${{ github.repository }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}/convey15-reference
+      - name: Exercise convey15 UART commands on Windows (same HEX twice)
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          MANAGED_EXE: ${{ steps.build.outputs.runner }}
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          $sourceHash = (Get-FileHash convey15.ino -Algorithm SHA256).Hash.ToLower()
+          if ($sourceHash -ne '582b1f7b6bc0a127c8511026fe260550dbf19a8a2a87d306463b948677cde395') { throw 'Pinned convey15 source changed' }
+          $reference = "$env:RUNNER_TEMP\convey15-reference"
+          $expected = ((Get-Content "$reference\SHA256SUMS.txt" -Raw).Split(' ')[0]).ToLower()
+          if ((Get-FileHash "$reference\convey15.hex" -Algorithm SHA256).Hash.ToLower() -ne $expected) { throw 'Reference HEX digest mismatch' }
+          $env:Path = "$env:MSYS2_LOCATION\ucrt64\bin;$env:Path"
+          python integrations/simulide_sr2/convey15_smoke.py `
+            --source-tree "$env:RUNNER_TEMP\simulide-sr2" `
+            --runner "$env:MANAGED_EXE" --firmware "$reference\convey15.hex" `
+            --output "$env:RUNNER_TEMP\convey15-smoke-windows" 2>&1 | Tee-Object "$env:RUNNER_TEMP\convey15-windows.log"
+          if ($LASTEXITCODE -ne 0) {
+            $tail = (Get-Content "$env:RUNNER_TEMP\convey15-windows.log" -Tail 10) -join ' '
+            Write-Output "::error title=Windows convey15 UART smoke::$tail"
+            exit 1
+          }
       - name: Assemble portable candidate with Qt runtime
         shell: msys2 {0}
         run: |
@@ -342,6 +372,7 @@ jobs:
             ${{ runner.temp }}/avr-smoke-windows/**
             ${{ runner.temp }}/avr-smoke-portable/**
             ${{ runner.temp }}/mega-smoke-windows/**
+            ${{ runner.temp }}/convey15-smoke-windows/**
           if-no-files-found: ignore
       - name: Publish managed Windows candidate only after portable smoke passes
         if: success()

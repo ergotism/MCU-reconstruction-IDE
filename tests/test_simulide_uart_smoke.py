@@ -1,7 +1,7 @@
 """Static schematic preflight; does not simulate UART or prove convey15 behavior."""
 from pathlib import Path
 import pytest
-from core.emulator.simulide_automation import validate_scenario
+from core.emulator.simulide_automation import SimulIDEAutomation, validate_scenario
 from core.emulator.simulide_inspector import inspect_circuit
 from core.emulator.simulide_controller import SimulIDEError
 from integrations.simulide_sr2.uart_smoke import MCU, TERM, fixture
@@ -24,3 +24,19 @@ def test_mega_uart_fixture_and_serial_plan(tmp_path):
     scenario['serial']['terminal_id'] = 'SerialTerm-unknown'
     with pytest.raises(SimulIDEError, match='terminal_id'):
         validate_scenario(scenario, info, MCU)
+
+
+def test_uart_requires_runner_capability_before_creating_output(tmp_path):
+    import sys
+    script = tmp_path / 'fake-runner'
+    script.write_text('#!' + sys.executable + '\nimport json\n'
+                      'print(json.dumps({"protocol":"mcu-ide-simulide-runner-v1",'
+                      '"mcus":["atmega2560"],"fresh_instance":True,"simulated_time":True,'
+                      '"digital_inputs":True,"vcd_capture":True}))\n')
+    script.chmod(0o755)
+    scenario = {'serial': {'terminal_id': TERM, 'baudrate': 115200, 'inputs': []}}
+    with pytest.raises(SimulIDEError, match='UART'):
+        SimulIDEAutomation(script).verify(tmp_path / 'no-circuit', MCU, 'atmega2560',
+                                         tmp_path / 'a.hex', tmp_path / 'b.hex', scenario,
+                                         tmp_path / 'output')
+    assert not (tmp_path / 'output').exists()
