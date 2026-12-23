@@ -24,8 +24,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Qt 5 build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          timeout 180s sudo apt-get update
+          timeout 240s sudo apt-get install -y --no-install-recommends \
             build-essential gdb qtbase5-dev qt5-qmake qttools5-dev-tools \
             libqt5svg5-dev libqt5serialport5-dev qtmultimedia5-dev libgl1-mesa-dev
       - name: Prepare SR2 source and patch
@@ -148,7 +148,11 @@ jobs:
           git apply "$patch"
           mkdir build-managed
           cd build-managed
-          if ! qmake ../SimulIDE.pro > qmake.log 2>&1; then
+          # MSYS2 names Qt 5 tools with a -qt5 suffix to coexist with Qt 6.
+          if ! command -v lrelease > /dev/null; then
+            cp "$(command -v lrelease-qt5)" /ucrt64/bin/lrelease.exe
+          fi
+          if ! qmake-qt5 ../SimulIDE.pro > qmake.log 2>&1; then
             tail -n 50 qmake.log
             echo "::error title=Windows SR2 qmake::$(tail -n 3 qmake.log | tr '\n' ' ' | cut -c1-900)"
             exit 1
