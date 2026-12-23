@@ -202,11 +202,18 @@ jobs:
           bundle="$(cygpath -u "$RUNNER_TEMP")/simulide-sr2-managed"
           mkdir -p "$bundle"
           cp -R "$root/build-managed/executables/SimulIDE_1.1.0-SR2/." "$bundle/"
-          windeployqt-qt5 --release --no-translations --no-compiler-runtime "$bundle/simulide.exe"
+          if ! windeployqt-qt5 --release --no-translations --no-compiler-runtime "$bundle/simulide.exe" > "$bundle/deploy.log" 2>&1; then
+            echo "::warning title=Qt deployment fallback::$(tail -n 4 "$bundle/deploy.log" | tr '\n' ' ' | cut -c1-900)"
+          fi
           offscreen="$(find /ucrt64 -path '*/platforms/qoffscreen.dll' -print -quit)"
           test -n "$offscreen"
-          mkdir -p "$bundle/platforms"
-          cp "$offscreen" "$bundle/platforms/"
+          plugin_root="$(dirname "$(dirname "$offscreen")")"
+          for plugins in platforms imageformats iconengines styles sqldrivers multimedia mediaservice audio position printsupport; do
+            if test -d "$plugin_root/$plugins"; then
+              mkdir -p "$bundle/$plugins"
+              cp "$plugin_root/$plugins/"*.dll "$bundle/$plugins/" 2>/dev/null || true
+            fi
+          done
           # Copy only DLLs actually imported by the exe, Qt libraries or plugins.
           # No MSYS2 runtime path should be required on the user's machine.
           for round in $(seq 1 20); do
