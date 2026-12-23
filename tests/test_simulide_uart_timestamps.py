@@ -18,6 +18,7 @@ def test_byte_aligned_simulated_ps_and_repeated_times():
 @pytest.mark.parametrize("reply,count,duration,capture", [
     ({}, 1, .5, 0), (_reply(1), 2, .5, 0),
     ({"serial_tx_time_ps_le64_hex": "not-hex!"}, 1, .5, 0),
+    ({"serial_tx_time_ps_le64_hex": "  " + "00" * 7}, 1, .5, 0),
     (_reply(200, 100), 2, .5, 0),
     (_reply(500_000_000_001), 1, .5, 0),
     (_reply(10), 1, .5, .25),

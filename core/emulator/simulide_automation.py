@@ -53,6 +53,8 @@ def decode_uart_times(reply: dict, byte_count: int, duration_s: float,
         packed = bytes.fromhex(raw)
     except ValueError as exc:
         raise SimulIDEError("Runner вернул неверные метки времени UART.") from exc
+    if len(packed) != 8 * byte_count:
+        raise SimulIDEError("Runner вернул неполные метки времени UART.")
     times = [int.from_bytes(packed[i:i+8], "little") for i in range(0, len(packed), 8)]
     lower = math.ceil(capture_from_s * 1e12) - 1  # solver tick may round by 1 ps
     upper = math.ceil(duration_s * 1e12)
