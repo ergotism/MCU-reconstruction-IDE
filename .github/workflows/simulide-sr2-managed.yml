@@ -196,7 +196,8 @@ jobs:
       - name: Assemble portable candidate with Qt runtime
         shell: msys2 {0}
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
+          trap 'echo "::error title=Windows packaging::line $LINENO: $BASH_COMMAND"' ERR
           root="$(cygpath -u "$RUNNER_TEMP")/simulide-sr2"
           bundle="$(cygpath -u "$RUNNER_TEMP")/simulide-sr2-managed"
           mkdir -p "$bundle"
