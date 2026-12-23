@@ -197,6 +197,7 @@ jobs:
                                   for change in changes[-12:]:
                                       sym = resolve_pc_symbol(change['pc_word_after'], symbol_map['symbols'])
                                       sites.append(f'{change["before"]:04X}>{change["after"]:04X}@'
+                                                   f'{change.get("pc_word_before", 0):05X}>'
                                                    f'{change["pc_word_after"]:05X}:'
                                                    f'{sym["name"] if sym else "?"}')
                                   print(f'::notice title={label} SP changes at 0x{point["sp"]:04X}::'
@@ -222,6 +223,14 @@ jobs:
                                       addresses.update(p['top_word_candidate'] * 2 for p in sp['checkpoints']
                                                        if p['top_word_candidate'] is not None and
                                                        p['top_word_candidate'] < 131072)
+                                      # Actual instruction locations, not merely nearest symbols.
+                                      transition_pcs = {
+                                          change['pc_word_before'] * 2
+                                          for point in sp['checkpoints'][:4]
+                                          for change in point.get('recent_sp_changes', [])
+                                          if 'pc_word_before' in change
+                                      }
+                                      addresses.update(transition_pcs)
                                       windows = []
                                       for line in listing.splitlines():
                                           match = re.match(r'^\s*([0-9a-f]+):\s', line)
@@ -229,6 +238,13 @@ jobs:
                                               windows.append(line.strip())
                                       print('::notice title=Exact candidate stack-site disassembly::'
                                             + ' | '.join(windows)[:850])
+                                      transition_lines = []
+                                      for line in listing.splitlines():
+                                          match = re.match(r'^\s*([0-9a-f]+):\s', line)
+                                          if match and int(match.group(1), 16) in transition_pcs:
+                                              transition_lines.append(line.strip())
+                                      print('::notice title=Exact observed SP-change instructions::'
+                                            + ' | '.join(transition_lines)[:1200])
                   if 'serial_original_text' in comparison:
                       detail += '; ref UART=' + repr(comparison['serial_original_text'][:100])
                       detail += '; candidate UART=' + repr(comparison['serial_reconstructed_text'][:100])

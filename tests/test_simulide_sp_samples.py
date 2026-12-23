@@ -47,7 +47,8 @@ def test_missing_sp_samples_rejected():
 
 
 def test_bounded_real_sp_change_window_is_observation_not_call_stack():
-    change = {'before': 0x1801, 'after': 0x1800, 'pc_word_after': 0x3210,
+    change = {'before': 0x1801, 'after': 0x1800, 'pc_word_before': 0x320e,
+              'pc_word_after': 0x3210,
               'time_ps': 49_000_000_000}
     exit_change = {**change, 'before': 0x200, 'after': 0x1ff,
                    'time_ps': 62_000_000_000}
@@ -65,6 +66,7 @@ def test_bounded_real_sp_change_window_is_observation_not_call_stack():
         [*observed['first_outside_sp_changes'], {**exit_change, 'after': 0x1fe}],
         [*observed['first_outside_sp_changes'], {**exit_change, 'time_ps': 70_000_000_000}],
         [change] * 33,
+        [{**change, 'pc_word_before': True}, exit_change],
     ):
         with pytest.raises(SimulIDEError, match='SP'):
             validate_physical_sp({'physical_sp_samples': {

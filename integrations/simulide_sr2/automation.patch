@@ -309,7 +309,7 @@ new file mode 100644
 index 0000000..ef6e2a9
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,393 @@
+@@ -0,0 +1,396 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -562,7 +562,7 @@ index 0000000..ef6e2a9
 +    quint64 spSamples = 0, minSpAtPs = 0, outsideCount = 0, firstOutsideAtPs = 0;
 +    const quint16 sramStart = requestedMcu == "atmega2560" ? 0x200 : 0x100;
 +    quint16 firstSp = 0, lastSp = 0, minSp = 0xFFFF, firstOutsideSp = 0;
-+    quint32 firstOutsidePcWord = 0;
++    quint32 firstOutsidePcWord = 0, previousPcWord = 0;
 +    QJsonArray stackCheckpoints;
 +    QJsonArray recentSpChanges, firstOutsideSpChanges;
 +    const quint32 stackStep = qMax(quint32(1), (ramSize - sramStart) / 8);
@@ -570,16 +570,19 @@ index 0000000..ef6e2a9
 +        const uint8_t* ram = selected->getRam();
 +        const quint16 sp = quint16(ram[spl]) | (quint16(ram[sph]) << 8);
 +        if (!spSamples) firstSp = sp;
-+        // Bounded history of *observed* physical SP changes. PC is the
-+        // post-instruction PC (the next instruction), not a call-stack frame.
++        // Bounded history of observed SP changes. The previous observation
++        // supplies PC before this step; interrupts may also run in this step.
++        // Neither PC is a call-stack frame.
 +        if (spSamples && sp != lastSp) {
 +            const quint64 tick = sim->circTime();
 +            recentSpChanges.append(QJsonObject{{"before", int(lastSp)}, {"after", int(sp)},
++                {"pc_word_before", int(previousPcWord)},
 +                {"pc_word_after", int(mcu->cpu()->getPC())},
 +                {"time_ps", double(tick ? tick - 1 : 0)}});
 +            if (recentSpChanges.size() > 32) recentSpChanges.removeAt(0);
 +        }
 +        lastSp = sp;
++        previousPcWord = mcu->cpu()->getPC();
 +        ++spSamples;
 +        if (sp < sramStart || sp >= ramSize) {
 +            if (!outsideCount) {
@@ -685,7 +688,7 @@ index 0000000..ef6e2a9
 +            {"first_outside_sp", outsideCount ? QJsonValue(int(firstOutsideSp)) : QJsonValue::Null},
 +            {"first_outside_pc_word", outsideCount ? QJsonValue(int(firstOutsidePcWord)) : QJsonValue::Null},
 +            {"first_outside_time_ps", outsideCount ? QJsonValue(double(firstOutsideAtPs)) : QJsonValue::Null},
-+            {"scope", "selected AVR post-instruction SP and bounded SP-change history; PC is next instruction, not a call stack; heap and memory writes not measured"}}}};
++            {"scope", "selected AVR SP after step (instruction plus interrupts); bounded before/after PC history, not a call stack; heap and memory writes not measured"}}}};
 +    if (hasUart) {
 +        reply.insert("applied_serial", appliedSerial);
 +        reply.insert("serial_terminal_id", uart.value("terminal_id"));
