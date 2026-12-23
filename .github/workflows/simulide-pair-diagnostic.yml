@@ -29,7 +29,8 @@ jobs:
           timeout 600s sudo apt-get install -y --no-install-recommends \
             build-essential gcc-avr binutils-avr avr-libc qtbase5-dev qt5-qmake qttools5-dev-tools \
             libqt5svg5-dev libqt5serialport5-dev qtmultimedia5-dev libgl1-mesa-dev
-          python -m pip install intelhex
+          # IR reachability imports AnalysisDB (Pydantic), unlike the runner-only harness.
+          python -m pip install intelhex 'pydantic>=2'
       - name: Build isolated managed SR2
         shell: bash
         run: |
