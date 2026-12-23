@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from tools.profile_avr_reconstruction import profile, parse_avr_text_symbols, resolve_pc_symbol
+from tools.profile_avr_reconstruction import profile, parse_avr_text_symbols, resolve_pc_symbol, possible_call_cycles
 from core.cpp_compiler import parse_avr_static_sram
 
 
@@ -31,12 +31,20 @@ def test_avr_pc_is_word_address_but_nm_symbol_is_byte_address():
     assert resolve_pc_symbol(0x01, symbols) is None
 
 
+def test_indirect_edges_are_possible_cycles_not_proven_execution():
+    functions = {a: SimpleNamespace(name=f'fn_{a}') for a in (0, 2, 4)}
+    graph = {0: {2}, 2: {4}, 4: {2}}
+    program = SimpleNamespace(functions=functions, callees_of=lambda a: graph[a])
+    assert possible_call_cycles(program) == [['0x0002 fn_2', '0x0004 fn_4']]
+
+
 def test_unsupported_ir_does_not_create_a_candidate(tmp_path):
     firmware = tmp_path / "input.hex"
     firmware.write_text(":00000001FF\n")
     fake_program = SimpleNamespace(
         records={0: {"mnemonic": "nop"}}, functions={0: object()}, problems=[],
         report=SimpleNamespace(unresolved_transfers=[], truncated=False),
+        callees_of=lambda entry: set(),
     )
     with (patch("tools.profile_avr_reconstruction.AVRBackend") as backend,
           patch("tools.profile_avr_reconstruction.build_ir_program", return_value=fake_program),

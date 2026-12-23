@@ -89,7 +89,8 @@ jobs:
               image = json.loads(symbols.read_text())
               matches = image['candidate_sha256'] == hashlib.sha256(candidate.read_bytes()).hexdigest()
               print(f'::notice title=Stack map identity::same HEX={matches}, '
-                    f'status={summary["status"]}, symbols={summary.get("candidate_symbol_count")}')
+                    f'status={summary["status"]}, symbols={summary.get("candidate_symbol_count")}, '
+                    f'possible indirect call cycles={summary.get("possible_call_cycles", [])[:3]}')
           PY
       - name: Compare two distinct images on a minimal UART jig
         env:

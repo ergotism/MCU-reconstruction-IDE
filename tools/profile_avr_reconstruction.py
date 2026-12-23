@@ -50,6 +50,45 @@ def resolve_pc_symbol(pc_word: int, symbols: list[dict]) -> dict | None:
             "scope": "nearest preceding symbol; not a call stack or exact source line"}
 
 
+def possible_call_cycles(program) -> list[list[str]]:
+    """Conservative SCCs including *all* unresolved indirect-call targets.
+
+    This is a possibility report, not proof that a cycle executes at runtime.
+    """
+    nodes = program.functions
+    graph = {a: program.callees_of(a) & nodes.keys() for a in nodes}
+    index = 0
+    indices, low, stack, on_stack, cycles = {}, {}, [], set(), []
+
+    def visit(node):
+        nonlocal index
+        indices[node] = low[node] = index
+        index += 1
+        stack.append(node)
+        on_stack.add(node)
+        for target in graph[node]:
+            if target not in indices:
+                visit(target)
+                low[node] = min(low[node], low[target])
+            elif target in on_stack:
+                low[node] = min(low[node], indices[target])
+        if low[node] == indices[node]:
+            component = []
+            while True:
+                value = stack.pop()
+                on_stack.remove(value)
+                component.append(value)
+                if value == node:
+                    break
+            if len(component) > 1 or node in graph[node]:
+                cycles.append([f"0x{a:04X} {nodes[a].name}" for a in sorted(component)])
+
+    for node in nodes:
+        if node not in indices:
+            visit(node)
+    return sorted(cycles, key=lambda component: component[0])[:20]
+
+
 def profile(firmware: Path, mcu: str, f_cpu: int, output: Path) -> dict:
     output.mkdir(parents=True, exist_ok=True)
     report = {"input_sha256": hashlib.sha256(firmware.read_bytes()).hexdigest(),
@@ -66,6 +105,7 @@ def profile(firmware: Path, mcu: str, f_cpu: int, output: Path) -> dict:
         report["stages_s"]["ir"] = round(time.monotonic() - started, 3)
         report["reachable_instructions"] = len(program.records)
         report["function_count"] = len(program.functions)
+        report["possible_call_cycles"] = possible_call_cycles(program)
         report["ir_problems"] = program.problems[:20]
         report["ir_problem_count"] = len(program.problems)
         report["unresolved_transfers"] = len(program.report.unresolved_transfers)
