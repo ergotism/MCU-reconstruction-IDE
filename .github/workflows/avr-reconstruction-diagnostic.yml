@@ -58,7 +58,12 @@ jobs:
           report = json.loads((Path(os.environ['RUNNER_TEMP']) / 'reconstruction-diagnostic/diagnostic.json').read_text())
           print('Reconstruction diagnostic status:', report['status'])
           if report['status'] == 'blocked':
-              print('::notice title=Reconstruction not yet available::IR/C++ blocked; see diagnostic.json for reasons. No equivalence test was run.')
+              reasons = ', '.join(f'{count}x {reason}' for reason, count in report['unsupported_reasons'].items())
+              problems = '; '.join(report['emitter_problems'][:3])
+              detail = (f"{report['reachable_instructions']} insns; {report['function_count']} functions; "
+                        f"{report['unsupported_count']} unsupported; {reasons}; {problems}")[:900]
+              print('::notice title=Reconstruction blocked::' + detail.replace('\\n', ' '))
+              print('No equivalence test was run.')
           elif report['status'] == 'candidate_unverified':
               print('::notice title=Unverified candidate::Compiled candidate is not equivalent until real two-HEX I/O verification passes.')
           elif report['status'] == 'analysis_error':
