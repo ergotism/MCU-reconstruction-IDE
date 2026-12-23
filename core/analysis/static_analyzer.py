@@ -297,6 +297,22 @@ class AnalysisContext:
             return
         key = (addr_hex, kind)
         pc = self.comments.get(key)
+        # One DB record per address/kind/layer cannot hold both verbosity levels.
+        # Keep the compact text concise and put the extra explanation on its
+        # own detail record, rendered only by the verbose ASM overlay.
+        if kind == "eol" and pc is not None and pc.verbosity != verbosity:
+            if verbosity == "compact":
+                detail = self.comments.get((addr_hex, "detail"))
+                if detail is None:
+                    self.comments[(addr_hex, "detail")] = pc
+                else:
+                    for part in pc.parts:
+                        if part not in detail.parts:
+                            detail.parts.append(part)
+                self.comments[key] = _PendingComment(parts=[clean], verbosity="compact")
+                return
+            key = (addr_hex, "detail")
+            pc = self.comments.get(key)
         if pc is None:
             pc = _PendingComment(parts=[clean], verbosity=verbosity)
             self.comments[key] = pc

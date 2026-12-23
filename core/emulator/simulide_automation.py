@@ -30,6 +30,14 @@ def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
     """Use explicit circuit endpoint IDs; never infer stimuli from a HEX."""
     if not isinstance(scenario, dict):
         raise SimulIDEError("Сценарий должен быть JSON-объектом.")
+    # A silently ignored UART/G-code field could produce a false PASS for a
+    # firmware whose command parser was never exercised. Reject extensions
+    # until both the runner and the comparison report attest to their use.
+    unsupported = set(scenario) - {"duration_s", "tolerance_s", "inputs", "channels"}
+    if unsupported:
+        raise SimulIDEError("Сценарий содержит неподдерживаемые поля: "
+                            + ", ".join(sorted(map(str, unsupported)))
+                            + ". UART/строки пока не подаются в симулятор.")
     try:
         duration = float(scenario["duration_s"])
         tolerance = float(scenario.get("tolerance_s", 0.01))

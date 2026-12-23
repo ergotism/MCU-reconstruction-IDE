@@ -115,7 +115,9 @@ class GraphWidget(QWidget):
         self._full_call_graph: Optional[GraphData] = None
         self._current_graph: GraphData = GraphData()
         self._edge_items: List[Tuple[GraphEdge, QGraphicsPathItem]] = []
+        self._node_items: dict[str, _NodeItem] = {}
         self._selected_node_id: str = ""
+        self._data_dirty = False
 
         self.setMinimumWidth(260)
         lay = QVBoxLayout(self)
@@ -163,6 +165,10 @@ class GraphWidget(QWidget):
         self.btn_refresh.setStyleSheet(_btn_css)
         self.btn_refresh.setToolTip("Перестроить граф")
         self.btn_refresh.clicked.connect(self._rebuild_and_render)
+        self.btn_focus = QPushButton("Окрестность")
+        self.btn_focus.setStyleSheet(_btn_css)
+        self.btn_focus.setToolTip("Оставить только соседей выбранной функции (глубина 1)")
+        self.btn_focus.clicked.connect(self.focus_selected)
         self.btn_fit = QPushButton("Вписать")
         self.btn_fit.setStyleSheet(_btn_css)
         self.btn_fit.clicked.connect(self.fit_graph)
@@ -189,6 +195,7 @@ class GraphWidget(QWidget):
         bar2.addWidget(self.btn_zoom_out)
         bar2.addWidget(self.btn_zoom_in)
         bar2.addWidget(self.btn_refresh)
+        bar2.addWidget(self.btn_focus)
         bar2.addWidget(self.btn_fit)
         bar2.addWidget(self.btn_dot)
         bar2.addWidget(self.btn_png)
@@ -215,11 +222,26 @@ class GraphWidget(QWidget):
     def set_data(self, db: Optional[AnalysisDB], raw_asm: str) -> None:
         self._db = db
         self._raw_asm = raw_asm or ""
+        self._data_dirty = True
+        # The graph tab starts hidden. Constructing its scene for every analysis
+        # update wastes time and memory when the user never opens the graph.
+        if self.isVisible():
+            self._refresh_data()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._data_dirty:
+            self._refresh_data()
+
+    def _refresh_data(self) -> None:
+        self._data_dirty = False
         self._populate_func_combo()
         self._rebuild_and_render()
 
     def show_function_cfg(self, func_name_or_addr: str) -> None:
         """Переключает виджет в режим CFG для указанной функции."""
+        if self._data_dirty:
+            self._refresh_data()
         self.cmb_mode.blockSignals(True)
         self.cmb_mode.setCurrentIndex(1)
         self.cmb_mode.blockSignals(False)
@@ -305,6 +327,7 @@ class GraphWidget(QWidget):
     def _render_graph(self, gd: GraphData) -> None:
         self.scene.clear()
         self._edge_items.clear()
+        self._node_items.clear()
         if not gd.nodes:
             self.lbl_status.setText("Нет узлов для отображения.")
             return
@@ -343,6 +366,7 @@ class GraphWidget(QWidget):
             rect.setBrush(QBrush(surf_bg))
             rect.setPen(QPen(QColor(self._role_border_color(nd.role)), 2.0))
             self.scene.addItem(rect)
+            self._node_items[nd.node_id] = rect
 
             t = QGraphicsSimpleTextItem(nd.title, rect)
             t.setFont(title_font)
@@ -413,8 +437,28 @@ class GraphWidget(QWidget):
         angle = math.atan2(p3.y() - c2.y(), p3.x() - c2.x())
         return path, p3, angle
 
+    def focus_selected(self) -> None:
+        if not self._selected_node_id or self._current_graph.kind != "call":
+            return
+        idx = self.cmb_func.findData(self._selected_node_id)
+        if idx < 0:
+            return
+        self.cmb_func.blockSignals(True)
+        self.cmb_func.setCurrentIndex(idx)
+        self.cmb_func.blockSignals(False)
+        self.cmb_depth.setCurrentIndex(self.cmb_depth.findData(1))
+        self._on_controls_changed()
+
     def _select_node(self, node_id: str) -> None:
         self._selected_node_id = "" if self._selected_node_id == node_id else node_id
+        neighbors = {self._selected_node_id}
+        for ed in self._current_graph.edges:
+            if ed.src == self._selected_node_id:
+                neighbors.add(ed.dst)
+            if ed.dst == self._selected_node_id:
+                neighbors.add(ed.src)
+        for nid, item in self._node_items.items():
+            item.setOpacity(1.0 if not self._selected_node_id or nid in neighbors else 0.32)
         for ed, pitem in self._edge_items:
             hl = bool(self._selected_node_id) and (ed.src == self._selected_node_id or ed.dst == self._selected_node_id)
             pitem.setPen(self._edge_pen(ed, highlighted=hl))
