@@ -167,45 +167,100 @@ class PipelineWorker(QThread):
                 )
                 self.result_ready.emit({"type": "compile_cpp", "result": res})
 
-            elif self.action_name == "picsimlab_run":
-                from core.emulator.picsimlab_controller import PICSimLabController
-                controller = PICSimLabController(
-                    host=self.kwargs.get("host", "127.0.0.1"),
-                    port=int(self.kwargs.get("port", 5000)),
-                    timeout=float(self.kwargs.get("timeout", 2.0)),
-                )
-                res = controller.launch_and_run(
-                    self.kwargs.get("executable", ""),
-                    self.kwargs["firmware_path"],
-                    self.kwargs.get("mcu_type", "atmega328p"),
-                )
-                self.result_ready.emit({"type": "picsimlab_run", "result": res})
+            elif self.action_name == "simulide_inventory":
+                import json
+                from core.emulator.simulide_inspector import inspect_circuit
 
-            elif self.action_name == "picsimlab_io_inventory":
-                from core.emulator.picsimlab_controller import PICSimLabController
-                controller = PICSimLabController(
-                    host=self.kwargs.get("host", "127.0.0.1"),
-                    port=int(self.kwargs.get("port", 5000)),
-                    timeout=float(self.kwargs.get("timeout", 2.0)),
-                )
-                res = controller.get_io_inventory()
-                self.result_ready.emit({"type": "picsimlab_io_inventory", "result": res})
+                report = inspect_circuit(self.kwargs["circuit"])
+                target = self.kwargs.get("report_path")
+                if target:
+                    target = Path(target)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                self.result_ready.emit({"type": "simulide_inventory",
+                                        "result": {"inventory": report, "report_path": str(target) if target else ""}})
 
-            elif self.action_name == "picsimlab_compare_io":
-                from core.emulator.picsimlab_controller import PICSimLabController
-                controller = PICSimLabController(
-                    host=self.kwargs.get("host", "127.0.0.1"),
-                    port=int(self.kwargs.get("port", 5000)),
-                    timeout=float(self.kwargs.get("timeout", 2.0)),
-                )
-                res = controller.compare_firmware_io(
-                    self.kwargs.get("executable", ""),
-                    self.kwargs["original_hex"],
-                    self.kwargs["reconstructed_hex"],
-                    self.kwargs.get("mcu_type", "atmega328p"),
-                    self.kwargs["steps"],
-                )
-                self.result_ready.emit({"type": "picsimlab_compare_io", "result": res})
+            elif self.action_name in ("simulide_run", "simulide_compare"):
+                import hashlib
+                import json
+                import uuid
+                from datetime import datetime, timezone
+                from core.emulator.simulide_controller import prepare_circuit, launch_circuit
+                source_circuit = Path(self.kwargs["circuit"])
+                template_sha256 = hashlib.sha256(source_circuit.read_bytes()).hexdigest()
+                output_dir = Path(self.kwargs["output_dir"]) / uuid.uuid4().hex[:12]
+                if self.action_name == "simulide_run":
+                    firmware = [("selected", self.kwargs["firmware_path"])]
+                else:
+                    firmware = [("original", self.kwargs["original_hex"])]
+                    if self.kwargs.get("reasm_hex"):
+                        firmware.append(("reasm", self.kwargs["reasm_hex"]))
+                    firmware.append(("reconstructed", self.kwargs["reconstructed_hex"]))
+                suffix = Path(self.kwargs["circuit"]).suffix.lower()
+                runs = [prepare_circuit(self.kwargs["circuit"], self.kwargs["circ_id"], path,
+                                        self.kwargs["mcu_type"], output_dir / f"{label}{suffix}")
+                        for label, path in firmware]
+                if hashlib.sha256(source_circuit.read_bytes()).hexdigest() != template_sha256:
+                    raise RuntimeError("Схема изменилась во время подготовки; повторите операцию.")
+                from core.emulator.simulide_controller import frequency_hz
+                from core.emulator.simulide_inspector import inspect_circuit
+                inventory = inspect_circuit(source_circuit)
+                selected_mcu = next((m for m in inventory["mcus"] if m["CircId"] == self.kwargs["circ_id"]), {})
+                actual_hz = frequency_hz(runs[0]["frequency"])
+                expected_hz = int(self.kwargs.get("f_cpu") or 0)
+                clock_warning = (f"Частота схемы {runs[0]['frequency']} не совпадает с "
+                                 f"частотой проекта {expected_hz} Hz. Проверьте тайминги."
+                                 if actual_hz and expected_hz and actual_hz != expected_hz else "")
+                flash_equal = {}
+                if self.action_name == "simulide_compare":
+                    flash_equal["original_vs_reconstructed"] = (runs[0]["flash_sha256"] == runs[-1]["flash_sha256"])
+                    if len(runs) == 3:
+                        flash_equal["original_vs_reasm"] = (runs[0]["flash_sha256"] == runs[1]["flash_sha256"])
+                manifest = {"format": "simulide-preparation-v1", "prepared_at": datetime.now(timezone.utc).isoformat(),
+                            "template_circuit": str(source_circuit.resolve()),
+                            "template_sha256": template_sha256,
+                            "mcu": self.kwargs["mcu_type"], "f_cpu": expected_hz,
+                            "clock_warning": clock_warning, "runs": runs,
+                            "circuit_configuration": inventory["circuit"],
+                            "component_counts": inventory["component_counts"],
+                            "selected_mcu": selected_mcu,
+                            "connected_mcu_pins": [p["pin"] for p in inventory["mcu_pins"].get(self.kwargs["circ_id"], [])],
+                            "observation_hints": [hint for hint in inventory["observation_hints"]
+                                                  if hint["mcu"] == self.kwargs["circ_id"]],
+                            "flash_equal": flash_equal, "simulation_observed": False,
+                            "equivalence_proven": False}
+                manifest_path = output_dir / "manifest.json"
+                manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                if self.action_name == "simulide_run":
+                    launch_circuit(self.kwargs["executable"], runs[0]["circuit"])
+                self.result_ready.emit({"type": self.action_name,
+                                        "result": {"runs": runs, "clock_warning": clock_warning,
+                                                   "manifest": str(manifest_path),
+                                                   "flash_equal": manifest["flash_equal"]}})
+
+            elif self.action_name == "simulide_traces":
+                import json
+                import os
+                import tempfile
+                from datetime import datetime, timezone
+                from core.emulator.simulide_trace import compare_digital_traces
+
+                report = compare_digital_traces(
+                    self.kwargs["original_csv"], self.kwargs["reconstructed_csv"],
+                    self.kwargs["tolerance_s"])
+                target = Path(self.kwargs["report_path"])
+                target.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp = tempfile.mkstemp(prefix=".trace-", suffix=".json", dir=target.parent)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                        json.dump({"compared_at": datetime.now(timezone.utc).isoformat(), **report},
+                                  stream, ensure_ascii=False, indent=2)
+                        stream.write("\n")
+                    os.replace(tmp, target)
+                finally:
+                    Path(tmp).unlink(missing_ok=True)
+                self.result_ready.emit({"type": "simulide_traces",
+                                        "result": {"report": report, "path": str(target)}})
 
             elif self.action_name == "verify_io":
                 verifier = self.kwargs["verifier"]

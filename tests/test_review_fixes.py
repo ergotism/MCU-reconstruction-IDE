@@ -19,7 +19,6 @@ from core.analysis.static_analyzer import StaticAnalysisPipeline
 from core.backends.avr_backend import AVRBackend, _objdump_machine
 from core.cpp_compiler import CppCompiler, find_forbidden_asm_directive, stale_build_reason
 from core.emulator.emulator_engine import EmulatorEngine
-from core.emulator.picsimlab_controller import PICSimLabController, PICSimLabError
 from core.project_manager import ProjectManager
 from core.toolchain_finder import ToolchainPaths
 
@@ -377,46 +376,6 @@ def test_simavr_receives_the_project_frequency(tmp_path):
     assert commands[0][commands[0].index("-f") + 1] == "8000000"
 
 
-class _FakeBoard(PICSimLabController):
-    def __init__(self, unreadable: frozenset[str] = frozenset()):
-        super().__init__()
-        self.pins = {"pin[2]": "1", "pin[13]": "0"}
-        self.unreadable = unreadable
-        self.inputs_at_start: list[str] = []
-
-    def request(self, command: str) -> str:
-        verb, *args = command.split()
-        if verb == "get":
-            if args[0] in self.unreadable:
-                raise PICSimLabError("нет ответа")
-            return f">{args[0]} = {self.pins[args[0]]}"
-        if verb == "set":
-            self.pins[args[0]] = args[1]
-        return "Ok"
-
-    def launch_and_run(self, executable, firmware_path, expected_mcu):
-        self.inputs_at_start.append(self.pins["pin[2]"])
-        return {}
-
-
-_PRESS = [{"name": "press", "set": [{"object": "pin[2]", "value": 0}], "sync_events": 0,
-           "observe": ["pin[13]"]}]
-
-
-def test_scenario_inputs_are_restored_between_runs():
-    board = _FakeBoard()
-    report = board.compare_firmware_io("picsimlab", "a.hex", "b.hex", "atmega328p", _PRESS)
-    assert board.inputs_at_start == ["1", "1"] and board.pins["pin[2]"] == "1"
-    assert report["matched_observations"] and not report["inconclusive"]
-
-
-def test_unrestorable_input_makes_the_comparison_inconclusive():
-    board = _FakeBoard(unreadable=frozenset({"pin[2]"}))
-    report = board.compare_firmware_io("picsimlab", "a.hex", "b.hex", "atmega328p", _PRESS)
-    assert report["inconclusive"] and not report["matched_observations"]
-    assert report["unrestored_inputs"] == ["pin[2]"]
-
-
 @pytest.mark.parametrize("command", [
     "git -c alias.x=!sh x", "git --config-env=alias.x=EVIL x", "git stash -a", "git stash push --all",
 ])
@@ -530,7 +489,7 @@ def test_dump_then_disassemble_runs_after_the_worker_is_gone(window, tmp_path):
 
 
 @pytest.mark.parametrize("fresh", [True, False])
-def test_picsimlab_preselects_only_an_up_to_date_hex(window, fresh):
+def test_simulide_preselects_only_an_up_to_date_hex(window, fresh):
     from PySide6.QtWidgets import QFileDialog
 
     project = _open_new_project(window)
@@ -542,7 +501,7 @@ def test_picsimlab_preselects_only_an_up_to_date_hex(window, fresh):
     state = (built, None if fresh else "HEX устарел")
     with patch.object(window, "_reconstructed_build_state", return_value=state), \
             patch.object(QFileDialog, "getOpenFileName", return_value=("", "")) as dialog:
-        window.action_run_picsimlab()
+        window.action_run_simulide()
     assert Path(dialog.call_args.args[2]) == (built if fresh else original)
 
 

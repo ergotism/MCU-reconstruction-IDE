@@ -44,19 +44,6 @@ class WorkerResultsMixin:
             return None
         return name
 
-    def _save_io_comparison_report(self, report: dict) -> str:
-        """Сохраняет отчёт PICSimLab в проект; возвращает строку для сообщения."""
-        if not self.current_project_dir:
-            return ""
-        target = self.current_project_dir / "verification" / "picsimlab_io_report.json"
-        payload = {"compared_at": datetime.now().isoformat(timespec="seconds"), **report}
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        except OSError as exc:
-            return f"\n\nОтчёт не сохранён: {exc}"
-        return f"\n\nОтчёт: verification/{target.name}"
-
     def _on_worker_finished(self, data: dict):
         w_type = data.get("type")
         res = data.get("result") or {}
@@ -459,57 +446,73 @@ class WorkerResultsMixin:
             else:
                 QMessageBox.warning(self, "Rizin / rz-ghidra", str(res.get("error") or "Ошибка декомпиляции."))
 
-        elif w_type == "picsimlab_io_inventory":
-            inventory_text = (
-                "=== info: доступные board/part I/O-объекты ===\n"
-                + str(res.get("objects", ""))
-                + "\n=== pinsl: физические контакты и направления ===\n"
-                + str(res.get("pins", ""))
-            )
-            QInputDialog.getMultiLineText(
-                self, "PICSimLab I/O-объекты",
-                "Скопируйте точные имена объектов в сценарий I/O. IDE не выводит распиновку автоматически.",
-                inventory_text,
-            )
+        elif w_type == "simulide_inventory":
+            report = res["inventory"]
+            pins = report["mcu_pins"]
+            summary = (
+                "Схема: " + report["path"] + "\n"
+                + "Версия/параметры симуляции: "
+                + json.dumps(report["circuit"], ensure_ascii=False) + "\n"
+                + "Компоненты: " + json.dumps(report["component_counts"], ensure_ascii=False) + "\n"
+                + "MCU и конфигурация: " + json.dumps(report["mcus"], ensure_ascii=False, indent=2)
+                + "\nПодключённые контакты MCU (только явные соединения):\n"
+                + json.dumps(pins, ensure_ascii=False, indent=2)
+                + "\nПодсказки по наблюдению (по соединениям схемы):\n"
+                + json.dumps(report["observation_hints"], ensure_ascii=False, indent=2)
+                + "\n\nЭто инвентаризация файла, не значения сигналов во время симуляции."
+                + ("\nПолный отчёт: " + res["report_path"] if res["report_path"] else ""))
+            QInputDialog.getMultiLineText(self, "Конфигурация схемы SimulIDE", "Данные из файла схемы:",
+                                         summary[:30000])
 
-        elif w_type == "picsimlab_compare_io":
-            matched = bool(res.get("matched_observations"))
-            mismatch_count = int(res.get("mismatch_count", 0))
-            report_note = self._save_io_comparison_report(res)
-            if mismatch_count:
-                self.statusBar().showMessage(f"PICSimLab I/O: есть расхождения ({mismatch_count}).")
-                QMessageBox.warning(
-                    self, "PICSimLab I/O: есть расхождения",
-                    json.dumps(res.get("mismatches", []), ensure_ascii=False, indent=2) + report_note,
-                )
-            elif not matched:
-                self.statusBar().showMessage("PICSimLab I/O: неопределённо.")
-                QMessageBox.warning(
-                    self, "PICSimLab I/O: неопределённо",
-                    "Расхождений на точках наблюдения нет, но не удалось восстановить одинаковое "
-                    "начальное состояние входов: "
-                    + ", ".join(res.get("unrestored_inputs") or []) + "." + report_note,
-                )
-            else:
-                self.statusBar().showMessage("PICSimLab I/O: совпало на наблюдённых точках.")
-                QMessageBox.information(
-                    self, "PICSimLab I/O: совпало на наблюдённых точках",
-                    "Все явно заданные точки I/O совпали для этого сценария. "
-                    "Это наблюдаемое совпадение ограниченного теста, не доказательство полной эквивалентности."
-                    + report_note,
-                )
+        elif w_type == "simulide_compare":
+            runs = res.get("runs", [])
+            self.statusBar().showMessage("Схемы SimulIDE подготовлены; сравнение вручную.")
+            QMessageBox.information(
+                self, "SimulIDE: сравнение вручную",
+                "Созданы копии одной схемы с разными HEX:\n" +
+                "\n".join(f"{r['circuit']}  →  {r['firmware']}" for r in runs) +
+                "\n\nСравнение содержимого Flash (не поведения): "
+                + json.dumps(res.get("flash_equal", {}), ensure_ascii=False)
+                + f"\nПротокол подготовки: {res['manifest']}"
+                + "\n\nОткройте каждую схему в SimulIDE, нажмите Play, сравните D13/PB5 "
+                "при одинаковой частоте, EEPROM, входах и времени симуляции. "
+                "SR2 не предоставляет интерфейс удалённого чтения I/O: совпадение не подтверждено."
+                + ("\n\n" + res["clock_warning"] if res.get("clock_warning") else "")
+                + "".join("\n" + w for r in runs for w in r.get("warnings", [])))
 
-        elif w_type == "picsimlab_run":
-            if res.get("error"):
-                QMessageBox.warning(self, "PICSimLab", str(res.get("error")))
-                self.statusBar().showMessage("PICSimLab: запуск не выполнен.")
+        elif w_type == "simulide_traces":
+            report = res["report"]
+            mismatches = report["mismatches"]
+            if mismatches:
+                title = "Трассы различаются"
+                details = json.dumps(mismatches[:12], ensure_ascii=False, indent=2)
+                if len(mismatches) > 12:
+                    details += f"\n…ещё {len(mismatches) - 12} расхождений в отчёте."
+                QMessageBox.warning(self, title, details + f"\n\nОтчёт: {res['path']}")
+            elif report["inconclusive"]:
+                title = "Трассы: недостаточно данных"
+                QMessageBox.warning(self, title, "Нет переходов уровня; сравнение неопределённо.\n"
+                                    f"Отчёт: {res['path']}")
             else:
-                self.statusBar().showMessage(f"PICSimLab: HEX загружен, MCU {res.get('mcu')}, симуляция запущена.")
-                QMessageBox.information(
-                    self, "PICSimLab",
-                    f"HEX загружен в PICSimLab для {res.get('mcu')} и симуляция запущена.\n\n"
-                    "Это запуск внешней симуляции, а не подтверждение эквивалентности прошивки.",
-                )
+                title = "Наблюдаемые переходы совпали"
+                QMessageBox.information(self, title,
+                    "Совпали только фронты одного сигнала в выбранном окне. "
+                    "Происхождение CSV и момент сброса не проверены; это не доказательство "
+                    f"эквивалентности прошивок.\nОтчёт: {res['path']}")
+            self.statusBar().showMessage(title)
+
+        elif w_type == "simulide_run":
+            run = res["runs"][0]
+            self.statusBar().showMessage("Схема передана SimulIDE; запуск симуляции не подтверждён.")
+            QMessageBox.information(
+                self, "SimulIDE",
+                f"Схема: {run['circuit']}\nHEX: {run['firmware']}\nMCU: {run['circ_id']}"
+                f"\nЧастота схемы: {run['frequency'] or 'не указана'}"
+                "\n\nПроверьте загрузку прошивки в SimulIDE и нажмите Play. "
+                "Это не проверка поведения или эквивалентности."
+                + f"\nПротокол подготовки: {res['manifest']}"
+                + ("\n\n" + res["clock_warning"] if res.get("clock_warning") else "")
+                + "".join("\n" + w for w in run.get("warnings", [])))
 
         elif w_type == "verify_io":
             is_match = bool(res.get("is_io_match", False))
