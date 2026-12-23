@@ -8,6 +8,7 @@ from PySide6.QtCore import QThread, Signal
 
 from core.ai.firmware_agent import FirmwareAgent
 from core.analysis.analysis_db import AnalysisDB
+from core.analysis.ir_exact_emitter import verify_exact
 from core.analysis.pin_usage import build_pin_block
 from core.analysis.static_analyzer import StaticAnalysisPipeline
 from core.backends.rizin_backend import RizinBackend
@@ -117,6 +118,11 @@ class PipelineWorker(QThread):
                         "db_dict": working_db.to_dict(),
                     },
                 })
+
+            elif self.action_name == "cpp_exact":
+                result = verify_exact(
+                    self.kwargs["program"], self.kwargs["raw_asm"], self.kwargs["result"], self.kwargs["compiler"])
+                self.result_ready.emit({"type": "cpp_exact", "result": result, "source": self.kwargs["source"]})
 
             elif self.action_name == "check_syntax":
                 compiler = self.kwargs["compiler"]
@@ -336,6 +342,7 @@ class PipelineWorker(QThread):
                 "outputs": sum(pin.group != "input" for pin in report.pins),
                 "inputs": sum(pin.group != "output" for pin in report.pins),
                 "unresolved": len(report.unresolved),
+                "supported": report.supported,
             }
         except Exception as exc:  # список пинов вспомогательный: без модального окна
             result = {"error": str(exc)}

@@ -309,7 +309,7 @@ def analyze_pins(program: IRProgram, raw_asm: str, board_id: str = "",
         report.notes.append(f"Анализ пинов для {mcu} не поддерживается.")
         return report
     hw = get_hardware_defs(mcu, board_id or None)
-    insns = parse_instructions(raw_asm, mcu, program.f_cpu, hw)
+    insns = parse_instructions(raw_asm, mcu, program.f_cpu)
     isr_roots = [v.handler for v in program.vectors if v.handler is not None]
     flash_size = int((get_mcu_profile(mcu) or {}).get("flash_size", 0))
     explorer = Explorer(insns, program.flash, hw, isr_roots, should_stop, chip=_CHIPS.get(mcu, M328),

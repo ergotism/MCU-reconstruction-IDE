@@ -6,6 +6,8 @@
 import os
 import re
 import subprocess
+import time
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,8 +17,10 @@ from intelhex import IntelHex
 from core.analysis.asm_reachability import analyze_asm_reachability
 from core.analysis.code_tools import extract_cpp_outline
 from core.analysis.ir_cpp_emitter import emit_cpp
+from core.analysis.ir_exact_emitter import emit_exact_cpp, verify_exact
 from core.analysis.ir_listing import render_asm_skeleton, render_ir_listing
 from core.analysis.ir_program import build_ir_program
+from core.backends.avr_backend import AVRBackend
 from core.cpp_compiler import CppCompiler, stale_build_reason
 from core.toolchain_finder import ToolchainPaths
 
@@ -228,6 +232,251 @@ def test_gui_builds_skeletons_and_fills_cpp_tab(tmp_path):
         assert win.lbl_ir_skeleton.text() == tr("lbl_skeleton_stale")
         win._clear_skeletons()
         assert not win.asm_skeleton_editor.toPlainText()
+    finally:
+        win.close()
+        app.processEvents()
+
+
+# --- вызовы по указателю и точный вариант ----------------------------------
+
+_POINTERS_CPP = """
+#include <avr/io.h>
+#include <avr/pgmspace.h>
+#include <util/delay.h>
+static void on() { PORTB |= _BV(5); }
+static void off() { PORTB &= ~_BV(5); }
+static void (*const actions[])() PROGMEM = {on, off, on};
+static const char text[] PROGMEM = "hello";
+static volatile uint8_t levels[3] = {1, 2, 3};
+int main() {
+  DDRB = _BV(5);
+  UBRR0 = 103;
+  UCSR0B = _BV(TXEN0);
+  volatile uint8_t pick = 0;
+  for (uint8_t i = 0;; ++i) {
+    reinterpret_cast<void (*)()>(pgm_read_word(&actions[(pick + i) % 3]))();
+    UDR0 = pgm_read_byte(&text[i % 5]) ^ levels[i % 3];
+    _delay_ms(1);
+  }
+}
+"""
+
+# ATmega4809: строки и таблица указателей в .rodata после кода, читаются через LD по 0x4000+
+_MAPPED_FLASH_CPP = """
+#include <avr/io.h>
+#include <util/delay.h>
+static const char one[] = "one\\r\\n", two[] = "two\\r\\n";
+static const char *const names[] = {one, two};
+int main() {
+  USART3.BAUD = 1667;
+  USART3.CTRLB = USART_TXEN_bm;
+  volatile uint8_t pick = 0;
+  for (uint8_t i = 0;; ++i) {
+    for (const char *p = names[(pick + i) & 1]; *p; ++p) {
+      while (!(USART3.STATUS & USART_DREIF_bm)) {}
+      USART3.TXDATAL = *p;
+    }
+    _delay_ms(1);
+  }
+}
+"""
+
+
+def _toolchain():
+    compiler, backend = CppCompiler(), AVRBackend()
+    if not (compiler.gpp_path and compiler.objcopy_path and backend.check_tools()[0]):
+        pytest.skip("AVR-тулчейн не установлен")
+    return compiler, backend
+
+
+def _listing_of(source: str, mcu: str, tmp_path: Path) -> tuple[CppCompiler, str]:
+    compiler, backend = _toolchain()
+    built = compiler.compile_cpp(source, tmp_path / "fw.hex", mcu_type=mcu)
+    assert built["success"], built.get("error")
+    return compiler, backend.disassemble(tmp_path / "fw.hex", mcu_type=mcu)["asm_text"]
+
+
+def _insert_before_first(code: str, mnemonic: str, extra: str) -> str:
+    """Добавляет инструкцию в блок точного варианта перед первой ``mnemonic``."""
+    changed, count = re.subn(rf'^(  "  {mnemonic}\b)', f'  "  {extra}\\\\n"\n\\1', code, count=1, flags=re.M)
+    assert count == 1, mnemonic
+    return changed
+
+
+def test_function_that_ends_with_an_indirect_jump_may_return():
+    asm = (
+        '.section .text,"ax",@progbits\n'
+        "sub_0000:\n"
+        "    rcall sub_0006  ; 0x0000: 02 d0\n"
+        "    ret             ; 0x0002: 08 95\n"
+        "sub_0006:\n"
+        "    ijmp            ; 0x0006: 09 94\n"
+    )
+    report = analyze_asm_reachability(asm, [0x0000])
+    assert 0x0002 in report.reachable_addresses
+
+
+def test_exact_cpp_keeps_vectors_tables_and_labels_without_toolchain():
+    program = _program()
+    result = emit_exact_cpp(program, _asm())
+    assert result.ok and result.end == max(program.flash) + 1
+    assert ".set __vector_7, fw_ISR_TIMER2_COMPA" in result.code
+    assert ".pushsection .progmem.gcc_fw" in result.code
+    mega = emit_exact_cpp(_mega_program(), MEGA_FIXTURE.read_text(encoding="utf-8"))
+    assert mega.ok
+    assert ".word pm(fw_L_018C)" in mega.code                        # таблица switch, без .org
+    assert re.search(r"subi r30, pm_lo8\(-\(fw_\w+\)\)", mega.code)  # начало таблицы
+
+
+def test_icall_through_a_progmem_table_is_translated_and_exact_variant_verified(tmp_path):
+    compiler, asm = _listing_of(_POINTERS_CPP, "atmega328p", tmp_path)
+    program = build_ir_program(asm, mcu_type="atmega328p", f_cpu=16_000_000)
+    assert program.has_indirect and len(set(program.indirect_targets.values())) == 2
+
+    translated = emit_cpp(program)
+    assert translated.ok, translated.problems
+    assert translated.code.count("case 0x") >= 2 and "fw_icall(" in translated.code
+    built = compiler.compile_cpp(translated.code, tmp_path / "ir.hex")
+    assert built["success"], built.get("error")
+
+    result = verify_exact(program, asm, emit_exact_cpp(program, asm), compiler)
+    assert result.verified, result.verify_note
+    assert result.anchors >= 2  # функции из таблицы закреплены по адресам
+    assert "lo8(fw_data_load)" in result.code  # копирование .data — метками
+    grown = compiler.compile_cpp(_insert_before_first(result.code, "sbi", "nop"), tmp_path / "x.hex")
+    assert not grown["success"] and ".org backwards" in grown["error"]
+
+
+def test_address_inside_an_interrupt_handler_is_not_a_call_target(tmp_path):
+    _compiler, backend = _toolchain()
+    vectors = "\n".join(["    jmp reset"] + ["    jmp isr" if n == 1 else "    jmp bad" for n in range(1, 26)])
+    source = f"""
+.section .text
+.global __vectors
+__vectors:
+{vectors}
+table:
+    .word pm(isr_tail_part)
+reset:
+    eor r1, r1
+    ldi r30, lo8(pm(work))
+    ldi r31, hi8(pm(work))
+    icall
+loop:
+    rjmp loop
+work:
+    ret
+isr:
+    push r24
+    rjmp isr_end
+isr_tail_part:
+    nop
+isr_end:
+    pop r24
+    reti
+bad:
+    jmp 0
+"""
+    (tmp_path / "isr.s").write_text(source, encoding="utf-8")
+    built = backend.assemble(tmp_path / "isr.s", tmp_path / "isr.hex")
+    assert built["success"], built["error"]
+    asm = backend.disassemble(tmp_path / "isr.hex")["asm_text"]
+    program = build_ir_program(asm, mcu_type="atmega328p", f_cpu=16_000_000)
+    names = {program.functions[a].entry for a in program.indirect_targets.values()}
+    assert len(names) == 1  # только work: адрес в хвосте ISR не функция
+    assert emit_cpp(program).ok, emit_cpp(program).problems
+
+
+def test_exact_cpp_handles_call_prologues(tmp_path):
+    compiler, backend = _toolchain()
+    source = tmp_path / "p.cpp"
+    source.write_text(
+        "#include <avr/io.h>\n"
+        "__attribute__((noinline)) static uint32_t mix(uint32_t a, uint32_t b, uint32_t c) {\n"
+        "  volatile uint32_t x = a * b; volatile uint32_t y = b * c; return x + y * a + c;\n}\n"
+        "int main() { uint32_t i = 1; for (;;) { PORTB = mix(i, i + 3, PINB) >> 8; i++; } }\n",
+        encoding="utf-8",
+    )
+    subprocess.run([str(compiler.gpp_path), "-mmcu=atmega328p", "-Os", "-mcall-prologues",
+                    "-o", str(tmp_path / "p.elf"), str(source)], check=True, capture_output=True)
+    subprocess.run([str(compiler.objcopy_path), "-O", "ihex", str(tmp_path / "p.elf"),
+                    str(tmp_path / "p.hex")], check=True, capture_output=True)
+    asm = backend.disassemble(tmp_path / "p.hex")["asm_text"]
+    program = build_ir_program(asm, mcu_type="atmega328p", f_cpu=16_000_000)
+    result = verify_exact(program, asm, emit_exact_cpp(program, asm), compiler)
+    assert result.verified, result.verify_note
+    assert "ldi r30, pm_lo8(fw_" in result.code and "ldi r31, pm_hi8(fw_" in result.code
+    translated = emit_cpp(program)
+    assert translated.ok, (translated.problems, translated.unsupported)
+
+
+def test_exact_cpp_for_4809_pins_data_read_through_the_mapped_flash(tmp_path):
+    compiler, asm = _listing_of(_MAPPED_FLASH_CPP, "atmega4809", tmp_path)
+    program = build_ir_program(asm, mcu_type="atmega4809", f_cpu=16_000_000)
+    assert emit_cpp(program).problems == ["MCU atmega4809 не поддерживается генератором (нужен классический AVR)."]
+
+    result = verify_exact(program, asm, emit_exact_cpp(program, asm), compiler)
+    assert result.verified, result.verify_note
+    assert re.search(r'\.org 0x[0-9A-F]+, 0\\n" +// закреплено по адресу 0x[0-9A-F]+\n  "  \.byte 0x6F, 0x6E, 0x65',
+                     result.code)  # строка "one" не может сдвинуться
+    grown = _insert_before_first(result.code, "ld", "nop")
+    built = compiler.compile_cpp(grown, tmp_path / "x.hex", mcu_type="atmega4809")
+    assert not built["success"] and ".org backwards" in built["error"]
+
+
+def test_gui_exact_cpp_is_checked_in_the_background(tmp_path):
+    _toolchain()
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    from gui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow(workspace_dir=tmp_path)
+    messages = []
+
+    def wait():
+        deadline = time.monotonic() + 120
+        while win.worker is not None or win._pending_pin_list is not None:
+            app.processEvents()
+            time.sleep(0.01)
+            assert time.monotonic() < deadline
+
+    def answer(button):
+        return lambda *args, **_kwargs: messages.append(args[2]) or button
+
+    try:
+        win.current_mcu = "atmega328p"
+        win._set_raw_asm(_asm())
+        win.cpp_editor.clear()
+        win.action_generate_cpp_exact()
+        wait()
+        assert "точный вариант" in win.cpp_editor.toPlainText()
+        assert "ВНИМАНИЕ" not in win.cpp_editor.toPlainText()
+
+        # ASM изменился, пока шла проверка: результат не вставляется
+        win.cpp_editor.setPlainText("// мой код")
+        with patch.object(QMessageBox, "warning", side_effect=answer(QMessageBox.StandardButton.Ok)):
+            win.action_generate_cpp_exact()
+            win.asm_editor.appendPlainText("    nop  ; 0x00FE: 00 00")
+            wait()
+        assert win.cpp_editor.toPlainText() == "// мой код" and "изменились" in messages[-1]
+
+        # проверка не прошла: без согласия код не вставляется
+        win._set_raw_asm(_asm())
+        failed = lambda program, raw, result, compiler: replace(result, verified=False, verify_note="байты")
+        with patch("gui.pipeline_worker.verify_exact", side_effect=failed), \
+                patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
+                patch.object(QMessageBox, "warning", side_effect=answer(QMessageBox.StandardButton.No)):
+            win.action_generate_cpp_exact()
+            wait()
+        assert win.cpp_editor.toPlainText() == "// мой код" and "Проверка не пройдена" in messages[-1]
+        with patch("gui.pipeline_worker.verify_exact", side_effect=failed), \
+                patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
+                patch.object(QMessageBox, "warning", side_effect=answer(QMessageBox.StandardButton.Yes)):
+            win.action_generate_cpp_exact()
+            wait()
+        assert "// ВНИМАНИЕ: сборкой не проверено" in win.cpp_editor.toPlainText()
     finally:
         win.close()
         app.processEvents()

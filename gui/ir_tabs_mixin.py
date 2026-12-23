@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.analysis.ir_cpp_emitter import CppEmitResult, emit_cpp
+from core.analysis.ir_exact_emitter import emit_exact_cpp
 from core.analysis.ir_listing import render_asm_skeleton, render_ir_listing
 from core.analysis.ir_program import IRProgram, build_ir_program
 from core.i18n import tr
@@ -62,12 +63,15 @@ class IrTabsMixin:
         self.btn_build_ir_skeleton.clicked.connect(lambda _=False: self.action_build_skeletons(IR_SKELETON_TAB))
         self.btn_cpp_from_ir = QPushButton(tr("btn_cpp_from_ir"))
         self.btn_cpp_from_ir.clicked.connect(lambda _=False: self.action_generate_cpp_from_ir())
+        self.btn_cpp_exact = QPushButton(tr("btn_cpp_exact"))
+        self.btn_cpp_exact.clicked.connect(lambda _=False: self.action_generate_cpp_exact())
+        self._set_cpp_button_tips()
 
         asm_page, self.asm_skeleton_editor, self.asm_skeleton_find_bar, self.asm_skeleton_highlighter, \
             self.lbl_asm_skeleton = self._make_skeleton_page(theme_name, [self.btn_build_asm_skeleton])
         ir_page, self.ir_skeleton_editor, self.ir_skeleton_find_bar, self.ir_skeleton_highlighter, \
             self.lbl_ir_skeleton = self._make_skeleton_page(
-                theme_name, [self.btn_build_ir_skeleton, self.btn_cpp_from_ir])
+                theme_name, [self.btn_build_ir_skeleton, self.btn_cpp_from_ir, self.btn_cpp_exact])
         self._skeleton_source: tuple | None = None
         self._skeleton_status_timer = QTimer(self)
         self._skeleton_status_timer.setSingleShot(True)
@@ -82,9 +86,13 @@ class IrTabsMixin:
         self.right_tabs.addTab(ir_page, tr("tab_ir_skeleton"))
         self.right_tabs.addTab(cpp_page, tr("tab_cpp"))
         self.right_tabs.setCurrentIndex(CPP_TAB)
-        self._pipeline_actions.append(self.btn_cpp_from_ir)
+        self._pipeline_actions.extend([self.btn_cpp_from_ir, self.btn_cpp_exact])
         self._clear_skeletons()
         return self.right_tabs
+
+    def _set_cpp_button_tips(self) -> None:
+        self.btn_cpp_from_ir.setToolTip(tr("tip_cpp_from_ir"))
+        self.btn_cpp_exact.setToolTip(tr("tip_cpp_exact"))
 
     def _show_cpp_tab(self) -> None:
         self.right_tabs.setCurrentIndex(CPP_TAB)
@@ -96,6 +104,8 @@ class IrTabsMixin:
         self.btn_build_asm_skeleton.setText(tr("btn_build_skeletons"))
         self.btn_build_ir_skeleton.setText(tr("btn_build_skeletons"))
         self.btn_cpp_from_ir.setText(tr("btn_cpp_from_ir"))
+        self.btn_cpp_exact.setText(tr("btn_cpp_exact"))
+        self._set_cpp_button_tips()
         self._update_skeleton_status()
 
     def _apply_skeleton_theme(self, theme_name: str) -> None:
@@ -183,17 +193,63 @@ class IrTabsMixin:
                 f"0x{address:04X} {program.records[address]['mnemonic']}: {why}"
                 for address, why in result.unsupported.items()
             ]
-            shown = "\n".join(f"• {reason}" for reason in reasons[:15])
-            if len(reasons) > 15:
-                shown += f"\n… ещё {len(reasons) - 15} (см. вкладку IR-скелет)"
             self.right_tabs.setCurrentIndex(IR_SKELETON_TAB)
             QMessageBox.warning(
                 self, tr("btn_cpp_from_ir"),
-                f"C++ не сгенерирован: часть прошивки нельзя перевести без изменения поведения.\n\n{shown}",
+                f"C++ не сгенерирован: часть прошивки нельзя перевести без изменения поведения.\n\n"
+                f"{_bullet_list(reasons)}\n\nИсходные инструкции без перевода даёт кнопка "
+                f"«{tr('btn_cpp_exact')}».",
             )
             return
+        self._insert_ir_cpp(result.code, tr("status_cpp_from_ir"))
+
+    def action_generate_cpp_exact(self) -> None:
+        """Точный вариант: генерация здесь, проверка сборкой — в фоне."""
+        built = self._build_ir()
+        if built is None:
+            return
+        program, _ = built
+        raw_asm = self._get_raw_asm()
+        try:
+            result = emit_exact_cpp(program, raw_asm)
+        except Exception as exc:
+            QMessageBox.critical(self, tr("btn_cpp_exact"), str(exc))
+            return
+        if not result.ok:
+            QMessageBox.warning(
+                self, tr("btn_cpp_exact"), f"Точный C++ не сгенерирован.\n\n{_bullet_list(result.problems)}")
+            return
+        self._start_worker(
+            "cpp_exact", tr("status_cpp_exact_progress"), program=program, raw_asm=raw_asm,
+            result=result, compiler=self.compiler, source=self._skeleton_key(),
+        )
+
+    def _on_cpp_exact(self, result, source: tuple) -> None:
+        if source != self._skeleton_key():
+            self.statusBar().showMessage(tr("lbl_skeleton_stale"))
+            QMessageBox.warning(
+                self, tr("btn_cpp_exact"),
+                "Пока шла проверка, ASM или МК изменились. Нажмите кнопку ещё раз.")
+            return
+        code = result.code
+        if result.verified is False:
+            answer = QMessageBox.warning(
+                self, tr("btn_cpp_exact"),
+                "Проверка не пройдена: сборка не даёт байты прошивки, поэтому код может вести "
+                f"себя иначе.\n\n{result.verify_note}\n\nВставить его всё равно?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                self.statusBar().showMessage(result.verify_note)
+                return
+        if not result.verified:
+            code = f"// ВНИМАНИЕ: сборкой не проверено, байты могут отличаться от прошивки.\n{code}"
+        self._insert_ir_cpp(code, f"{tr('status_cpp_exact')} {result.verify_note}".strip())
+
+    def _insert_ir_cpp(self, code: str, status: str) -> None:
         current = self.cpp_editor.toPlainText()
-        if current.strip() and self._without_inserted_pins(current) != result.code:
+        if current.strip() and self._without_inserted_pins(current) != code:
             answer = QMessageBox.question(
                 self, "Заменить код в редакторе C++?",
                 f"В редакторе C++ уже есть код. Заменить его кодом из IR?\n{self._cpp_backup_hint('ir')}",
@@ -202,16 +258,24 @@ class IrTabsMixin:
             )
             if answer != QMessageBox.StandardButton.Yes:
                 return
-        backup = self._backup_cpp_before_replace(result.code, "ir")
+        backup = self._backup_cpp_before_replace(code, "ir")
         if backup is None:
             QMessageBox.warning(
                 self, tr("btn_cpp_from_ir"),
                 "Не удалось сохранить копию текущего кода, поэтому редактор не изменён.",
             )
             return
-        self.cpp_editor.setPlainText(result.code)
+        self.cpp_editor.setPlainText(code)
         self._refresh_cpp_outline()
         self._show_cpp_tab()
-        note = f" Прежний код: {backup}." if backup else ""
-        self.statusBar().showMessage(tr("status_cpp_from_ir") + note)
-        self._request_pin_list(note=tr("status_cpp_from_ir") + note)
+        note = f"{status} Прежний код: {backup}." if backup else status
+        self.statusBar().showMessage(note)
+        self._request_pin_list(note=note)
+
+
+def _bullet_list(reasons: list) -> str:
+    """Первые 15 причин отказа для диалога."""
+    shown = "\n".join(f"• {reason}" for reason in reasons[:15])
+    if len(reasons) > 15:
+        shown += f"\n… ещё {len(reasons) - 15} (см. вкладку IR-скелет)"
+    return shown

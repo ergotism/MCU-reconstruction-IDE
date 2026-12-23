@@ -11,6 +11,7 @@ from typing import Dict, List, Optional
 _ADDR_COMMENT_RE = re.compile(r";\s*0x([0-9a-fA-F]+)\b")
 _ASM_LABEL_RE = re.compile(r"^\s*([A-Za-z_.][A-Za-z0-9_.]*):(?:\s*(;.*))?$")
 _ORIG_LABEL_RE = re.compile(r";\s*orig:\s*([A-Za-z_.][A-Za-z0-9_.]*)\b")
+_ERASED_RANGE_RE = re.compile(r": erased flash 0x([0-9a-fA-F]+)\.\.0x([0-9a-fA-F]+)")
 
 _CPP_ISR_RE = re.compile(r"^\s*ISR\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)")
 _CPP_TYPE_RE = re.compile(r"^\s*(?:typedef\s+)?(struct|class|enum)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
@@ -59,6 +60,7 @@ def find_asm_symbol_line(
         addr_needle = int(address_hint.strip(), 16)
 
     addr_match_line: Optional[int] = None
+    erased_line: Optional[int] = None  # адрес внутри свёрнутого участка 0xFF
     lines = asm_text.splitlines()
     for idx, line in enumerate(lines, start=1):
         lbl = extract_asm_label(line)
@@ -72,7 +74,10 @@ def find_asm_symbol_line(
             ma = _ADDR_COMMENT_RE.search(line)
             if ma and int(ma.group(1), 16) == addr_needle:
                 addr_match_line = idx
-    return addr_match_line
+            elif ma and (run := _ERASED_RANGE_RE.search(line)):
+                if int(run.group(1), 16) < addr_needle <= int(run.group(2), 16):
+                    erased_line = idx
+    return addr_match_line or erased_line
 
 
 _CPP_ATTRIBUTE_RE = re.compile(r"__attribute__\s*\(\((?:[^()]|\([^()]*\))*\)\)")

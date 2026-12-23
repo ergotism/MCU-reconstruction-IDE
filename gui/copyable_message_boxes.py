@@ -74,6 +74,8 @@ class CopyableMessageBoxFilter(QObject):
         layout.removeWidget(label)
         # Keep Qt's internal label alive: QMessageBox.text() reads from it and
         # is used by the Copy action even when the visible content is a browser.
+        # Hidden, or it keeps painting its full text under the view and buttons.
+        label.hide()
         layout.addWidget(viewer, row, column, row_span, column_span)
         box.setMaximumSize(max_width + 80, max_height + 180)
 

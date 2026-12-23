@@ -12,9 +12,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import Dict, List, Mapping, NamedTuple, Optional, Set, Tuple
 
-from core.analysis.analysis_db import AnalysisDB
+from core.analysis.asm_reachability import parsed_listing
 from core.analysis.dataflow import parse_imm, parse_reg, resolve_branch_target
-from core.analysis.static_analyzer import AnalysisContext, _parse_asm_into_context
 
 _TWO_WORDS = {"call", "jmp", "lds", "sts"}
 _MAX_CASES = 512
@@ -27,11 +26,9 @@ class Instruction(NamedTuple):
     target: Optional[int]
 
 
-def parse_instructions(raw_asm: str, mcu_type: str, f_cpu: int, hw) -> Dict[int, Instruction]:
+def parse_instructions(raw_asm: str, mcu_type: str, f_cpu: int) -> Dict[int, Instruction]:
     """Все инструкции листинга по байтовым адресам, в том числе недостижимые."""
-    ctx = AnalysisContext(raw_asm, AnalysisDB(mcu_type=mcu_type, architecture="avr"),
-                          mcu_type=mcu_type, architecture="avr", f_cpu=f_cpu, hw_defs=hw)
-    _parse_asm_into_context(ctx)
+    ctx, _ = parsed_listing(raw_asm, mcu_type, int(f_cpu))
     labels = {name: int(address, 16) for name, address in ctx.label_to_addr.items()
               if str(address).lower().startswith("0x")}
     result: Dict[int, Instruction] = {}
@@ -98,18 +95,26 @@ def table_jump_before(insns: Mapping[int, Instruction], jump: int) -> Optional[i
 
 
 def _entries(insns: Mapping[int, Instruction], flash: Mapping[int, int], first_word: int,
-             count: int) -> List[int]:
-    """Цели ``count`` записей таблицы (словные адреса); пусто, если хоть одна ведёт не в код."""
-    targets = []
+             count: int, words: Optional[Dict[int, int]] = None) -> List[int]:
+    """Цели ``count`` записей таблицы (словные адреса); пусто, если хоть одна ведёт не в код.
+
+    В ``words`` складываются сами записи: {байтовый адрес в таблице: цель}.
+    """
+    targets = {}
     for entry in range(first_word * 2, (first_word + count) * 2, 2):
         low, high = flash.get(entry), flash.get(entry + 1)
         if low is None or high is None or (low | high << 8) * 2 not in insns:
             return []
-        targets.append((low | high << 8) * 2)
-    return sorted(set(targets))
+        targets[entry] = (low | high << 8) * 2
+    if words is not None:
+        words.update(targets)
+    return sorted(set(targets.values()))
 
 
-def switch_targets(insns: Mapping[int, Instruction], flash: Mapping[int, int], site: int) -> List[int]:
+def switch_targets(
+    insns: Mapping[int, Instruction], flash: Mapping[int, int], site: int,
+    words: Optional[Dict[int, int]] = None,
+) -> List[int]:
     """Цели ``switch``, переходящего в таблицу по адресу ``site``.
 
     ``site`` — ``jmp __tablejump2__`` или начало развёрнутой последовательности.
@@ -156,10 +161,13 @@ def switch_targets(insns: Mapping[int, Instruction], flash: Mapping[int, int], s
     start = ((high or 0) << 16 if wide else 0) - (
         offsets[30] | offsets[31] << 8 | (offsets[24] or 0) << 16 if wide else offsets[30] | offsets[31] << 8)
     start &= 0xFFFFFF if wide else 0xFFFF
-    return _entries(insns, flash, start, limit)
+    return _entries(insns, flash, start, limit, words)
 
 
-def constructor_targets(insns: Mapping[int, Instruction], flash: Mapping[int, int], site: int) -> List[int]:
+def constructor_targets(
+    insns: Mapping[int, Instruction], flash: Mapping[int, int], site: int,
+    words: Optional[Dict[int, int]] = None,
+) -> List[int]:
     """Конструкторы глобальных объектов: ``call __tablejump2__`` по адресу ``site`` в цикле
     ``__do_global_ctors``, где Z идёт по словным адресам от ``__ctors_end`` вниз до
     ``__ctors_start``. Пусто, если код не похож на этот цикл.
@@ -200,7 +208,7 @@ def constructor_targets(insns: Mapping[int, Instruction], flash: Mapping[int, in
         last |= constants[16] << 16
     if not 0 < last - first <= _MAX_CASES:
         return []
-    return _entries(insns, flash, first, last - first)
+    return _entries(insns, flash, first, last - first, words)
 
 
 @dataclass
@@ -211,6 +219,7 @@ class JumpTables:
     calls: Dict[int, Tuple[int, List[int]]] = field(default_factory=dict)  # call -> (начало таблицы, конструкторы)
     entries: Dict[int, int] = field(default_factory=dict)      # начало __tablejump2__ -> его ijmp/eijmp
     unresolved: Dict[int, int] = field(default_factory=dict)   # переход или вызов без целей -> ijmp
+    words: Dict[int, int] = field(default_factory=dict)        # запись таблицы во flash -> цель
 
     def edges(self) -> Dict[int, List[int]]:
         """Дополнительные цели инструкций для анализа достижимости."""
@@ -234,11 +243,11 @@ def find_jump_tables(insns: Mapping[int, Instruction], flash: Mapping[int, int])
             continue
         tables.entries[insn.target] = jump
         if insn.mnemonic.endswith("jmp"):
-            targets = switch_targets(insns, flash, address)
+            targets = switch_targets(insns, flash, address, tables.words)
             if targets:
                 tables.sites[address] = (jump, targets)
         else:
-            targets = constructor_targets(insns, flash, address)
+            targets = constructor_targets(insns, flash, address, tables.words)
             if targets:
                 tables.calls[address] = (insn.target, targets)
         if not targets:
@@ -247,7 +256,7 @@ def find_jump_tables(insns: Mapping[int, Instruction], flash: Mapping[int, int])
     for address, insn in insns.items():
         if insn.mnemonic in ("ijmp", "eijmp") and address not in shared:
             start = table_jump_before(insns, address)  # таблица, развёрнутая прямо в функции
-            targets = [] if start is None else switch_targets(insns, flash, start)
+            targets = [] if start is None else switch_targets(insns, flash, start, tables.words)
             if targets:
                 tables.sites[address] = (address, targets)
     return tables

@@ -11,7 +11,8 @@ import json
 import re
 from collections import Counter, deque
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from functools import lru_cache
+from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from core.analysis.analysis_db import AnalysisDB
 from core.analysis.avr_hardware_defs import HardwareDefs, get_hardware_defs
@@ -54,17 +55,36 @@ _TRANSLATION_REQUIREMENT_FAMILIES = {
 
 
 
+_ENCODED_BYTES_RE = re.compile(r";\s*0x([0-9a-fA-F]+):\s*((?:[0-9a-fA-F]{2}(?:\s+|$)){2,4})(?=\s*(?:;|$))")
+_DATA_DIRECTIVE_RE = re.compile(r"^\s*\.(byte|word)\s+(.+?)\s*;\s*0x([0-9a-fA-F]+):", re.IGNORECASE)
+
+
+_ERASED_FILL_RE = re.compile(r"^\s*\.fill\s+(\d+), 1, 0xff\s*;\s*0x([0-9a-fA-F]+):")
+
+
 def parse_flash_byte_map(raw_asm: str) -> Dict[int, int]:
     """Extract address-annotated bytes, including instructions and inline data."""
     result: Dict[int, int] = {}
     for line in (raw_asm or "").splitlines():
-        encoded = re.search(r";\s*0x([0-9a-fA-F]+):\s*((?:[0-9a-fA-F]{2}(?:\s+|$)){2,4})(?=\s*(?:;|$))", line)
+        # Стёртая flash в полном дампе — подавляющее большинство строк.
+        if line.startswith("    .byte 0xff, 0xff  ; 0x"):
+            address_text, colon, _ = line[26:].partition(":")
+            if colon:
+                address = int(address_text, 16)
+                result[address] = result[address + 1] = 0xFF
+                continue
+        fill = _ERASED_FILL_RE.match(line)
+        if fill:
+            address = int(fill.group(2), 16)
+            result.update(dict.fromkeys(range(address, address + int(fill.group(1))), 0xFF))
+            continue
+        encoded = _ENCODED_BYTES_RE.search(line)
         if encoded:
             address = int(encoded.group(1), 16)
             for offset, token in enumerate(encoded.group(2).split()):
                 result[address + offset] = int(token, 16)
             continue
-        data = re.search(r"^\s*\.(byte|word)\s+(.+?)\s*;\s*0x([0-9a-fA-F]+):", line, re.IGNORECASE)
+        data = _DATA_DIRECTIVE_RE.search(line)
         if not data:
             continue
         address = int(data.group(3), 16)
@@ -610,6 +630,70 @@ def _find_natural_loops(
     return sorted(loops, key=lambda loop: (loop["header"], loop["latch"]))
 
 
+@lru_cache(maxsize=1)
+def parsed_listing(raw_asm: str, mcu_type: str, f_cpu: int) -> Tuple[AnalysisContext, Dict[int, int]]:
+    """Разбор листинга и байты flash. Результат общий: его только читают.
+
+    IR обходит один и тот же ASM несколько раз, а в полном дампе Mega больше
+    ста тысяч строк.
+    """
+    db = AnalysisDB(mcu_type=mcu_type, architecture="avr")
+    hardware_defs = get_hardware_defs(mcu_type) or HardwareDefs(mcu_type=mcu_type)
+    ctx = AnalysisContext(raw_asm=raw_asm, db=db, mcu_type=mcu_type, architecture="avr",
+                          f_cpu=f_cpu, hw_defs=hardware_defs)
+    if raw_asm.strip():
+        _parse_asm_into_context(ctx)
+    return ctx, parse_flash_byte_map(raw_asm)
+
+
+class _ListingIndex(NamedTuple):
+    """Всё, что не зависит от точек входа. Общее для обходов: только для чтения."""
+
+    ctx: AnalysisContext
+    flash_bytes: Dict[int, int]
+    by_address: Dict[int, ParsedInsn]
+    next_address: Dict[int, int]
+    labels: Dict[str, int]
+    fn_by_address: Dict[int, tuple]  # адрес -> (имя, инструкции группы, поток данных)
+
+
+@lru_cache(maxsize=1)
+def _listing_index(raw_asm: str, mcu_type: str, f_cpu: int) -> _ListingIndex:
+    ctx, flash_bytes = parsed_listing(raw_asm, mcu_type, f_cpu)
+    by_address: Dict[int, ParsedInsn] = {}
+    for insns in ctx.func_insns.values():
+        for insn in insns:
+            by_address.setdefault(int(insn.addr), insn)
+    # Код до первой функциональной метки (например, таблица векторов без `sub_0000:`).
+    for insn in ctx.instructions:
+        if not insn.is_raw:
+            by_address.setdefault(int(insn.addr), insn)
+    ordered = sorted(by_address)
+    # Only allow linear fall-through between adjacent AVR instructions. A bare
+    # "next item in sorted disassembly" edge could otherwise jump across a gap
+    # into unrelated code or data.
+    next_address = {}
+    for index, address in enumerate(ordered[:-1]):
+        candidate = ordered[index + 1]
+        distance = candidate - address
+        if distance in (2, 4):  # AVR instruction width: one or two words
+            next_address[address] = candidate
+    labels = {
+        label: int(address, 16)
+        for label, address in ctx.label_to_addr.items()
+        if isinstance(address, str) and address.lower().startswith("0x")
+    }
+    fn_by_address: Dict[int, tuple[str, list[ParsedInsn], object]] = {}
+    for group in _fallthrough_analysis_groups(ctx.func_insns, next_address):
+        fn_addr = group[0][1]
+        insns = [insn for _addr, _name, part in group for insn in part]
+        df = analyze_function_dataflow(fn_addr, insns, labels, flash_bytes=flash_bytes)
+        for _start, name, part in group:
+            for insn in part:
+                fn_by_address[int(insn.addr)] = (name, insns, df)
+    return _ListingIndex(ctx, flash_bytes, by_address, next_address, labels, fn_by_address)
+
+
 def analyze_asm_reachability(
     raw_asm: str,
     entry_addresses: Iterable[int | str],
@@ -640,54 +724,10 @@ def analyze_asm_reachability(
     table_targets = dict(table_targets or {})
     table_jumps = set(table_jumps)
     report = AsmReachabilityReport()
-    db = AnalysisDB(mcu_type=mcu_type, architecture="avr")
-    hardware_defs = get_hardware_defs(mcu_type) or HardwareDefs(mcu_type=mcu_type)
-    ctx = AnalysisContext(
-        raw_asm=raw_asm or "",
-        db=db,
-        mcu_type=mcu_type,
-        architecture="avr",
-        f_cpu=int(f_cpu),
-        hw_defs=hardware_defs,
-    )
-    if raw_asm and raw_asm.strip():
-        _parse_asm_into_context(ctx)
-
-    by_address: Dict[int, ParsedInsn] = {}
-    for insns in ctx.func_insns.values():
-        for insn in insns:
-            by_address.setdefault(int(insn.addr), insn)
-    # Код до первой функциональной метки (например, таблица векторов без `sub_0000:`).
-    for insn in ctx.instructions:
-        if not insn.is_raw:
-            by_address.setdefault(int(insn.addr), insn)
+    listing = _listing_index(raw_asm or "", mcu_type, int(f_cpu))
+    ctx, flash_bytes, by_address, next_address, labels, fn_by_address = listing
     if not by_address:
         return report
-
-    ordered = sorted(by_address)
-    # Only allow linear fall-through between adjacent AVR instructions. A bare
-    # "next item in sorted disassembly" edge could otherwise jump across a gap
-    # into unrelated code or data.
-    next_address = {}
-    for index, address in enumerate(ordered[:-1]):
-        candidate = ordered[index + 1]
-        distance = candidate - address
-        if distance in (2, 4):  # AVR instruction width: one or two words
-            next_address[address] = candidate
-    labels = {
-        label: int(address, 16)
-        for label, address in ctx.label_to_addr.items()
-        if isinstance(address, str) and address.lower().startswith("0x")
-    }
-    flash_bytes = parse_flash_byte_map(raw_asm)
-    fn_by_address: Dict[int, tuple[str, list[ParsedInsn], object]] = {}
-    for group in _fallthrough_analysis_groups(ctx.func_insns, next_address):
-        fn_addr = group[0][1]
-        insns = [insn for _addr, _name, part in group for insn in part]
-        df = analyze_function_dataflow(fn_addr, insns, labels, flash_bytes=flash_bytes)
-        for _start, name, part in group:
-            for insn in part:
-                fn_by_address[int(insn.addr)] = (name, insns, df)
 
     fn_by_int = {int(address, 16): (address, insns) for address, insns in ctx.func_insns.items()}
     preserve_cache: Dict[tuple[int, frozenset[int]], bool] = {}
@@ -809,6 +849,9 @@ def analyze_asm_reachability(
                 may_return_cache[start] = True
                 return True
             if mnemonic in {"ijmp", "eijmp"}:
+                if pc not in table_jumps:  # хвостовой вызов по указателю может вернуться
+                    may_return_cache[start] = True
+                    return True
                 continue
             if mnemonic in _UNCOND_MNEMS:
                 target = resolve_branch_target(item, labels)

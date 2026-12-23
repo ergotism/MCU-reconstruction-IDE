@@ -9,13 +9,14 @@ import pytest
 from intelhex import IntelHex
 
 from core.analysis.analysis_db import AnalysisDB
-from core.analysis.asm_reachability import analyze_asm_reachability
+from core.analysis.asm_reachability import analyze_asm_reachability, parse_flash_byte_map
 from core.analysis.avr_executor import AVRExecutionState
 from core.analysis.avr_semantics import execute_alu
 from core.analysis.c_skeleton import generate_c_skeleton
+from core.analysis.code_tools import find_asm_symbol_line
 from core.analysis.signatures import FunctionSignatureRule, SignatureDatabase
 from core.analysis.static_analyzer import StaticAnalysisPipeline
-from core.backends.avr_backend import AVRBackend
+from core.backends.avr_backend import AVRBackend, _objdump_machine
 from core.cpp_compiler import CppCompiler, find_forbidden_asm_directive, stale_build_reason
 from core.emulator.emulator_engine import EmulatorEngine
 from core.emulator.picsimlab_controller import PICSimLabController, PICSimLabError
@@ -302,6 +303,62 @@ def test_round_trip_keeps_progmem_data_that_looks_like_foreign_instructions(tmp_
     assert result["is_verified"]
 
 
+def test_long_erased_flash_is_one_line_with_the_same_bytes():
+    words = ["08 95"] + ["ff ff"] * 100 + ["08 95"] + ["ff ff"] * 3 + ["08 95"]
+    mnemonics = {"08 95": "ret", "ff ff": ".word\t0xffff"}
+    dump = "".join(f"{i * 2:4x}:\t{word}       \t{mnemonics[word]}\n" for i, word in enumerate(words))
+    asm = AVRBackend(toolchain=ToolchainPaths()).parse_objdump_to_asm(dump)["asm_text"]
+
+    assert ".fill 200, 1, 0xff  ; 0x0002: erased flash 0x0002..0x00C9" in asm
+    assert asm.count(".byte 0xff, 0xff") == 3  # короткий участок не свёрнут
+    expected = bytes.fromhex("".join(word.replace(" ", "") for word in words))
+    assert parse_flash_byte_map(asm) == dict(enumerate(expected))
+    lines = asm.splitlines()
+    assert ".fill" in lines[find_asm_symbol_line(asm, "0x0064") - 1]
+
+
+def test_round_trip_keeps_erased_gaps(tmp_path):
+    backend = AVRBackend()
+    if not backend.check_tools()[0]:
+        pytest.skip("AVR-тулчейн не установлен")
+    firmware = tmp_path / "fw.hex"
+    image = IntelHex()
+    image.puts(0, bytes.fromhex("0895") + b"\xff" * 1000 + bytes.fromhex("12e00895") + b"\xff" * 64)
+    image.write_hex_file(str(firmware))
+
+    result = backend.round_trip_verify(firmware, tmp_path / "fw.asm", tmp_path / "rebuilt.hex", "atmega328p")
+
+    assert result["success"], result.get("error")
+    assert result["is_verified"]
+    assert (tmp_path / "fw.asm").read_text().count(".fill ") == 2
+
+
+# Конец образа: половина двухсловной команды и лишний нечётный байт.
+_CUT_ENDS = ["0895 0c94", "0895 8091 00", "0895 0c"]
+
+
+@pytest.mark.parametrize("mcu", ["atmega328p", "atmega4809"])
+@pytest.mark.parametrize("image_hex", _CUT_ENDS)
+def test_round_trip_keeps_a_cut_instruction_and_an_odd_length(tmp_path, mcu, image_hex):
+    backend = AVRBackend()
+    if not backend.check_tools()[0]:
+        pytest.skip("AVR-тулчейн не установлен")
+    expected = bytes.fromhex(image_hex.replace(" ", ""))
+    firmware = tmp_path / "fw.bin"
+    firmware.write_bytes(expected)
+
+    result = backend.round_trip_verify(firmware, tmp_path / "fw.asm", tmp_path / "rebuilt.bin", mcu)
+
+    assert result["success"], result.get("error")
+    assert result["is_verified"], (tmp_path / "fw.asm").read_text()
+    assert (tmp_path / "rebuilt.bin").read_bytes() == expected
+
+
+def test_objdump_gets_the_bfd_number_of_xmega_architectures():
+    assert _objdump_machine("avrxmega3") == "avr:103"  # ATmega4809
+    assert _objdump_machine("avr6") == "avr6"
+
+
 # --- эмуляция и внешний стенд -------------------------------------------------
 
 def test_simavr_receives_the_project_frequency(tmp_path):
@@ -503,3 +560,21 @@ def test_failed_backup_keeps_the_editor_and_says_so(window):
     assert "reconstructed_before_ir_" in ask.call_args.args[2]
     warning.assert_called_once()
     assert window.cpp_editor.toPlainText() == "// мой код"
+
+
+def test_shared_default_vector_is_bad_interrupt_not_an_isr():
+    # RESET и два свободных вектора; общий обработчик — jmp 0
+    words = {0x00: "jmp\t0x0c", 0x04: "jmp\t0x14", 0x08: "jmp\t0x14", 0x0C: "eor\tr1, r1",
+             0x0E: "rjmp\t.-2", 0x14: "jmp\t0"}
+    encoded = {0x00: "0c 94 06 00", 0x04: "0c 94 0a 00", 0x08: "0c 94 0a 00", 0x0C: "11 24",
+               0x0E: "ff cf", 0x14: "0c 94 00 00"}
+    dump = "".join(f"{a:4x}:\t{encoded[a]}\t{words[a]}\n" for a in sorted(words))
+    result = AVRBackend(toolchain=ToolchainPaths()).parse_objdump_to_asm(dump, mcu_type="atmega328p")
+    assert "__bad_interrupt:" in result["asm_text"] and "ISR_" not in result["asm_text"]
+
+    db = AnalysisDB(mcu_type="atmega328p", architecture="avr")
+    # база, сохранённая старой версией: общий обработчик назван именем вектора
+    db.sync_from_disassembly({"functions": [{"name": "ISR_INT0", "address": 0x14}]})
+    db.sync_from_disassembly(result)
+    assert db.functions["0x0014"].original_name == "__bad_interrupt"
+    assert "ISR(" not in generate_c_skeleton(db)

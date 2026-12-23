@@ -483,6 +483,10 @@ class HardwareManager:
                         "is_read_protected": None,
                         "is_write_protected": None,
                         "readback_unverified": True,
+                        # режимы, разобранные из заглушки 0x00, тоже неизвестны
+                        **{key: None for key in ("mode", "blb0_mode", "blb1_mode")},
+                        **{key: "не подтверждено" for key in ("blb0_description", "blb1_description")
+                           if key in security_info},
                     })
                     warnings.append(
                         f"Бутлоадер '{programmer}' (Optiboot/Caterina/Wiring) часто возвращает 0x00 вместо "

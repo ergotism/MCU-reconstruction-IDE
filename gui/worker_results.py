@@ -61,7 +61,10 @@ class WorkerResultsMixin:
         w_type = data.get("type")
         res = data.get("result") or {}
 
-        if w_type in ("disasm_verify", "reasm_verify"):
+        if w_type == "cpp_exact":
+            self._on_cpp_exact(res, data["source"])
+
+        elif w_type in ("disasm_verify", "reasm_verify"):
             disasm = res.get("disassembly")
             if isinstance(disasm, dict) and "asm_text" in disasm:
                 self.disasm_meta = disasm

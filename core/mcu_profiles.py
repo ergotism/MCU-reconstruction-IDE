@@ -607,6 +607,7 @@ MCU_PROFILES: Dict[str, Dict[str, Any]] = {
         "architecture": "avr",
         "avr_arch": "avrxmega3",
         "ld_emulation": "avrxmega3",
+        "flash_map_base": 0x4000,  # flash видна и в пространстве данных (LD)
         "gcc_mcu": "atmega4809",
         "avrdude_part": "m4809",
         "endianness": "little",

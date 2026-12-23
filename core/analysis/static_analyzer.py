@@ -342,6 +342,12 @@ def _parse_asm_into_context(ctx: AnalysisContext) -> None:
         stripped = raw_line.strip()
         if not stripped:
             continue
+        # Стёртая flash: свёрнутая (.fill) или построчно в старом листинге.
+        if stripped.startswith(".fill ") and ": erased flash" in stripped:
+            ctx.skipped_ff_insns += int(stripped.split()[1].rstrip(",")) // 2
+        if not pending_labels and stripped.startswith(".byte 0xff, 0xff  ; 0x"):
+            ctx.skipped_ff_insns += 1
+            continue
         m_sec = _SECTION_RE.match(raw_line)
         if m_sec:
             cur_section = m_sec.group(1)
@@ -353,7 +359,7 @@ def _parse_asm_into_context(ctx: AnalysisContext) -> None:
             is_top_fn = (
                 lbl in known_fn_names
                 or lbl.startswith(("sub_", "ISR_", "__vector_"))
-                or lbl in ("reset_handler", "main", "setup", "loop")
+                or lbl in ("reset_handler", "__bad_interrupt", "main", "setup", "loop")
             )
             if is_top_fn:
                 cur_fn_name = lbl

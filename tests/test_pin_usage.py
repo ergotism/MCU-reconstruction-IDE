@@ -169,6 +169,16 @@ def test_cpp_from_ir_gets_the_pin_list_without_asking_twice(window):
     assert window.cpp_editor.toPlainText() == text
 
 
+def test_status_does_not_count_pins_for_an_unsupported_mcu(window):
+    window.current_mcu = "atmega4809"
+    window._set_raw_asm(_asm("pin_table"))
+    window.action_list_pins()
+    _wait(window)
+    assert "не поддерживается" in window.cpp_editor.toPlainText()
+    status = window.statusBar().currentMessage()
+    assert "не поддерживается" in status and "выходов" not in status
+
+
 def test_edits_inside_the_pin_list_are_not_lost_silently(window):
     from PySide6.QtWidgets import QMessageBox
 

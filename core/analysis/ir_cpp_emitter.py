@@ -49,6 +49,7 @@ _TIMED_REGISTERS = {"WDTCSR", "WDTCR", "CLKPR", "SPMCSR", "SPMCR"}
 _MAX_PC_FLASH = 128 * 1024  # выше — трёхбайтный адрес возврата и регистр EIND
 _NEAR_FLASH = 64 * 1024     # выше — 32-битные адреса flash, RAMPZ и elpm
 _FLASH_CHUNK = 0x4000       # массивы на дальней flash режутся: объект не длиннее 32 КБ
+_MAX_ICALL_DEPTH = 16       # глубже — скорее всего рекурсия, стек SRAM не бесконечен
 _CPP_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -129,7 +130,7 @@ def _flags_read(mnemonic: str, operands: List[str]) -> int:
     if mnemonic == "bld":
         return T
     # Вызовы/возвраты и чтения по указателю могут передать SREG дальше.
-    if mnemonic in CALL_MNEMS or mnemonic in RETURN_MNEMS or mnemonic in {"ld", "ldd"}:
+    if mnemonic in CALL_MNEMS | INDIRECT_MNEMS or mnemonic in RETURN_MNEMS or mnemonic in {"ld", "ldd"}:
         return ALL_FLAGS
     if mnemonic == "in" and len(operands) > 1 and parse_imm(operands[1]) == 0x3F:
         return ALL_FLAGS
@@ -155,7 +156,8 @@ class _Translator:
                         **({0x5C: "g_eind"} if self.wide_pc else {})}
         self.problems: List[str] = list(program.problems)
         self.unsupported: Dict[int, str] = {}
-        if not ram_start or not self.sram_size:
+        self.supported = bool(ram_start and self.sram_size)
+        if not self.supported:
             self.problems.append(
                 f"MCU {program.mcu_type} не поддерживается генератором (нужен классический AVR)."
             )
@@ -168,6 +170,7 @@ class _Translator:
         self.data_size = self._choose_data_size()
         self.uses_alu = False
         self.uses_lpm = False
+        self.uses_icall = False
 
     # --- память -------------------------------------------------------------
 
@@ -396,7 +399,14 @@ class _Translator:
             z = "((uint32_t)g_eind << 16) | pair(30)" if mnemonic == "eijmp" else "pair(30)"
             return [f"switch ({z}) {{", *cases, f"  default: trap({at});", "}"]
         if mnemonic in INDIRECT_MNEMS:
-            raise _Unsupported("косвенный переход/вызов: цель неизвестна статически")
+            if not self.program.indirect_targets:
+                raise _Unsupported("косвенный переход/вызов: в прошивке не найдено ни одного адреса функции")
+            self.uses_icall = True
+            z = "((uint32_t)g_eind << 16) | pair(30)" if mnemonic in {"eicall", "eijmp"} else "pair(30)"
+            if mnemonic in {"ijmp", "eijmp"}:  # хвостовой вызов: цель вернётся вызвавшему
+                return [f"return fw_icall({z}, {at});"]
+            word = f"0x{following // 2:04X}"
+            return [f"{self.push}({word}, {at});", f"if (fw_icall({z}, {at}) != {word}) trap({at});"]
         if mnemonic in CALL_MNEMS:
             if is_restart(record):
                 return ["restart();"]
@@ -568,61 +578,83 @@ class _Translator:
         Тогда эмулируемые регистры и флаги должны быть volatile: компилятор не
         вправе держать их копии через точку прерывания.
         """
-        memo: Dict[int, Set[str]] = {}
-
-        def exposed(entry: int) -> Set[str]:
-            if entry not in memo:
-                memo[entry] = set()
-                used, pushed, popped = set(), set(), set()
-                for address in self.program.functions[entry].addresses:
-                    record = self.program.records[address]
-                    if record["mnemonic"] in CALL_MNEMS:  # регистры вызова — из тела функции
-                        continue
-                    used.update(record.get("register_reads", []))
-                    used.update(record.get("register_writes", []))
-                    if record["mnemonic"] == "push":
-                        pushed.update(record["operands"][:1])
-                    elif record["mnemonic"] == "pop":
-                        popped.update(record["operands"][:1])
-                for target in self.program.functions[entry].callees:
-                    if target in self.program.functions:
-                        used |= exposed(target)
-                memo[entry] = used - (pushed & popped)
-            return memo[entry]
-
-        def writes_flags(entry: int, seen: Set[int]) -> bool:
-            if entry in seen:
-                return False
-            seen.add(entry)
-            for address in self.program.functions[entry].addresses:
-                record = self.program.records[address]
-                if record["mnemonic"] not in CALL_MNEMS | {"reti"} \
-                        and _flags_written(record["mnemonic"], record["operands"]):
-                    return True
-            return any(target in self.program.functions and writes_flags(target, seen)
-                       for target in self.program.functions[entry].callees)
+        functions, records = self.program.functions, self.program.records
+        callees = {e: [t for t in self.program.callees_of(e) if t in functions] for e in functions}
+        own, saved, flags = {}, {}, {}
+        for entry, function in functions.items():
+            used, pushed, popped, writes = set(), set(), set(), False
+            for address in function.addresses:
+                record = records[address]
+                if record["mnemonic"] in CALL_MNEMS | {"icall", "eicall"}:  # регистры вызова — из тела функции
+                    continue
+                used.update(record.get("register_reads", []))
+                used.update(record.get("register_writes", []))
+                if record["mnemonic"] == "push":
+                    pushed.update(record["operands"][:1])
+                elif record["mnemonic"] == "pop":
+                    popped.update(record["operands"][:1])
+                elif record["mnemonic"] != "reti" and _flags_written(record["mnemonic"], record["operands"]):
+                    writes = True
+            own[entry], saved[entry], flags[entry] = used, pushed & popped, writes
+        # Наименьшая фиксированная точка: вызовы по указателю образуют циклы.
+        exposed = {e: set() for e in functions}
+        changed = True
+        while changed:
+            changed = False
+            for entry in functions:
+                used = set(own[entry])
+                for target in callees[entry]:
+                    used |= exposed[target]
+                    if flags[target] and not flags[entry]:
+                        flags[entry] = changed = True
+                used -= saved[entry]
+                if used != exposed[entry]:
+                    exposed[entry], changed = used, True
 
         def restores_sreg(entry: int) -> bool:
             """`in rS, SREG` раньше первого изменения флагов и `out SREG, rS` в обработчике."""
-            saved: Set[str] = set()
+            saved_in: Set[str] = set()
             restored: Set[str] = set()
             dirty = False
-            for address in sorted(self.program.functions[entry].addresses):
-                record = self.program.records[address]
+            for address in sorted(functions[entry].addresses):
+                record = records[address]
                 mnemonic, operands = record["mnemonic"], record["operands"]
                 if mnemonic == "in" and len(operands) == 2 and parse_imm(operands[1]) == 0x3F and not dirty:
-                    saved.add(operands[0])
+                    saved_in.add(operands[0])
                 elif mnemonic == "out" and len(operands) == 2 and parse_imm(operands[0]) == 0x3F:
                     restored.add(operands[1])
-                elif mnemonic in CALL_MNEMS or _flags_written(mnemonic, operands):
+                elif mnemonic in CALL_MNEMS | {"icall", "eicall"} or _flags_written(mnemonic, operands):
                     dirty = True
-            return bool(saved & restored)
+            return bool(saved_in & restored)
 
-        handlers = {v.handler for v in self.program.vectors if v.handler in self.program.functions}
-        return any(
-            exposed(handler) or (writes_flags(handler, set()) and not restores_sreg(handler))
-            for handler in handlers
-        )
+        handlers = {v.handler for v in self.program.vectors if v.handler in functions}
+        return any(exposed[h] or (flags[h] and not restores_sreg(h)) for h in handlers)
+
+    def icall_dispatcher(self) -> List[str]:
+        """``fw_icall``: переход по значению указателя к переведённой функции."""
+        pc_type = "uint32_t" if self.wide_pc else "uint16_t"
+        at_type = "uint32_t" if self.far_flash else "uint16_t"
+        cases = ["    case 0x0000: restart();  // вызов по нулевому указателю — перезапуск"]
+        for value, callee in sorted(self.program.indirect_targets.items()):
+            function = self.program.functions[callee]
+            cases.append(f"    case 0x{value // 2:04X}: result = {cpp_function_name(function)}(); break;")
+        z_type = "uint32_t" if self.wide_pc else "uint16_t"
+        return [
+            "// Вызов и переход по указателю (icall/ijmp): адреса функций, которые встречаются",
+            "// в прошивке как данные. Неизвестный адрес или слишком глубокая вложенность",
+            "// останавливают МК (trap_address).",
+            f"static {pc_type} fw_icall({z_type} z, {at_type} at) {{",
+            "  static uint8_t depth;",
+            f"  if (++depth > {_MAX_ICALL_DEPTH}) trap(at);",
+            f"  {pc_type} result = 0;",
+            "  switch (z) {",
+            *cases,
+            "    default: trap(at);",
+            "  }",
+            "  --depth;",
+            "  return result;",
+            "}",
+        ]
 
     def function_body(self, function: IRFunction) -> List[str]:
         program, records = self.program, self.program.records
@@ -791,6 +823,8 @@ def _flash_code(segments: List[Tuple[int, bytes]], far: bool) -> List[str]:
 def emit_cpp(program: IRProgram) -> CppEmitResult:
     """Переводит программу в C++ или возвращает причины отказа."""
     translator = _Translator(program)
+    if not translator.supported:  # остальные причины — следствия чужой карты памяти
+        return CppEmitResult(None, list(dict.fromkeys(translator.problems)), {})
     functions = sorted(program.functions.values(), key=lambda f: f.entry)
     reset = program.functions.get(program.reset_address)
     if reset is None:
@@ -811,6 +845,7 @@ def emit_cpp(program: IRProgram) -> CppEmitResult:
         "// Поведение не проверено: соберите и сравните с оригиналом (PICSimLab).",
         "// Код в несколько раз медленнее оригинала. Длительности, заданные счётом тактов (кроме простых",
         "// циклов задержки), не сохраняются: pulseIn, SoftwareSerial и Servo ведут себя иначе.",
+        "// Те же байты и тайминг даёт «Точный C++».",
         "// Обращение вне отображённой памяти останавливает МК: адрес в fw::trap_address.",
         "#include <avr/io.h>",
         "#include <avr/interrupt.h>",
@@ -836,8 +871,14 @@ def emit_cpp(program: IRProgram) -> CppEmitResult:
         lines += ["", *_flash_code(segments, translator.far_flash)]
     lines.append("")
     lines += [f"static {pc_type} {cpp_function_name(f)}();" for f in functions]
+    if translator.uses_icall:
+        at_type = "uint32_t" if translator.far_flash else "uint16_t"
+        lines.append(f"static {pc_type} fw_icall({pc_type} z, {at_type} at);")
+    pointed = set(program.indirect_targets.values()) if translator.uses_icall else set()
     for function in functions:
         callers = ", ".join(program.functions[a].name for a in sorted(function.callers))
+        if function.entry in pointed:
+            callers = ", ".join(filter(None, (callers, "по указателю (fw_icall)")))
         lines += [
             "",
             f"// {function.name} @ 0x{function.entry:04X}" + (f", вызывается из: {callers}" if callers else ""),
@@ -845,6 +886,8 @@ def emit_cpp(program: IRProgram) -> CppEmitResult:
             *bodies[function.entry],
             "}",
         ]
+    if translator.uses_icall:
+        lines += ["", *translator.icall_dispatcher()]
     lines += ["", "}  // namespace fw", ""]
     for vector in program.vectors:
         if vector.handler is None:
