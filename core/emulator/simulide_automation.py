@@ -104,13 +104,15 @@ def validate_physical_sp(reply: dict, duration_s: float) -> dict:
         previous_time = -1
         for change in changes:
             keys = {"before", "after", "pc_word_after", "time_ps"}
-            if not isinstance(change, dict) or set(change) not in (keys, keys | {"pc_word_before"}):
+            extra = set(change) - keys if isinstance(change, dict) else set()
+            if not isinstance(change, dict) or not keys <= set(change) or not extra <= {
+                    "pc_word_before", "pc_word_after_instruction"}:
                 raise SimulIDEError("Неверная запись изменения физического SP.")
             before, after, pc, when = (change[k] for k in ("before", "after", "pc_word_after", "time_ps"))
-            before_pc = change.get("pc_word_before")
-            if ("pc_word_before" in change and
-                    (type(before_pc) is not int or not 0 <= before_pc < 131072)):
-                raise SimulIDEError("Неверный PC перед изменением физического SP.")
+            for pc_key in ("pc_word_before", "pc_word_after_instruction"):
+                if pc_key in change and (type(change[pc_key]) is not int or
+                                         not 0 <= change[pc_key] < 131072):
+                    raise SimulIDEError("Неверный PC при изменении физического SP.")
             if (type(before) is not int or type(after) is not int or
                     not 0 <= before <= 65535 or not 0 <= after <= 65535 or before == after or
                     type(pc) is not int or not 0 <= pc < 131072 or

@@ -309,7 +309,7 @@ new file mode 100644
 index 0000000..ef6e2a9
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,396 @@
+@@ -0,0 +1,397 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -566,7 +566,7 @@ index 0000000..ef6e2a9
 +    QJsonArray stackCheckpoints;
 +    QJsonArray recentSpChanges, firstOutsideSpChanges;
 +    const quint32 stackStep = qMax(quint32(1), (ramSize - sramStart) / 8);
-+    selected->setStepObserver([&](){
++    selected->setStepObserver([&](uint32_t pcAfterInstruction){
 +        const uint8_t* ram = selected->getRam();
 +        const quint16 sp = quint16(ram[spl]) | (quint16(ram[sph]) << 8);
 +        if (!spSamples) firstSp = sp;
@@ -577,6 +577,7 @@ index 0000000..ef6e2a9
 +            const quint64 tick = sim->circTime();
 +            recentSpChanges.append(QJsonObject{{"before", int(lastSp)}, {"after", int(sp)},
 +                {"pc_word_before", int(previousPcWord)},
++                {"pc_word_after_instruction", int(pcAfterInstruction)},
 +                {"pc_word_after", int(mcu->cpu()->getPC())},
 +                {"time_ps", double(tick ? tick - 1 : 0)}});
 +            if (recentSpChanges.size() > 32) recentSpChanges.removeAt(0);
@@ -688,7 +689,7 @@ index 0000000..ef6e2a9
 +            {"first_outside_sp", outsideCount ? QJsonValue(int(firstOutsideSp)) : QJsonValue::Null},
 +            {"first_outside_pc_word", outsideCount ? QJsonValue(int(firstOutsidePcWord)) : QJsonValue::Null},
 +            {"first_outside_time_ps", outsideCount ? QJsonValue(double(firstOutsideAtPs)) : QJsonValue::Null},
-+            {"scope", "selected AVR SP after step (instruction plus interrupts); bounded before/after PC history, not a call stack; heap and memory writes not measured"}}}};
++            {"scope", "selected AVR SP after step; PC before, after instruction and after interrupts; bounded history, not a call stack; heap and writes not measured"}}}};
 +    if (hasUart) {
 +        reply.insert("applied_serial", appliedSerial);
 +        reply.insert("serial_terminal_id", uart.value("terminal_id"));
@@ -710,11 +711,12 @@ diff --git a/src/microsim/e_mcu.cpp b/src/microsim/e_mcu.cpp
 index e0e5ab1..1cd4e62 100644
 --- a/src/microsim/e_mcu.cpp
 +++ b/src/microsim/e_mcu.cpp
-@@ -110,6 +110,7 @@ void eMcu::stepCpu()
+@@ -110,6 +110,8 @@ void eMcu::stepCpu()
      {
          if( m_state == mcuRunning ) m_cpu->runStep();
++        const uint32_t pcAfterInstruction = m_cpu->getPC();
          m_interrupts.runInterrupts();
-+        if( m_stepObserver ) m_stepObserver();
++        if( m_stepObserver ) m_stepObserver( pcAfterInstruction );
      }else{
          m_state = mcuError;
          m_component->crash( true );
@@ -735,7 +737,7 @@ index 923100d..566d1e1 100644
  
          void stepCpu();
 +        // Optional managed-runner hook, after each instruction and interrupt.
-+        void setStepObserver( std::function<void()> callback ) { m_stepObserver = callback; }
++        void setStepObserver( std::function<void(uint32_t)> callback ) { m_stepObserver = callback; }
  
          void setDebugger( BaseDebugger* deb );
          void setDebugging( bool d );
@@ -743,7 +745,7 @@ index 923100d..566d1e1 100644
          // Debugger:
          BaseDebugger* m_debugger;
          bool          m_debugging;
-+        std::function<void()> m_stepObserver;
++        std::function<void(uint32_t)> m_stepObserver;
  };
  
  #endif
