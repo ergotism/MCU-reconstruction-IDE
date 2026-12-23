@@ -189,6 +189,23 @@ jobs:
                                                 f'{nearest["name"] if nearest else "unknown"}'
                                                 f' raw-top={raw_note}')
                               print(f'::notice title={label} stack depth symbols::' + '; '.join(depths)[:850])
+                              if label == 'pair-result':
+                                  import re, subprocess
+                                  elf = root / 'stack-map/candidate.elf'
+                                  if elf.is_file():
+                                      listing = subprocess.run(['avr-objdump', '-d', '-C', str(elf)],
+                                                               capture_output=True, text=True, timeout=30, check=True).stdout
+                                      addresses = {sp['first_outside_pc_word'] * 2}
+                                      addresses.update(p['top_word_candidate'] * 2 for p in sp['checkpoints']
+                                                       if p['top_word_candidate'] is not None and
+                                                       p['top_word_candidate'] < 131072)
+                                      windows = []
+                                      for line in listing.splitlines():
+                                          match = re.match(r'^\s*([0-9a-f]+):\s', line)
+                                          if match and any(abs(int(match.group(1), 16) - a) <= 8 for a in addresses):
+                                              windows.append(line.strip())
+                                      print('::notice title=Exact candidate stack-site disassembly::'
+                                            + ' | '.join(windows)[:850])
                   if 'serial_original_text' in comparison:
                       detail += '; ref UART=' + repr(comparison['serial_original_text'][:100])
                       detail += '; candidate UART=' + repr(comparison['serial_reconstructed_text'][:100])
