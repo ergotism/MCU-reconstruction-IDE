@@ -39,14 +39,18 @@ def test_names_static_io_without_rewriting_virtual_memory_or_state():
     assert not emit_behavioral_cpp(program, CppEmitResult(result.code)).ok
 
 
-def test_bit_sites_preserve_exact_operand_and_only_use_profile_pin_hints():
+def _bit_sample():
     asm = (Path(__file__).parent / 'fixtures' / 'ir_timer_table.asm').read_text()
     # Substitute a direct bit write at the same 2-byte PC, without adding a
     # pin- or firmware-specific special case to the transformer.
     asm = asm.replace('out 0x04, r24  ; 0x00C6: 84 b9',
                       'sbi 0x04, 5  ; 0x00C6: 25 9a')
     program = build_ir_program(asm, mcu_type='atmega328p', f_cpu=16_000_000)
-    emitted = emit_cpp(program)
+    return program, emit_cpp(program)
+
+
+def test_bit_sites_preserve_exact_operand_and_only_use_profile_pin_hints():
+    program, emitted = _bit_sample()
     assert emitted.ok, emitted.unsupported
     result = emit_behavioral_cpp(program, emitted)
     assert result.ok, result.problems
@@ -93,8 +97,9 @@ def test_behavioral_candidate_compiles_as_separate_avr_hex(tmp_path):
     if not (compiler.gpp_path and compiler.objcopy_path):
         pytest.skip('avr-g++ and avr-objcopy unavailable locally')
     for name, mcu in (('ir_timer_table.asm', 'atmega328p'),
-                      ('ir_mega_switch.asm', 'atmega2560')):
-        program, emitted = _sample(name, mcu)
+                      ('ir_mega_switch.asm', 'atmega2560'),
+                      ('bit_sample', 'atmega328p')):
+        program, emitted = _bit_sample() if name == 'bit_sample' else _sample(name, mcu)
         result = emit_behavioral_cpp(program, emitted)
         built = compiler.compile_cpp(result.code, tmp_path / (mcu + '.hex'), mcu_type=mcu)
         assert built['success'], built.get('error')
