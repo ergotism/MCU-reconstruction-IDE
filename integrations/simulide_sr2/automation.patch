@@ -354,7 +354,7 @@ index 1e79369..45ae822 100644
          void reset() { m_eMcu.hardReset( true ); }
          void crash( bool c) { m_crashed = c; update(); }
 diff --git a/src/microsim/mcuinterrupts.cpp b/src/microsim/mcuinterrupts.cpp
-index af5b175..28d7554 100644
+index af5b175..9707584 100644
 --- a/src/microsim/mcuinterrupts.cpp
 +++ b/src/microsim/mcuinterrupts.cpp
 @@ -118,10 +118,12 @@ void Interrupt::execute()
@@ -370,6 +370,33 @@ index af5b175..28d7554 100644
      if( m_autoClear ) clearFlag();
      if( !m_exitCallBacks.isEmpty() ) { for( McuModule* mod : m_exitCallBacks ) mod->callBack(); }
  }
+@@ -241,6 +243,14 @@ void Interrupts::addToPending( Interrupt* newInt )
+ 
+ }
+ 
++bool Interrupts::isPending( const QString& name ) const
++{
++    Interrupt* target = m_intList.value(name, nullptr);
++    for( Interrupt* current = m_pending; current; current = current->m_nextInt )
++        if( current == target && target ) return true;
++    return false;
++}
++
+ void Interrupts::remFromPending( Interrupt* remInt )
+ {
+     Interrupt* preInt = NULL;
+diff --git a/src/microsim/mcuinterrupts.h b/src/microsim/mcuinterrupts.h
+index 5dd675d..5897346 100644
+--- a/src/microsim/mcuinterrupts.h
++++ b/src/microsim/mcuinterrupts.h
+@@ -99,6 +99,7 @@ class Interrupts
+ 
+         void addToPending( Interrupt* newInt );
+         void remFromPending( Interrupt* remInt );
++        bool isPending( const QString& name ) const;
+ 
+     protected:
+         eMcu* m_mcu;
 diff --git a/src/microsim/modules/usart/usartrx.cpp b/src/microsim/modules/usart/usartrx.cpp
 index 53e874c..c1dce9a 100644
 --- a/src/microsim/modules/usart/usartrx.cpp
@@ -457,10 +484,10 @@ index c380e1a..cdbb89b 100644
          void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..41f5009
+index 0000000..ac4737c
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,526 @@
+@@ -0,0 +1,528 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -927,7 +954,9 @@ index 0000000..41f5009
 +        finalRxIrqState = QJsonObject{{"pc_word", int(mcu->cpu()->getPC())},
 +            {"sreg", int(ram[sregAddr])}, {"ucsr0a", int(ram[ucsr0aAddr])},
 +            {"ucsr0b", int(ram[ucsr0bAddr])},
-+            {"irq_controller_enabled", bool(selected->m_interrupts.enabled())}};
++            {"irq_controller_enabled", bool(selected->m_interrupts.enabled())},
++            {"rx_irq_pending", selected->m_interrupts.isPending(
++                requestedMcu == "atmega2560" ? "USART0_R" : "USART_R")}};
 +    }
 +    if (!spSamples) return fail("No selected AVR instruction was observed");
 +    if (serialOverflow) return fail("UART capture exceeded 64 KiB");

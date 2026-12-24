@@ -128,12 +128,13 @@ def validate_uart_irq_trace(reply: dict, duration_s: float, flash_words: int) ->
         raise SimulIDEError("Счётчики и история прерываний UART RX противоречат друг другу.")
     final = trace.get("final_state")
     if not isinstance(final, dict) or set(final) != {
-            "pc_word", "sreg", "ucsr0a", "ucsr0b", "irq_controller_enabled"}:
+            "pc_word", "sreg", "ucsr0a", "ucsr0b", "irq_controller_enabled", "rx_irq_pending"}:
         raise SimulIDEError("Отсутствует финальное состояние RX-прерываний.")
     if (type(final["pc_word"]) is not int or not 0 <= final["pc_word"] < flash_words or
             any(type(final[key]) is not int or not 0 <= final[key] <= 255
                 for key in ("sreg", "ucsr0a", "ucsr0b")) or
-            type(final["irq_controller_enabled"]) is not bool):
+            type(final["irq_controller_enabled"]) is not bool or
+            type(final["rx_irq_pending"]) is not bool):
         raise SimulIDEError("Неверные регистры финального состояния RX-прерываний.")
     transitions = trace.get("global_irq_transitions")
     count = trace.get("global_irq_transition_count")
