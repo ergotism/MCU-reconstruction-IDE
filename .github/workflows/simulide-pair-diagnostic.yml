@@ -314,6 +314,26 @@ jobs:
                                               transition_lines.append(line.strip())
                                       print('::notice title=Exact observed SP-change instructions::'
                                             + ' | '.join(transition_lines)[:1200])
+                  if 'uart_tx_write_original' in comparison:
+                      left_tx = comparison['uart_tx_write_original']['events']
+                      right_tx = comparison['uart_tx_write_reconstructed']['events']
+                      # The raw UDR writes precede the terminal decoder and
+                      # include startup bytes excluded by capture_from_s.
+                      first_byte = next((i for i, (a, b) in enumerate(zip(left_tx, right_tx))
+                                         if a['byte'] != b['byte']), min(len(left_tx), len(right_tx)))
+                      first_site = (resolve_pc_symbol(right_tx[first_byte]['pc_word'], symbol_map['symbols'])
+                                    if first_byte < len(right_tx) and symbol_map and
+                                    symbol_map['candidate_sha256'] == report['candidate_sha256'] else None)
+                      print(f'::notice title={label} earliest UART TX register writes::'
+                            f'first-byte-difference-index={first_byte}, '
+                            f'original-event={left_tx[first_byte] if first_byte < len(left_tx) else None}, '
+                            f'candidate-event={right_tx[first_byte] if first_byte < len(right_tx) else None}, '
+                            f'candidate-nearest-symbol={first_site}, '
+                            f'original-prefix={left_tx[:3]}, candidate-prefix={right_tx[:3]}, '
+                            f'counts=({comparison["uart_tx_write_original"]["count"]}, '
+                            f'{comparison["uart_tx_write_reconstructed"]["count"]}), '
+                            f'truncated=({comparison["uart_tx_write_original"]["truncated"]}, '
+                            f'{comparison["uart_tx_write_reconstructed"]["truncated"]})')
                   if 'serial_original_text' in comparison:
                       detail += '; ref UART=' + repr(comparison['serial_original_text'][:100])
                       detail += '; candidate UART=' + repr(comparison['serial_reconstructed_text'][:100])

@@ -1,0 +1,40 @@
+"""Fail-closed contract for accepted AVR USART TX writes before terminal decoding."""
+import copy
+
+import pytest
+
+from core.emulator.simulide_automation import validate_uart_tx_write_trace
+from core.emulator.simulide_controller import SimulIDEError
+
+
+VALID = {"count": 2, "truncated": False, "events": [
+    {"module": "USART0", "byte": ord('A'), "pc_word": 123, "time_ps": 1_000_000},
+    {"module": "USART0", "byte": 10, "pc_word": 124, "time_ps": 2_000_000},
+]}
+
+
+def test_accept_early_tx_writes_and_empty_trace():
+    assert validate_uart_tx_write_trace({"uart_tx_write_trace": VALID}, .1, 262144) == VALID
+    assert validate_uart_tx_write_trace({"uart_tx_write_trace":
+                                         {"count": 0, "truncated": False, "events": []}}, .1, 262144)["count"] == 0
+
+
+@pytest.mark.parametrize("key,value", [
+    ("byte", True), ("pc_word", 262144), ("time_ps", -1),
+    ("module", ""), ("time_ps", 100_000_000_001),
+])
+def test_reject_malformed_event(key, value):
+    trace = copy.deepcopy(VALID)
+    trace["events"][0][key] = value
+    with pytest.raises(SimulIDEError):
+        validate_uart_tx_write_trace({"uart_tx_write_trace": trace}, .1, 262144)
+
+
+def test_reject_missing_truncated_or_unordered():
+    for trace in ({"count": 2, "truncated": False, "events": VALID["events"][:1]},
+                  {"count": 2, "truncated": True, "events": VALID["events"]},
+                  {"count": 2, "truncated": False, "events": list(reversed(VALID["events"]))}):
+        with pytest.raises(SimulIDEError):
+            validate_uart_tx_write_trace({"uart_tx_write_trace": trace}, .1, 262144)
+    with pytest.raises(SimulIDEError):
+        validate_uart_tx_write_trace({}, .1, 262144)
