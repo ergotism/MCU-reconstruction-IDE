@@ -10,6 +10,8 @@ from core.emulator.simulide_automation import SimulIDEError, validate_uart_irq_t
 def trace():
     return {"uart_rx_irq_trace": {
         "entry_count": 1, "exit_count": 1, "truncated": False,
+        "final_state": {"pc_word": 0x529, "sreg": 0x80, "ucsr0a": 0x80,
+                        "ucsr0b": 0x98, "irq_controller_enabled": True},
         "events": [
             {"name": "mega2560-63-USART0_R", "event": "entry", "vector_word": 0x32,
              "pc_word": 0x32, "time_ps": 250000000000},
@@ -43,6 +45,17 @@ def test_reject_inconsistent_counts(key, value):
 def test_reject_invalid_irq_event(key, value):
     reply = trace()
     reply["uart_rx_irq_trace"]["events"][0][key] = value
+    with pytest.raises(SimulIDEError):
+        validate_uart_irq_trace(reply, .9, 262144)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("sreg", -1), ("ucsr0a", 256), ("irq_controller_enabled", 1),
+    ("pc_word", 262144),
+])
+def test_reject_invalid_final_interrupt_state(key, value):
+    reply = trace()
+    reply["uart_rx_irq_trace"]["final_state"][key] = value
     with pytest.raises(SimulIDEError):
         validate_uart_irq_trace(reply, .9, 262144)
 

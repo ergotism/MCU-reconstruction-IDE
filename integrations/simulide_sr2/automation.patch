@@ -457,10 +457,10 @@ index c380e1a..cdbb89b 100644
          void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..d8957ab
+index 0000000..9ead3e4
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,490 @@
+@@ -0,0 +1,506 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -765,6 +765,13 @@ index 0000000..d8957ab
 +            {"byte", int(byte)}, {"overrun", overrun}, {"pending", pending},
 +            {"time_ps", double(tick ? tick - 1 : 0)}});
 +    });
++    // Raw register bytes: no readReg() callbacks or accidental UDR consumption.
++    const auto sregAddr = selected->getRegAddress("SREG");
++    const auto ucsr0aAddr = selected->getRegAddress("UCSR0A");
++    const auto ucsr0bAddr = selected->getRegAddress("UCSR0B");
++    if (hasUart && (sregAddr >= selected->ramSize() ||
++                    ucsr0aAddr >= selected->ramSize() || ucsr0bAddr >= selected->ramSize()))
++        return fail("Selected AVR has no readable UART0 interrupt registers");
 +    QJsonArray rxIrqEvents;
 +    quint64 rxIrqEntries = 0, rxIrqExits = 0;
 +    if (hasUart) selected->setInterruptObserver([&](const QString& name, bool entering,
@@ -896,6 +903,14 @@ index 0000000..d8957ab
 +        if (it.value()->edges.size() > 200000) return fail("Capture overflow");
 +    }
 +    const QString flashAfterRun = hashFlash(selected);
++    QJsonObject finalRxIrqState;
++    if (hasUart) {
++        const auto ram = selected->getRam();
++        finalRxIrqState = QJsonObject{{"pc_word", int(mcu->cpu()->getPC())},
++            {"sreg", int(ram[sregAddr])}, {"ucsr0a", int(ram[ucsr0aAddr])},
++            {"ucsr0b", int(ram[ucsr0bAddr])},
++            {"irq_controller_enabled", bool(selected->m_interrupts.enabled())}};
++    }
 +    if (!spSamples) return fail("No selected AVR instruction was observed");
 +    if (serialOverflow) return fail("UART capture exceeded 64 KiB");
 +    if (hasUart && serialTx.isEmpty()) return fail("No UART response was received");
@@ -930,6 +945,7 @@ index 0000000..d8957ab
 +        reply.insert("uart_rx_irq_trace", QJsonObject{{"entry_count", double(rxIrqEntries)},
 +            {"exit_count", double(rxIrqExits)},
 +            {"truncated", rxIrqEntries + rxIrqExits > 128}, {"events", rxIrqEvents},
++            {"final_state", finalRxIrqState},
 +            {"scope", "Selected MCU USART0 RX interrupt dispatch and RETI boundary; not proof of ISR body or software ring-buffer writes"}});
 +        reply.insert("uart_rx_trace", QJsonObject{{"decoded_count", double(uartDecoded)},
 +            {"read_count", double(uartRead)}, {"overrun_count", double(uartOverruns)},
