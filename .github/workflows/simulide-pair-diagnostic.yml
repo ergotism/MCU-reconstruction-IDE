@@ -13,6 +13,9 @@ on:
       - 'integrations/simulide_sr2/automation.patch'
       - 'integrations/simulide_sr2/uart_smoke.c'
       - 'integrations/simulide_sr2/uart_data_smoke.c'
+      - 'integrations/simulide_sr2/uart_flash_copy_scale.c'
+      - 'tools/analyze_flash_copy_scale.py'
+      - 'tests/test_analyze_flash_copy_scale.py'
       - 'integrations/simulide_sr2/uno_uart_fixture.py'
       - 'tools/probe_avr_memory_fastpath.py'
       - 'tools/probe_avr_copy_store.py'
@@ -58,7 +61,7 @@ jobs:
           # IR reachability imports AnalysisDB (Pydantic), unlike the runner-only harness.
           python -m pip install intelhex 'pydantic>=2' pytest
       - name: Exhaustively compare virtual SRAM write effects on the host
-        run: python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py
+        run: python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py
       - name: Build isolated managed SR2
         shell: bash
         run: |
@@ -129,6 +132,88 @@ jobs:
                 f'status={summary["status"]}, symbols={summary.get("candidate_symbol_count")}, '
                 f'candidate static SRAM end excl={summary.get("ram_static_end_exclusive")}, '
                 f'possible indirect call cycles={summary.get("possible_call_cycles", [])[:3]}')
+          PY
+      - name: Measure generic Flash-to-SRAM copy startup scaling before RXEN0
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from integrations.simulide_sr2.uart_smoke import fixture, MCU, TERM
+          root = Path(os.environ['RUNNER_TEMP']) / 'flash-scale'
+          fixture(Path(os.environ['RUNNER_TEMP']) / 'simulide-sr2', root / 'setup')
+          plan = {'duration_s': .12, 'tolerance_s': .00002, 'inputs': [],
+                  'channels': {f'{MCU}-PORTE1': f'{MCU}-PORTE1'},
+                  'serial': {'terminal_id': TERM, 'baudrate': 115200,
+                             'capture_from_s': 0,
+                             'inputs': [{'time_s': .06, 'text': 'G5 S1000\n'}],
+                             'required_outputs': []}}
+          (root / 'scenario.json').write_text(json.dumps(plan))
+          PY
+          for count in 32 256 512; do
+            folder="$RUNNER_TEMP/flash-scale/$count"
+            mkdir -p "$folder"
+            avr-gcc -mmcu=atmega2560 -std=gnu11 -Os -DF_CPU=16000000UL \
+              -DCOPY_BYTES="$count" integrations/simulide_sr2/uart_flash_copy_scale.c \
+              -o "$folder/original.elf"
+            avr-objdump -d "$folder/original.elf" > "$folder/disassembly.txt"
+            if ! grep -Eq '\blpm\b' "$folder/disassembly.txt" || \
+               ! grep -Eq '\bst[[:space:]]+[XYZ]\+' "$folder/disassembly.txt"; then
+              echo "::error title=Copy-scale $count not verified::LPM and postincrement ST not both present"
+              exit 1
+            fi
+            avr-objcopy -O ihex -R .eeprom "$folder/original.elf" "$folder/original.hex"
+            python tools/profile_avr_reconstruction.py --firmware "$folder/original.hex" \
+              --mcu atmega2560 --f-cpu 16000000 --output "$folder/diagnostic"
+          done
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from core.emulator.simulide_automation import require_uart_transcript
+          from tools.analyze_flash_copy_scale import write_analysis
+          from tools.compare_simulide_pair import compare
+          from tools.summarize_simulide_baseline import summarize_run
+          root = Path(os.environ['RUNNER_TEMP'])
+          base = root / 'flash-scale'
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          circuit = base / 'setup/circuit.sim1'
+          scenario = base / 'scenario.json'
+          observations = []
+          for count in (32, 256, 512):
+              case = base / str(count)
+              diagnostic = json.loads((case / 'diagnostic/diagnostic.json').read_text())
+              candidate = case / 'diagnostic/candidate.hex'
+              if (diagnostic.get('status') != 'candidate_unverified' or
+                      not candidate.is_file()):
+                  raise SystemExit(f'Copy-scale {count}: candidate not verified: {diagnostic}')
+              original = case / 'original.hex'
+              manifest = compare(runner, circuit, 'mega2560-63', 'atmega2560',
+                                 original, candidate, scenario, case / 'compare', timeout_s=120)
+              if manifest['status'] == 'not_verified':
+                  raise SystemExit(f'Copy-scale {count}: comparison not verified: {manifest.get("error")}')
+              report = json.loads(Path(manifest['report_path']).read_text())
+              require_uart_transcript(bytes.fromhex(report['serial_original_hex']),
+                                      ['K', 'G5 S1000\n'])
+              measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                                       candidate=candidate, scenario=scenario,
+                                       manifest=case / 'compare/comparison.json')
+              observations.append((count, measured))
+              print(f'::notice title=Copy-scale {count} (not equivalence)::'
+                    f'original-RXEN0-ps={measured["sides"]["original"]["rxen0_time_ps"]}, '
+                    f'candidate-RXEN0-ps={measured["sides"]["reconstructed"]["rxen0_time_ps"]}, '
+                    f'original-steps={measured["sides"]["original"]["steps_before_rxen0"]}, '
+                    f'candidate-steps={measured["sides"]["reconstructed"]["steps_before_rxen0"]}, '
+                    f'decoded-RX={measured["sides"]["reconstructed"]["input_at_decoder"]}, '
+                    f'UART-match={measured["uart_text_matched"]}, '
+                    f'VCD-mismatches={measured["vcd_mismatch_count"]}; no PASS')
+          result = write_analysis(observations, base / 'analysis.json')
+          if result['status'] != 'diagnostic_only':
+              raise SystemExit(f'Copy-scale feasibility NOT_VERIFIED: {result.get("reason")}')
+          print(f'::notice title=Copy-scale adjacent observed differences (not cycle costs)::'
+                f'{result["adjacent_observed_differences"]}')
           PY
       - name: Compare two distinct images on a minimal UART jig
         env:
@@ -1942,6 +2027,14 @@ jobs:
             ${{ runner.temp }}/flash-order/early/**
             ${{ runner.temp }}/flash-order/late-dual/**
             ${{ runner.temp }}/baseline-summary/summary.json
+            ${{ runner.temp }}/flash-scale/scenario.json
+            ${{ runner.temp }}/flash-scale/analysis.json
+            ${{ runner.temp }}/flash-scale/32/diagnostic/diagnostic.json
+            ${{ runner.temp }}/flash-scale/32/compare/**
+            ${{ runner.temp }}/flash-scale/256/diagnostic/diagnostic.json
+            ${{ runner.temp }}/flash-scale/256/compare/**
+            ${{ runner.temp }}/flash-scale/512/diagnostic/diagnostic.json
+            ${{ runner.temp }}/flash-scale/512/compare/**
             ${{ runner.temp }}/uno-data/diagnostic/diagnostic.json
             ${{ runner.temp }}/uno-data/fastpath/experiment.json
             ${{ runner.temp }}/uno-data/control/**
