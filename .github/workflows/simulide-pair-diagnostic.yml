@@ -13,6 +13,10 @@ on:
       - 'integrations/simulide_sr2/automation.patch'
       - 'integrations/simulide_sr2/uart_smoke.c'
       - 'integrations/simulide_sr2/uart_data_smoke.c'
+      - 'integrations/simulide_sr2/uno_uart_fixture.py'
+      - 'tools/probe_avr_memory_fastpath.py'
+      - 'tests/test_probe_avr_memory_native.py'
+      - 'tests/test_probe_avr_memory_fastpath.py'
       - 'integrations/simulide_sr2/uart_irq_smoke.c'
       - 'integrations/simulide_sr2/uart_rx_irq_smoke.c'
       - 'integrations/simulide_sr2/arduino_uart_smoke/**'
@@ -37,7 +41,9 @@ jobs:
             build-essential gcc-avr binutils-avr avr-libc qtbase5-dev qt5-qmake qttools5-dev-tools \
             libqt5svg5-dev libqt5serialport5-dev qtmultimedia5-dev libgl1-mesa-dev
           # IR reachability imports AnalysisDB (Pydantic), unlike the runner-only harness.
-          python -m pip install intelhex 'pydantic>=2'
+          python -m pip install intelhex 'pydantic>=2' pytest
+      - name: Exhaustively compare virtual SRAM write effects on the host
+        run: python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py
       - name: Build isolated managed SR2
         shell: bash
         run: |
@@ -682,6 +688,66 @@ jobs:
           if result['status'] != 'measured':
               raise SystemExit('Required two-HEX baseline not fully attested; see summary.json')
           PY
+      - name: Exercise SRAM fast path on independent ATmega328P UART and initialized data
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/uno-data"
+          avr-gcc -mmcu=atmega328p -std=gnu11 -Os -DF_CPU=16000000UL \
+            integrations/simulide_sr2/uart_data_smoke.c -o "$RUNNER_TEMP/uno-data/data.elf"
+          avr-objcopy -O ihex -R .eeprom "$RUNNER_TEMP/uno-data/data.elf" "$RUNNER_TEMP/uno-data/data.hex"
+          python tools/profile_avr_reconstruction.py --firmware "$RUNNER_TEMP/uno-data/data.hex" \
+            --mcu atmega328p --f-cpu 16000000 --output "$RUNNER_TEMP/uno-data/diagnostic"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from integrations.simulide_sr2.uno_uart_fixture import fixture, MCU, TERM
+          from tools.probe_avr_memory_fastpath import build
+          from tools.compare_simulide_pair import compare
+          root = Path(os.environ['RUNNER_TEMP'])
+          base = root / 'uno-data'
+          circuit = fixture(root / 'simulide-sr2', base)
+          scenario = {'duration_s': .09, 'tolerance_s': .00002, 'inputs': [],
+                      'channels': {f'{MCU}-PORTD1': f'{MCU}-PORTD1'},
+                      'serial': {'terminal_id': TERM, 'baudrate': 115200,
+                                 'capture_from_s': 0,
+                                 'inputs': [{'time_s': .025, 'text': 'G5 S1000\n'}],
+                                 'required_outputs': []}}
+          (base / 'scenario.json').write_text(json.dumps(scenario))
+          candidate = base / 'diagnostic/candidate.hex'
+          if not candidate.is_file():
+              raise SystemExit('Independent ATmega328P IR candidate not built')
+          experiment = build(base / 'diagnostic/generated.cpp', candidate, candidate,
+                             base / 'fastpath', mcu='atmega328p')
+          if experiment['status'] != 'built_unverified':
+              raise SystemExit(f'Independent ATmega328P fast path unavailable: {experiment.get("reason")}')
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          results = []
+          for label, firmware in (('control', candidate), ('fastpath', Path(experiment['variant_hex']))):
+              manifest = compare(runner, circuit, MCU, 'atmega328p', base / 'data.hex',
+                                 firmware, base / 'scenario.json', base / label, timeout_s=120)
+              if manifest['status'] == 'not_verified':
+                  raise SystemExit(f'ATmega328P {label} not verified: {manifest.get("error")}')
+              results.append(json.loads(Path(manifest['report_path']).read_text()))
+          control, variant = results
+          for side in (control, variant):
+              if not side['serial_reconstructed_hex'] or side['physical_sp_reconstructed']['outside_sram_count']:
+                  raise SystemExit('ATmega328P candidate had no UART or SP left SRAM')
+          if (control['serial_reconstructed_hex'] != variant['serial_reconstructed_hex'] or
+                  control['uart_rx_delivery_reconstructed']['complete'] !=
+                  variant['uart_rx_delivery_reconstructed']['complete'] or
+                  control['uart_rx_reconstructed']['overrun_count'] !=
+                  variant['uart_rx_reconstructed']['overrun_count']):
+              raise SystemExit('ATmega328P fast path regressed UART bytes or RX delivery')
+          print(f'::notice title=ATmega328P isolated SRAM fast path (not equivalence)::'
+                f'baseline-RXEN0={control["uart_rx_enable_reconstructed"]["steps_before_first_usart0_enable"]}, '
+                f'variant-RXEN0={variant["uart_rx_enable_reconstructed"]["steps_before_first_usart0_enable"]}, '
+                f'input-at-decoder={variant["uart_rx_delivery_reconstructed"]["complete"]}, '
+                f'baseline-total-mismatches={control["mismatch_count"]}, '
+                f'variant-total-mismatches={variant["mismatch_count"]}; no timing or VCD PASS')
+          PY
       - name: Isolate generic IR UART behavior with a small firmware
         env:
           QT_QPA_PLATFORM: offscreen
@@ -1318,6 +1384,10 @@ jobs:
             ${{ runner.temp }}/flash-order/early/**
             ${{ runner.temp }}/flash-order/late-dual/**
             ${{ runner.temp }}/baseline-summary/summary.json
+            ${{ runner.temp }}/uno-data/diagnostic/diagnostic.json
+            ${{ runner.temp }}/uno-data/fastpath/experiment.json
+            ${{ runner.temp }}/uno-data/control/**
+            ${{ runner.temp }}/uno-data/fastpath/**
             ${{ runner.temp }}/pair-result/**
             ${{ runner.temp }}/pair-late/**
             ${{ runner.temp }}/pair-late-dual/**

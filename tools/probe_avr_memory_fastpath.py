@@ -42,7 +42,8 @@ def reordered_source(source: str) -> str:
 
 
 def build(source: Path, baseline_hex: Path, expected_hex: Path, output: Path,
-          *, transform=reordered_source, change="Reorder virtual mem_write SRAM data-case before I/O") -> dict:
+          *, transform=reordered_source, change="Reorder virtual mem_write SRAM data-case before I/O",
+          mcu: str = "atmega2560") -> dict:
     output.mkdir(parents=True, exist_ok=True)
     report = {"status": "not_verified", "scope": "Experimental generated-code fast path, not firmware equivalence"}
     try:
@@ -51,7 +52,7 @@ def build(source: Path, baseline_hex: Path, expected_hex: Path, output: Path,
             raise ValueError("Reconstruction baseline does not match frozen candidate HEX")
         changed = transform(source.read_text(encoding="utf-8"))
         result = CppCompiler().compile_cpp(changed, output / "fastpath.hex",
-                                           mcu_type="atmega2560", f_cpu=16_000_000)
+                                           mcu_type=mcu, f_cpu=16_000_000)
         if not result.get("success"):
             raise ValueError(f"Experimental candidate compile failed: {str(result.get('error'))[:500]}")
         variant = output / "fastpath.hex"
@@ -71,8 +72,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("source", "baseline_hex", "expected_hex", "output"):
         parser.add_argument("--" + name.replace("_", "-"), type=Path, required=True)
+    parser.add_argument("--mcu", default="atmega2560")
     args = parser.parse_args()
-    report = build(args.source, args.baseline_hex, args.expected_hex, args.output)
+    report = build(args.source, args.baseline_hex, args.expected_hex, args.output, mcu=args.mcu)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report["status"] == "built_unverified" else 2
 
