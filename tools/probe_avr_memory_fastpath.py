@@ -41,14 +41,15 @@ def reordered_source(source: str) -> str:
     return source[:matches[0].start()] + changed + source[matches[0].end():]
 
 
-def build(source: Path, baseline_hex: Path, expected_hex: Path, output: Path) -> dict:
+def build(source: Path, baseline_hex: Path, expected_hex: Path, output: Path,
+          *, transform=reordered_source, change="Reorder virtual mem_write SRAM data-case before I/O") -> dict:
     output.mkdir(parents=True, exist_ok=True)
     report = {"status": "not_verified", "scope": "Experimental generated-code fast path, not firmware equivalence"}
     try:
         original = hashlib.sha256(baseline_hex.read_bytes()).hexdigest()
         if original != hashlib.sha256(expected_hex.read_bytes()).hexdigest():
             raise ValueError("Reconstruction baseline does not match frozen candidate HEX")
-        changed = reordered_source(source.read_text(encoding="utf-8"))
+        changed = transform(source.read_text(encoding="utf-8"))
         result = CppCompiler().compile_cpp(changed, output / "fastpath.hex",
                                            mcu_type="atmega2560", f_cpu=16_000_000)
         if not result.get("success"):
@@ -59,7 +60,7 @@ def build(source: Path, baseline_hex: Path, expected_hex: Path, output: Path) ->
             raise ValueError("Experiment compiled to identical HEX; no independent performance probe")
         report.update(status="built_unverified", baseline_sha256=original,
                       variant_sha256=digest, variant_hex=str(variant),
-                      change="Only reorder virtual mem_write SRAM data-case before I/O; preserve other cases")
+                      change=change)
     except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
         report["reason"] = f"{type(exc).__name__}: {exc}"[:600]
     (output / "experiment.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
