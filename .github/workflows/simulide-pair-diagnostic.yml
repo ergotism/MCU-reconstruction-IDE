@@ -288,15 +288,29 @@ jobs:
                       if elf.is_file() and hashlib.sha256(elf.read_bytes()).hexdigest() == symbol_map['elf_sha256']:
                           from tools.profile_avr_reconstruction import avr_disassembly_at_pcs
                           hot = ranked_rx[:12]
+                          from collections import defaultdict
+                          grouped_hot = defaultdict(list)
+                          for point in ranked_rx:
+                              index = bisect_right(addrs, point['pc_word'] * 2) - 1
+                              name = symbols[index]['name'] if index >= 0 else '<no preceding symbol>'
+                              if name in ('main', 'fw::fw_lpm(unsigned long, unsigned long)',
+                                          'fw::mem_write(unsigned int, unsigned char, unsigned long)'):
+                                  grouped_hot[name].append(point)
+                          sampled = hot + [p for name in sorted(grouped_hot)
+                                           for p in grouped_hot[name][:3]]
                           listing = subprocess.run(['avr-objdump', '-d', '-C', str(elf)],
                                                    capture_output=True, text=True, timeout=30,
                                                    check=True).stdout
-                          instructions = avr_disassembly_at_pcs(listing, [x['pc_word'] for x in hot])
-                          if len(instructions) != len(hot):
+                          instructions = avr_disassembly_at_pcs(listing, [x['pc_word'] for x in sampled])
+                          if len(instructions) != len({x['pc_word'] for x in sampled}):
                               raise SystemExit('Exact pre-RXEN0 PC not found in candidate ELF disassembly')
                           print(f'::notice title=pair-result pre-RXEN0 exact instructions::'
                                 f'{[(x["pc_word"], x["steps"], instructions[x["pc_word"]]) for x in hot]}; '
                                 f'word PC is not source IR address or execution call stack')
+                          print(f'::notice title=pair-result pre-RXEN0 per-symbol exact PCs::'
+                                f'{[(name, [(p["pc_word"], p["steps"], instructions[p["pc_word"]]) '
+                                f'for p in points[:3]]) for name, points in sorted(grouped_hot.items())]}; '
+                                f'nearest preceding symbol is not ownership or a call stack')
                       else:
                           print('::notice title=Pre-RXEN0 instruction attribution unavailable::'
                                 'Exact candidate ELF/HEX identity not established')
