@@ -126,6 +126,13 @@ jobs:
                   'serial': {**scenario['serial'], 'capture_from_s': 0,
                              'inputs': [{'time_s': .25, 'text': 'I6\n'}]}}
           (setup / 'late.json').write_text(json.dumps(late))
+          # Same two commands after both startup banners have completed. This
+          # separates a startup scheduling failure from a parser mismatch.
+          late_dual = {**late, 'duration_s': .9,
+                       'serial': {**late['serial'],
+                                  'inputs': [{'time_s': .25, 'text': 'I6\n'},
+                                             {'time_s': .4, 'text': 'G5 S1000\n'}]}}
+          (setup / 'late-dual.json').write_text(json.dumps(late_dual))
           PY
           if ! timeout 300s python tools/compare_simulide_pair.py \
             --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
@@ -147,6 +154,16 @@ jobs:
             --output "$RUNNER_TEMP/pair-late" --timeout-s 120; then
             echo '::notice title=Late timing probe not verified::See comparison.json. No PASS is claimed.'
           fi
+          if ! timeout 300s python tools/compare_simulide_pair.py \
+            --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+            --circuit "$RUNNER_TEMP/pair-setup/circuit.sim1" \
+            --circ-id mega2560-63 --mcu atmega2560 \
+            --original "$RUNNER_TEMP/reference/convey15.hex" \
+            --candidate "$RUNNER_TEMP/candidate/candidate.hex" \
+            --scenario "$RUNNER_TEMP/pair-setup/late-dual.json" \
+            --output "$RUNNER_TEMP/pair-late-dual" --timeout-s 120; then
+            echo '::notice title=Two late commands not verified::See comparison.json. No PASS is claimed.'
+          fi
           python - <<'PY'
           import json, os
           from bisect import bisect_right
@@ -158,7 +175,7 @@ jobs:
           from tools.profile_avr_reconstruction import resolve_pc_symbol
           # Put the first divergence before verbose legacy diagnostics: GitHub
           # keeps only a bounded number of step annotations.
-          for label in ('pair-result', 'pair-late'):
+          for label in ('pair-result', 'pair-late', 'pair-late-dual'):
               manifest = root / label / 'comparison.json'
               if not manifest.is_file():
                   continue
@@ -170,6 +187,14 @@ jobs:
                   continue
               original = comparison['uart_tx_write_original']
               candidate = comparison['uart_tx_write_reconstructed']
+              print(f'::notice title={label} complete UART observation::'
+                    f'status={summary["status"]}, mismatches={comparison["mismatch_count"]}, '
+                    f'bytes-equal={comparison.get("serial_matched")}, '
+                    f'original={comparison.get("serial_original_text", "")[:90]!r}/'
+                    f'{comparison.get("serial_original_text", "")[-65:]!r}, '
+                    f'candidate={comparison.get("serial_reconstructed_text", "")[:90]!r}/'
+                    f'{comparison.get("serial_reconstructed_text", "")[-65:]!r}; '
+                    f'same text never proves VCD/timing or all commands')
               left = [e for e in original['events'] if e['module'].endswith('USART0')]
               right = [e for e in candidate['events'] if e['module'].endswith('USART0')]
               first_byte = next((i for i, (a, b) in enumerate(zip(left, right))
@@ -927,6 +952,7 @@ jobs:
             ${{ runner.temp }}/stack-map/candidate_symbols.json
             ${{ runner.temp }}/pair-result/**
             ${{ runner.temp }}/pair-late/**
+            ${{ runner.temp }}/pair-late-dual/**
             ${{ runner.temp }}/ir-uart/diagnostic/diagnostic.json
             ${{ runner.temp }}/ir-uart/compare/**
             ${{ runner.temp }}/ir-data/diagnostic/diagnostic.json
