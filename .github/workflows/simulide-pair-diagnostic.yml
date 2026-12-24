@@ -16,6 +16,8 @@ on:
       - 'integrations/simulide_sr2/uno_uart_fixture.py'
       - 'tools/probe_avr_memory_fastpath.py'
       - 'tools/probe_avr_copy_store.py'
+      - 'tools/probe_avr_flash_inline.py'
+      - 'tests/test_probe_avr_flash_inline.py'
       - 'tests/test_probe_avr_copy_store.py'
       - 'integrations/simulide_sr2/terminal_scenarios.py'
       - 'tests/test_terminal_scenarios.py'
@@ -50,7 +52,7 @@ jobs:
           # IR reachability imports AnalysisDB (Pydantic), unlike the runner-only harness.
           python -m pip install intelhex 'pydantic>=2' pytest
       - name: Exhaustively compare virtual SRAM write effects on the host
-        run: python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_terminal_scenarios.py
+        run: python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_terminal_scenarios.py
       - name: Build isolated managed SR2
         shell: bash
         run: |
@@ -646,6 +648,42 @@ jobs:
                     f'UART-match={report["serial_matched"]}, mismatches={report["mismatch_count"]}; '
                     'VCD/timing not waived')
           PY
+      - name: Probe inlined Flash reads in separate generic candidate
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from tools.probe_avr_flash_inline import inline_flash_read_source
+          from tools.probe_avr_memory_fastpath import build
+          from tools.compare_simulide_pair import compare
+          root = Path(os.environ['RUNNER_TEMP'])
+          product = root / 'current-candidate'
+          output = root / 'flash-inline'
+          result = build(product / 'generated.cpp', product / 'candidate.hex',
+                         product / 'candidate.hex', output,
+                         transform=inline_flash_read_source,
+                         change='Only FW_NOINLINE to FW_INLINE on generated fw_lpm')
+          if result['status'] != 'built_unverified':
+              raise SystemExit(f'Isolated Flash inline probe not verified: {result.get("reason")}')
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          for label, scenario in (('early', 'scenario.json'), ('late-dual', 'late-dual.json')):
+              manifest = compare(runner, root / 'pair-setup/circuit.sim1', 'mega2560-63',
+                                 'atmega2560', root / 'reference/convey15.hex',
+                                 Path(result['variant_hex']), root / 'pair-setup' / scenario,
+                                 output / label, timeout_s=120)
+              if manifest['status'] == 'not_verified':
+                  raise SystemExit(f'Flash inline {label} not verified: {manifest.get("error")}')
+              report = json.loads(Path(manifest['report_path']).read_text())
+              print(f'::notice title=Flash inline {label} (not equivalence)::'
+                    f'RXEN0-steps={report["uart_rx_enable_reconstructed"]["steps_before_first_usart0_enable"]}, '
+                    f'RX-decoded={report["uart_rx_delivery_reconstructed"]["complete"]}, '
+                    f'UART-match={report["serial_matched"]}, '
+                    f'mismatches={report["mismatch_count"]}; VCD/timing not waived')
+          PY
       - name: Probe disjoint Flash lookup order in a separate candidate
         env:
           QT_QPA_PLATFORM: offscreen
@@ -687,7 +725,7 @@ jobs:
                         f'input-at-decoder={rx["complete"]}, UART-text-match={report["serial_matched"]}, '
                         f'mismatch-count={report["mismatch_count"]}; VCD/timing not waived')
           PY
-      - name: Compare three user terminal commands on frozen, product and copy-store HEX
+      - name: Compare user terminal commands on frozen, product and isolated variants
         env:
           QT_QPA_PLATFORM: offscreen
         shell: bash
@@ -711,12 +749,14 @@ jobs:
           original = root / 'reference/convey15.hex'
           runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
           copy = json.loads((root / 'copy-store/experiment.json').read_text())
-          if copy.get('status') != 'built_unverified':
-              raise SystemExit('Copy-store HEX unavailable for user commands')
+          flash = json.loads((root / 'flash-inline/experiment.json').read_text())
+          if copy.get('status') != 'built_unverified' or flash.get('status') != 'built_unverified':
+              raise SystemExit('Copy-store or Flash-inline HEX unavailable for user commands')
           seen = []
           for label, candidate in (('control', root / 'candidate/candidate.hex'),
                                    ('product', root / 'current-candidate/candidate.hex'),
-                                   ('copy-store', Path(copy['variant_hex']))):
+                                   ('copy-store', Path(copy['variant_hex'])),
+                                   ('flash-inline', Path(flash['variant_hex']))):
               manifest = compare(runner, setup / 'circuit.sim1', 'mega2560-63',
                                  'atmega2560', original, candidate, scenario,
                                  root / 'user-commands' / label, timeout_s=120)
@@ -734,7 +774,7 @@ jobs:
                     f'VCD-and-UART-mismatches={report["mismatch_count"]}; '
                     'VCD/byte times retained, no per-command parser PASS')
           if len(set(seen)) != 1:
-              raise SystemExit('Reference output not repeatable across the three isolated comparisons')
+              raise SystemExit('Reference output not repeatable across the isolated comparisons')
           PY
       - name: Freeze attested baseline and variant measurements
         shell: bash
@@ -777,7 +817,17 @@ jobs:
                         'candidate': Path(copy_data['variant_hex']),
                         'scenario': root / 'pair-setup/user-commands.json',
                         'manifest': root / 'user-commands/copy-store/comparison.json'})
-          for experiment in ('copy-store', 'flash-order'):
+          flash_info = root / 'flash-inline/experiment.json'
+          if not flash_info.is_file():
+              raise SystemExit('Flash inline probe missing; cannot attest user terminal comparison')
+          flash_data = json.loads(flash_info.read_text())
+          if flash_data.get('status') != 'built_unverified':
+              raise SystemExit('Flash inline probe not built; cannot attest user terminal comparison')
+          specs.append({'label': 'user-commands-flash-inline', 'original': original,
+                        'candidate': Path(flash_data['variant_hex']),
+                        'scenario': root / 'pair-setup/user-commands.json',
+                        'manifest': root / 'user-commands/flash-inline/comparison.json'})
+          for experiment in ('copy-store', 'flash-inline', 'flash-order'):
               info_path = root / experiment / 'experiment.json'
               if not info_path.is_file():
                   continue
@@ -895,6 +945,29 @@ jobs:
                   variant['uart_rx_delivery_reconstructed']['complete']):
               raise SystemExit('ATmega328P copy-store regressed UART bytes or RX delivery')
           print(f'::notice title=ATmega328P copy-store (not equivalence)::'
+                f'product-RXEN0={variant["uart_rx_enable_reconstructed"]["steps_before_first_usart0_enable"]}, '
+                f'probe-RXEN0={observed["uart_rx_enable_reconstructed"]["steps_before_first_usart0_enable"]}, '
+                f'RX-decoded={observed["uart_rx_delivery_reconstructed"]["complete"]}, '
+                f'UART-match={observed["serial_matched"]}, mismatches={observed["mismatch_count"]}; '
+                'VCD/timing not waived')
+          from tools.probe_avr_flash_inline import inline_flash_read_source
+          flash = build(base / 'diagnostic/generated.cpp', candidate, candidate,
+                        base / 'flash-inline', mcu='atmega328p',
+                        transform=inline_flash_read_source,
+                        change='Only FW_NOINLINE to FW_INLINE on independent fw_lpm')
+          if flash['status'] != 'built_unverified':
+              raise SystemExit(f'ATmega328P Flash-inline probe not verified: {flash.get("reason")}')
+          manifest = compare(runner, circuit, MCU, 'atmega328p', base / 'data.hex',
+                             Path(flash['variant_hex']), base / 'scenario.json',
+                             base / 'flash-inline/compare', timeout_s=120)
+          if manifest['status'] == 'not_verified':
+              raise SystemExit(f'ATmega328P Flash inline comparison not verified: {manifest.get("error")}')
+          observed = json.loads(Path(manifest['report_path']).read_text())
+          if (observed['serial_reconstructed_hex'] != variant['serial_reconstructed_hex'] or
+                  observed['uart_rx_delivery_reconstructed']['complete'] !=
+                  variant['uart_rx_delivery_reconstructed']['complete']):
+              raise SystemExit('ATmega328P Flash inline regressed UART bytes or RX delivery')
+          print(f'::notice title=ATmega328P Flash inline (not equivalence)::'
                 f'product-RXEN0={variant["uart_rx_enable_reconstructed"]["steps_before_first_usart0_enable"]}, '
                 f'probe-RXEN0={observed["uart_rx_enable_reconstructed"]["steps_before_first_usart0_enable"]}, '
                 f'RX-decoded={observed["uart_rx_delivery_reconstructed"]["complete"]}, '
@@ -1230,6 +1303,33 @@ jobs:
                   reports[0]['uart_rx_irq_reconstructed']['entry_count'] !=
                   reports[1]['uart_rx_irq_reconstructed']['entry_count']):
               raise SystemExit('Copy/IRQ probe changed observable UART bytes or ISR count')
+          from tools.probe_avr_flash_inline import inline_flash_read_source
+          flash = build(generated / 'generated.cpp', current, current,
+                        base / 'flash-inline', transform=inline_flash_read_source,
+                        change='Only FW_NOINLINE to FW_INLINE with concurrent USART RX ISR')
+          if flash['status'] != 'built_unverified':
+              raise SystemExit(f'Flash-inline/IRQ probe not verified: {flash.get("reason")}')
+          path = base / 'flash-inline/compare'
+          manifest = compare(runner, circuit, 'mega2560-63', 'atmega2560',
+                             original, Path(flash['variant_hex']),
+                             base / 'scenario.json', path, timeout_s=120)
+          if manifest['status'] == 'not_verified':
+              raise SystemExit(f'Flash-inline/IRQ comparison not verified: {manifest.get("error")}')
+          summarize_run(runner=runner, circuit=circuit, original=original,
+                        candidate=Path(flash['variant_hex']), scenario=base / 'scenario.json',
+                        manifest=path / 'comparison.json')
+          report = json.loads(Path(manifest['report_path']).read_text())
+          if (not report['uart_rx_delivery_original']['complete'] or
+                  not report['uart_rx_delivery_reconstructed']['complete'] or
+                  report['uart_rx_irq_reconstructed']['entry_count'] == 0 or
+                  report['serial_reconstructed_hex'] != reports[0]['serial_reconstructed_hex'] or
+                  report['uart_rx_irq_reconstructed']['entry_count'] !=
+                  reports[0]['uart_rx_irq_reconstructed']['entry_count']):
+              raise SystemExit('Flash-inline/IRQ probe regressed observable RX, UART or ISR count')
+          print(f'::notice title=Flash-inline IRQ (not equivalence)::'
+                f'RX-ISR={report["uart_rx_irq_reconstructed"]["entry_count"]}, '
+                f'UART-match={report["serial_matched"]}, '
+                f'mismatches={report["mismatch_count"]}; VCD/timing not waived')
           PY
       - name: Probe Arduino HardwareSerial and String in an independent sketch
         env:
@@ -1606,6 +1706,9 @@ jobs:
             ${{ runner.temp }}/copy-store/experiment.json
             ${{ runner.temp }}/copy-store/early/**
             ${{ runner.temp }}/copy-store/late-dual/**
+            ${{ runner.temp }}/flash-inline/experiment.json
+            ${{ runner.temp }}/flash-inline/early/**
+            ${{ runner.temp }}/flash-inline/late-dual/**
             ${{ runner.temp }}/flash-order/experiment.json
             ${{ runner.temp }}/flash-order/early/**
             ${{ runner.temp }}/flash-order/late-dual/**
@@ -1616,6 +1719,8 @@ jobs:
             ${{ runner.temp }}/uno-data/fastpath/**
             ${{ runner.temp }}/uno-data/copy-store/experiment.json
             ${{ runner.temp }}/uno-data/copy-store/compare/**
+            ${{ runner.temp }}/uno-data/flash-inline/experiment.json
+            ${{ runner.temp }}/uno-data/flash-inline/compare/**
             ${{ runner.temp }}/pair-result/**
             ${{ runner.temp }}/pair-late/**
             ${{ runner.temp }}/pair-late-dual/**
@@ -1637,6 +1742,8 @@ jobs:
             ${{ runner.temp }}/ir-copy-irq/copy-store/experiment.json
             ${{ runner.temp }}/ir-copy-irq/product/**
             ${{ runner.temp }}/ir-copy-irq/copy-store/**
+            ${{ runner.temp }}/ir-copy-irq/flash-inline/experiment.json
+            ${{ runner.temp }}/ir-copy-irq/flash-inline/compare/**
             ${{ runner.temp }}/user-commands/**
             ${{ runner.temp }}/pair-setup/user-commands.json
             ${{ runner.temp }}/arduino-uart/diagnostic/diagnostic.json
