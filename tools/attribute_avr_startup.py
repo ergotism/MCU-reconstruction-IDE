@@ -53,8 +53,27 @@ def attribute_lines(ranked: list[dict], locations: list[str], generated: str) ->
         source = re.search(r"//\s+([0-9A-F]{4,6}):\s", lines[line - 1])
         if source:
             ir[source.group(1)] += item["steps"]
+    # DWARF lines inside the diagnostic guarded pair: an *association*, not
+    # proof that a conditional branch was taken. Zero mapped hits cannot rule
+    # out compiler coalescing, inlining or missing ranked-PC coverage.
+    block = {}
+    in_block = False
+    for index, line in enumerate(lines, 1):
+        if 'guarded IR copy block' in line:
+            in_block = True
+            block['guard'] = block.get('guard', 0) + cpp[index]
+        elif in_block and line == '  }':
+            in_block = False
+        elif in_block:
+            kind = ('direct_flash' if re.search(r'r\[\d+\] = pgm_read_byte', line) and 'block_z' in line else
+                    'direct_store' if 'g_data[block_x - kRamStart] = ' in line else
+                    'fallback_flash' if ' = fw_lpm(p, ' in line and '// ' in line else
+                    'fallback_store' if 'mem_write(p, r[' in line and '// ' in line else None)
+            if kind is not None:
+                block[kind] = block.get(kind, 0) + cpp[index]
     return {"ranked_pc_steps": sum(x["steps"] for x in ranked),
             "mapped_cpp_steps": sum(cpp.values()), "unmapped_steps": unknown,
+            "guarded_block_line_hits": block,
             "exact_ir_comment_steps": sum(ir.values()),
             "top_ir_addresses": ir.most_common(20),
             "top_cpp_lines": [(line, steps, lines[line - 1].strip()[:180])

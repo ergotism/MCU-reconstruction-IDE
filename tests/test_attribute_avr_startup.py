@@ -38,6 +38,23 @@ def test_ir_context_is_bounded_and_only_exact_comment_matches():
     assert contexts[2]['contexts'] == []
 
 
+def test_guarded_line_hits_are_only_bounded_dwarf_associations():
+    source = ('  { const uint32_t block_z = far_z(); // guarded IR copy block\n'
+              '    r[24] = pgm_read_byte_far(flash_0000 + block_z);\n'
+              '    g_data[block_x - kRamStart] = r[24];\n'
+              '    r[24] = fw_lpm(p, 0x0010); } // 0010: elpm\n'
+              '    mem_write(p, r[24], 0x0012); } // 0012: st X+\n'
+              '  }\n'
+              '  g_data[block_x - kRamStart] = 99;\n')
+    ranked = [{'pc_word': i, 'steps': i} for i in range(1, 8)]
+    locations = [f'/tmp/generated.cpp:{i}' for i in range(1, 8)]
+    result = attribute_lines(ranked, locations, source)
+    assert result['guarded_block_line_hits'] == {
+        'guard': 1, 'direct_flash': 2, 'direct_store': 3,
+        'fallback_flash': 4, 'fallback_store': 5}
+    assert result['mapped_cpp_steps'] == 28
+
+
 def test_debug_identity_allows_only_exact_ir_line(tmp_path):
     candidate = tmp_path / 'candidate.hex'
     candidate.write_text(':0100000000FF\n:00000001FF\n')
