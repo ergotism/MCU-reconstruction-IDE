@@ -1,4 +1,5 @@
 """Named I/O source is an independently compilable, unverified IR view."""
+import json
 from pathlib import Path
 
 import pytest
@@ -22,13 +23,46 @@ def test_names_static_io_without_rewriting_virtual_memory_or_state():
     assert 'constexpr uint8_t io_DDRB = 0x04;' in result.code
     assert '_SFR_IO8(io_DDRB) = r[24];  // 00C6' in result.code
     assert 'constexpr uint16_t mem_TCCR2A = 0xB0;' in result.code
-    assert '// Static I/O operands (not all dynamic accesses): ' in result.code
+    assert '// Static I/O sites (not an execution trace): ' in result.code
+    assert 'pointer data accesses (may reach I/O, not resolved)' in result.code
+    assert any(site['register'] == 'DDRB' and site['access'] == 'write'
+               for site in result.io_sites)
+    assert any(site['mnemonic'] == 'st' for site in result.unresolved_pointer_sites)
+    assert len(result.io_sites) == result.named_accesses
+    assert all('address' not in site for site in result.unresolved_pointer_sites)
+    assert json.loads(json.dumps(result.io_sites))[0]['pc'].startswith('0x')
     assert '_SFR_MEM8(mem_TCCR2A) = r[24];  // 00CA' in result.code
     assert 'mem_write(p, r[1], 0x0080)' in result.code  # pointer: no invented register name
     assert 'ISR(__vector_7)' in result.code
     assert 'timing NOT_VERIFIED' in result.code
     assert emitted.code != result.code and 'io_DDRB' not in emitted.code
     assert not emit_behavioral_cpp(program, CppEmitResult(result.code)).ok
+
+
+def test_bit_sites_preserve_exact_operand_and_only_use_profile_pin_hints():
+    asm = (Path(__file__).parent / 'fixtures' / 'ir_timer_table.asm').read_text()
+    # Substitute a direct bit write at the same 2-byte PC, without adding a
+    # pin- or firmware-specific special case to the transformer.
+    asm = asm.replace('out 0x04, r24  ; 0x00C6: 84 b9',
+                      'sbi 0x04, 5  ; 0x00C6: 25 9a')
+    program = build_ir_program(asm, mcu_type='atmega328p', f_cpu=16_000_000)
+    emitted = emit_cpp(program)
+    assert emitted.ok, emitted.unsupported
+    result = emit_behavioral_cpp(program, emitted)
+    assert result.ok, result.problems
+    sites = [site for site in result.io_sites if site['pc'] == '0x00C6']
+    assert len(sites) == 1
+    assert sites[0]['register'] == 'DDRB'
+    assert sites[0]['bit'] == 5 and sites[0]['bit_label'] == 'DDB5'
+    assert sites[0]['access'] == 'set-bit' and sites[0]['address_space'] == 'io'
+    assert '_SFR_IO8(io_DDRB) |= _BV(5);' in result.code
+    assert 'bit DDB5; profile hint only' in result.code
+    assert 'DDRB.DDB5 set-bit' in result.code
+    # An inconsistent bit expression must not acquire an authoritative label.
+    tampered = emitted.code.replace('_BV(5);  // 00C6:', '_BV(4);  // 00C6:')
+    assert tampered != emitted.code
+    refused = emit_behavioral_cpp(program, CppEmitResult(tampered))
+    assert not refused.ok and 'Bit operand differs from IR' in refused.problems[0]
 
 
 def test_mega_registers_depend_on_selected_mcu_not_a_blink_template():

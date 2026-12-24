@@ -3,7 +3,9 @@
 This stage does NOT infer high-level Arduino APIs, change the virtual machine,
 correct clock timing, or certify functional equivalence. It names only static
 I/O operands whose address is independently known from IR and MCU metadata;
-all dynamic/unknown accesses retain the original generated statements.
+all dynamic/unknown accesses retain the original generated statements. A
+separate IR-backed source inventory lists static sites and unresolved pointer
+sites, never inferring circuit pin wiring or execution coverage.
 It is a separate compilable candidate for automated two-HEX I/O comparison.
 """
 from __future__ import annotations
@@ -24,6 +26,8 @@ class BehavioralCppResult:
     problems: tuple[str, ...] = ()
     named_accesses: int = 0
     structured_loops: int = 0
+    io_sites: tuple[dict, ...] = ()
+    unresolved_pointer_sites: tuple[dict, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -44,6 +48,16 @@ def emit_behavioral_cpp(program: IRProgram, emitted: CppEmitResult) -> Behaviora
     hw = get_hardware_defs(program.mcu_type)
     names: dict[str, tuple[int, int]] = {}
     changes = 0
+    sites: list[dict] = []
+    owners: dict[int, list[str]] = {}
+    for function in program.functions.values():
+        for address in function.addresses:
+            owners.setdefault(address, []).append(function.name)
+    pointer_sites = tuple({'pc': f'0x{address:04X}', 'function': function.name,
+                           'mnemonic': program.records[address]['mnemonic']}
+                          for function in program.functions.values()
+                          for address in function.addresses
+                          if program.records[address]['mnemonic'] in {'ld', 'ldd', 'st', 'std'})
     lines = []
     for line in code.splitlines():
         match = _LOCATION.search(line)
@@ -69,6 +83,28 @@ def emit_behavioral_cpp(program: IRProgram, emitted: CppEmitResult) -> Behaviora
                         names[symbolic] = (address, width)
                         line = line.replace(access, access.replace(literal, symbolic), 1)
                         changes += 1
+                        pc = int(match['pc'], 16)
+                        site = {'pc': f'0x{pc:04X}', 'functions': owners.get(pc, []),
+                                'mnemonic': mnemonic, 'register': info.name,
+                                'address_space': 'io' if is_io else 'data',
+                                'address': address,
+                                'access': ('test-bit' if mnemonic in {'sbis', 'sbic'} else
+                                           'set-bit' if mnemonic == 'sbi' else
+                                           'clear-bit' if mnemonic == 'cbi' else
+                                           'read' if mnemonic in {'in', 'lds'} else 'write')}
+                        if mnemonic in {'sbis', 'sbic', 'sbi', 'cbi'} and len(ops) == 2:
+                            bit = parse_imm(ops[1])
+                            if bit is None or not 0 <= bit <= 7 or instruction.count(f'_BV({bit})') != 1:
+                                return BehavioralCppResult(None, (f'Bit operand differs from IR at {match["pc"]}',))
+                            label = hw.bit_label(info, bit)
+                            site['bit'] = bit
+                            site['bit_label'] = label.split(' (', 1)[0]
+                            # Pin labels come from an MCU/Arduino profile, not
+                            # from the user's actual circuit or netlist.
+                            if info.port_letter:
+                                site['profile_pin_hint'] = hw.pin_label(info.port_letter, bit)
+                            line += f'  // bit {site["bit_label"]}; profile hint only'
+                        sites.append(site)
                     elif '_SFR_IO8(' in instruction or '_SFR_MEM8(' in instruction:
                         return BehavioralCppResult(None, (f'Static I/O operand differs from IR at {match["pc"]}',))
         lines.append(line)
@@ -88,27 +124,24 @@ def emit_behavioral_cpp(program: IRProgram, emitted: CppEmitResult) -> Behaviora
     headers = code.splitlines()
     for function in program.functions.values():
         accesses = []
-        for address in function.addresses:
-            record = program.records[address]
-            mnemonic, ops = record['mnemonic'], record['operands']
-            if mnemonic not in _STATIC or not ops:
+        for site in sites:
+            if function.name not in site['functions']:
                 continue
-            is_io = mnemonic in {'in', 'out', 'sbi', 'cbi', 'sbis', 'sbic'}
-            index = 1 if mnemonic == 'in' else 0
-            if index >= len(ops) or (value := parse_imm(ops[index])) is None:
-                continue
-            info = hw.lookup_io(value) if is_io else hw.lookup_mem(value)
-            if info:
-                direction = ('read' if mnemonic in {'in', 'lds', 'sbis', 'sbic'} else 'write')
-                access = f'{info.name} {direction}'
-                if access not in accesses:
-                    accesses.append(access)
-        if accesses:
+            label = (f'{site["register"]}.{site["bit_label"]}' if 'bit_label' in site
+                     else site['register'])
+            access = f'{label} {site["access"]}'
+            if access not in accesses:
+                accesses.append(access)
+        unknown = sum(site['function'] == function.name for site in pointer_sites)
+        if accesses or unknown:
             header = f'// {function.name} @ 0x{function.entry:04X}'
             matches = [line for line in headers if line.startswith(header)]
             if len(matches) != 1:
                 return BehavioralCppResult(None, (f'Function header not unique: {header}',))
-            summaries[matches[0]] = '// Static I/O operands (not all dynamic accesses): ' + ', '.join(accesses)
+            summary = '// Static I/O sites (not an execution trace): ' + (', '.join(accesses) or 'none named')
+            if unknown:
+                summary += f'; {unknown} pointer data accesses (may reach I/O, not resolved)'
+            summaries[matches[0]] = summary
     code = '\n'.join(line + ('\n' + summaries[line] if line in summaries else '')
                      for line in code.splitlines()) + '\n'
     try:
@@ -119,11 +152,14 @@ def emit_behavioral_cpp(program: IRProgram, emitted: CppEmitResult) -> Behaviora
     notice = '\n'.join((
         _MARKER,
         '// This is readable *low-level* C++, not recovered user source or a new firmware model.',
-        '// Direct I/O accesses have named addresses. Eligible copy loops use do/while,',
+        '// Direct I/O sites are named; bit labels are MCU profile hints, not circuit pin proof.',
+        '// Pointer data accesses may reach I/O and are NOT resolved by this inventory.',
+        '// Eligible copy loops use do/while or preserve a precheck in while(true),',
         '// retaining each original statement and loop_sync. Other CFG, virtual state and ISR',
         '// stay unchanged. This source is NOT bit-exact and is not timing-matched.',
         '// Build a separate HEX and compare both HEX images in the same SimulIDE circuit:',
         '// use terminal inputs after observed startup, then inspect RX, UART and VCD differences.',
     ))
     return BehavioralCppResult(notice + '\n' + code, named_accesses=changes,
-                               structured_loops=structured.count)
+                               structured_loops=structured.count,
+                               io_sites=tuple(sites), unresolved_pointer_sites=pointer_sites)

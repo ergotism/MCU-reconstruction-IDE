@@ -44,6 +44,8 @@ def build(firmware: Path, ordinary_cpp: Path, output: Path, *, mcu: str, f_cpu: 
                       candidate_sha256=hashlib.sha256(target.read_bytes()).hexdigest(),
                       named_accesses=candidate.named_accesses,
                       structured_loops=candidate.structured_loops,
+                      static_io_sites=list(candidate.io_sites),
+                      unresolved_pointer_sites=list(candidate.unresolved_pointer_sites),
                       copy_loop_cfg=describe_copy_loop_candidates(ir),
                       source=str(source), firmware=str(target))
     except (OSError, ValueError, KeyError, RuntimeError) as exc:

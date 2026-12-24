@@ -995,6 +995,12 @@ jobs:
                 f'reason={str(candidate.get("reason"))[:500]}')
           if candidate['status'] != 'candidate_unverified':
               raise SystemExit(f'I/O-readable candidate NOT_VERIFIED: {candidate.get("reason")}')
+          if len(candidate['static_io_sites']) != candidate['named_accesses']:
+              raise SystemExit('Static I/O inventory and source rewrite disagree: NOT_VERIFIED')
+          print(f'::notice title=I/O source inventory (not runtime coverage)::'
+                f'static-sites={len(candidate["static_io_sites"])}, '
+                f'unresolved-pointer-sites={len(candidate["unresolved_pointer_sites"])}; '
+                f'addresses of pointer accesses are NOT inferred')
           if candidate['structured_loops'] < 1:
               raise SystemExit('No eligible whole IR copy loop on this workload: NOT_APPLICABLE')
           runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
