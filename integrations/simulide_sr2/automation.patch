@@ -555,10 +555,10 @@ index c380e1a..cdbb89b 100644
          void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..78f1ed0
+index 0000000..d9dfe35
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,542 @@
+@@ -0,0 +1,547 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -851,6 +851,7 @@ index 0000000..78f1ed0
 +    }
 +    auto* sim = Simulator::self();
 +    auto* selected = mcu->automationDataSpace();
++    quint64 observedCpuSteps = 0;
 +    QJsonArray uartTxWriteEvents;
 +    quint64 uartTxWriteCount = 0;
 +    if (hasUart) selected->setUartTxWriteObserver([&](const QString& name, uint8_t byte, uint32_t pc) {
@@ -859,7 +860,10 @@ index 0000000..78f1ed0
 +        if (uartTxWriteEvents.size() >= 256) return;
 +        const quint64 tick = sim->circTime();
 +        uartTxWriteEvents.append(QJsonObject{{"module", name}, {"byte", int(byte)},
-+            {"pc_word", int(pc)}, {"time_ps", double(tick ? tick - 1 : 0)}});
++            {"pc_word", int(pc)},
++            {"opcode_word", int(pc < selected->flashSize() ? selected->getFlashValue(pc) : 0xFFFF)},
++            {"cpu_steps_before_write", double(observedCpuSteps)},
++            {"time_ps", double(tick ? tick - 1 : 0)}});
 +    });
 +    QJsonArray uartRxEvents;
 +    quint64 uartDecoded = 0, uartRead = 0, uartOverruns = 0;
@@ -911,6 +915,7 @@ index 0000000..78f1ed0
 +    bool prevSregI = false, prevControllerEnabled = false;
 +    const quint32 stackStep = qMax(quint32(1), (ramSize - sramStart) / 8);
 +    selected->setStepObserver([&](uint32_t pcAfterInstruction){
++        ++observedCpuSteps;
 +        const uint8_t* ram = selected->getRam();
 +        const quint16 sp = quint16(ram[spl]) | (quint16(ram[sph]) << 8);
 +        if (!spSamples) firstSp = sp;

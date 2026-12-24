@@ -150,6 +150,46 @@ jobs:
           symbol_path = root / 'stack-map/candidate_symbols.json'
           symbol_map = json.loads(symbol_path.read_text()) if symbol_path.is_file() else None
           from tools.profile_avr_reconstruction import resolve_pc_symbol
+          # Put the first divergence before verbose legacy diagnostics: GitHub
+          # keeps only a bounded number of step annotations.
+          for label in ('pair-result', 'pair-late'):
+              manifest = root / label / 'comparison.json'
+              if not manifest.is_file():
+                  continue
+              summary = json.loads(manifest.read_text())
+              if not summary.get('report_path'):
+                  continue
+              comparison = json.loads(Path(summary['report_path']).read_text())
+              if 'uart_tx_write_original' not in comparison:
+                  continue
+              original = comparison['uart_tx_write_original']
+              candidate = comparison['uart_tx_write_reconstructed']
+              left = [e for e in original['events'] if e['module'].endswith('USART0')]
+              right = [e for e in candidate['events'] if e['module'].endswith('USART0')]
+              first_byte = next((i for i, (a, b) in enumerate(zip(left, right))
+                                 if a['byte'] != b['byte']), min(len(left), len(right)))
+              def nearest(event):
+                  return (resolve_pc_symbol(event['pc_word'], symbol_map['symbols'])
+                          if event and symbol_map and
+                          symbol_map['candidate_sha256'] == summary['candidate_sha256'] else None)
+              left_first = left[0] if left else None
+              right_first = right[0] if right else None
+              left_diff = left[first_byte] if first_byte < len(left) else None
+              right_diff = right[first_byte] if first_byte < len(right) else None
+              channels = comparison['scenario']['channels']
+              source = next(iter(channels))
+              target = channels[source]
+              left_edge = comparison['original']['signals'][source]['edges'][:2]
+              right_edge = comparison['reconstructed']['signals'][target]['edges'][:2]
+              print(f'::notice title={label} first observed UART boundary::'
+                    f'first-UDR-original={left_first}, first-UDR-candidate={right_first}, '
+                    f'first-candidate-nearest-symbol={nearest(right_first)}, '
+                    f'first-byte-difference-index={first_byte}, original={left_diff}, '
+                    f'candidate={right_diff}, candidate-nearest-symbol={nearest(right_diff)}, '
+                    f'first-VCD-edges-original={left_edge}, candidate={right_edge}, '
+                    f'counts=({original["count"]},{candidate["count"]}), '
+                    f'truncated=({original["truncated"]},{candidate["truncated"]}); '
+                    f'UDR write PC is not a call site or source line')
           for label in ('pair-result', 'pair-late'):
               path = root / label / 'comparison.json'
               if not path.is_file():
@@ -314,26 +354,6 @@ jobs:
                                               transition_lines.append(line.strip())
                                       print('::notice title=Exact observed SP-change instructions::'
                                             + ' | '.join(transition_lines)[:1200])
-                  if 'uart_tx_write_original' in comparison:
-                      left_tx = comparison['uart_tx_write_original']['events']
-                      right_tx = comparison['uart_tx_write_reconstructed']['events']
-                      # The raw UDR writes precede the terminal decoder and
-                      # include startup bytes excluded by capture_from_s.
-                      first_byte = next((i for i, (a, b) in enumerate(zip(left_tx, right_tx))
-                                         if a['byte'] != b['byte']), min(len(left_tx), len(right_tx)))
-                      first_site = (resolve_pc_symbol(right_tx[first_byte]['pc_word'], symbol_map['symbols'])
-                                    if first_byte < len(right_tx) and symbol_map and
-                                    symbol_map['candidate_sha256'] == report['candidate_sha256'] else None)
-                      print(f'::notice title={label} earliest UART TX register writes::'
-                            f'first-byte-difference-index={first_byte}, '
-                            f'original-event={left_tx[first_byte] if first_byte < len(left_tx) else None}, '
-                            f'candidate-event={right_tx[first_byte] if first_byte < len(right_tx) else None}, '
-                            f'candidate-nearest-symbol={first_site}, '
-                            f'original-prefix={left_tx[:3]}, candidate-prefix={right_tx[:3]}, '
-                            f'counts=({comparison["uart_tx_write_original"]["count"]}, '
-                            f'{comparison["uart_tx_write_reconstructed"]["count"]}), '
-                            f'truncated=({comparison["uart_tx_write_original"]["truncated"]}, '
-                            f'{comparison["uart_tx_write_reconstructed"]["truncated"]})')
                   if 'serial_original_text' in comparison:
                       detail += '; ref UART=' + repr(comparison['serial_original_text'][:100])
                       detail += '; candidate UART=' + repr(comparison['serial_reconstructed_text'][:100])

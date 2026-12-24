@@ -122,17 +122,25 @@ def validate_uart_tx_write_trace(reply: dict, duration_s: float, flash_words: in
             trace["truncated"] != (count > 256) or len(events) != min(256, count)):
         raise SimulIDEError("Неверный размер истории UART TX.")
     previous_time = -1
+    previous_steps = 0
     for event in events:
-        if not isinstance(event, dict) or set(event) != {"module", "byte", "pc_word", "time_ps"}:
+        if not isinstance(event, dict) or set(event) != {
+                "module", "byte", "pc_word", "opcode_word", "cpu_steps_before_write", "time_ps"}:
             raise SimulIDEError("Неверная запись UART TX.")
         when = event["time_ps"]
         if (not isinstance(event["module"], str) or not 0 < len(event["module"]) <= 128 or
                 type(event["byte"]) is not int or not 0 <= event["byte"] <= 255 or
                 type(event["pc_word"]) is not int or not 0 <= event["pc_word"] < flash_words or
+                type(event["opcode_word"]) is not int or not 0 <= event["opcode_word"] <= 65535 or
+                type(event["cpu_steps_before_write"]) not in (int, float) or
+                not math.isfinite(event["cpu_steps_before_write"]) or
+                int(event["cpu_steps_before_write"]) != event["cpu_steps_before_write"] or
+                not previous_steps <= event["cpu_steps_before_write"] < 1e12 or
                 type(when) not in (int, float) or not math.isfinite(when) or int(when) != when or
                 not 0 <= when <= math.ceil(duration_s * 1e12) or when < previous_time):
             raise SimulIDEError("Неверные данные, PC или время записи UART TX.")
         previous_time = when
+        previous_steps = event["cpu_steps_before_write"]
     return trace
 
 
