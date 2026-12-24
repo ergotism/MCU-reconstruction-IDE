@@ -17,12 +17,15 @@ on:
       - 'tools/probe_avr_memory_fastpath.py'
       - 'tools/probe_avr_copy_store.py'
       - 'tests/test_probe_avr_copy_store.py'
+      - 'integrations/simulide_sr2/terminal_scenarios.py'
+      - 'tests/test_terminal_scenarios.py'
       - 'core/analysis/ir_cpp_runtime.py'
       - 'tools/profile_avr_reconstruction.py'
       - 'tests/test_probe_avr_memory_native.py'
       - 'tests/test_probe_avr_memory_fastpath.py'
       - 'integrations/simulide_sr2/uart_irq_smoke.c'
       - 'integrations/simulide_sr2/uart_rx_irq_smoke.c'
+      - 'integrations/simulide_sr2/uart_copy_irq_smoke.c'
       - 'integrations/simulide_sr2/arduino_uart_smoke/**'
       - 'integrations/simulide_sr2/arduino_poll_smoke/**'
       - 'integrations/simulide_sr2/arduino_banner_smoke/**'
@@ -47,7 +50,7 @@ jobs:
           # IR reachability imports AnalysisDB (Pydantic), unlike the runner-only harness.
           python -m pip install intelhex 'pydantic>=2' pytest
       - name: Exhaustively compare virtual SRAM write effects on the host
-        run: python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py
+        run: python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_terminal_scenarios.py
       - name: Build isolated managed SR2
         shell: bash
         run: |
@@ -684,6 +687,55 @@ jobs:
                         f'input-at-decoder={rx["complete"]}, UART-text-match={report["serial_matched"]}, '
                         f'mismatch-count={report["mismatch_count"]}; VCD/timing not waived')
           PY
+      - name: Compare three user terminal commands on frozen, product and copy-store HEX
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from core.emulator.simulide_automation import require_uart_transcript
+          from integrations.simulide_sr2.terminal_scenarios import scheduled_commands
+          from tools.compare_simulide_pair import compare
+          root = Path(os.environ['RUNNER_TEMP'])
+          setup = root / 'pair-setup'
+          plan = scheduled_commands(json.loads((setup / 'late-dual.json').read_text()),
+                                    duration_s=1.25,
+                                    commands=[(.25, 'G6 S3\r\n'),
+                                              (.5, 'G21 S1200 P2\n'),
+                                              (.75, 'I6\n')])
+          scenario = setup / 'user-commands.json'
+          scenario.write_text(json.dumps(plan))
+          original = root / 'reference/convey15.hex'
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          copy = json.loads((root / 'copy-store/experiment.json').read_text())
+          if copy.get('status') != 'built_unverified':
+              raise SystemExit('Copy-store HEX unavailable for user commands')
+          seen = []
+          for label, candidate in (('control', root / 'candidate/candidate.hex'),
+                                   ('product', root / 'current-candidate/candidate.hex'),
+                                   ('copy-store', Path(copy['variant_hex']))):
+              manifest = compare(runner, setup / 'circuit.sim1', 'mega2560-63',
+                                 'atmega2560', original, candidate, scenario,
+                                 root / 'user-commands' / label, timeout_s=120)
+              if manifest['status'] == 'not_verified':
+                  raise SystemExit(f'User commands {label} not verified: {manifest.get("error")}')
+              report = json.loads(Path(manifest['report_path']).read_text())
+              # Expectations apply to the independent original only. A missing
+              # candidate answer is a measured mismatch, not a runner error.
+              require_uart_transcript(bytes.fromhex(report['serial_original_hex']),
+                                      ['G6: divisions=3', 'Err: axis 0-1', 'convey15 v2.4.0'])
+              seen.append(report['serial_original_hex'])
+              print(f'::notice title=User commands {label} (not equivalence)::'
+                    f'decoded-RX={report["uart_rx_delivery_reconstructed"]["complete"]}, '
+                    f'UART-bytes-match={report["serial_matched"]}, '
+                    f'VCD-and-UART-mismatches={report["mismatch_count"]}; '
+                    'VCD/byte times retained, no per-command parser PASS')
+          if len(set(seen)) != 1:
+              raise SystemExit('Reference output not repeatable across the three isolated comparisons')
+          PY
       - name: Freeze attested baseline and variant measurements
         shell: bash
         run: |
@@ -711,6 +763,20 @@ jobs:
               specs.append({'label': f'product-{label}', 'original': original,
                             'candidate': product, 'scenario': root / 'pair-setup' / scenario,
                             'manifest': root / 'mem-fastpath' / label / 'comparison.json'})
+          for label, candidate in (('control', frozen), ('product', product)):
+              specs.append({'label': f'user-commands-{label}', 'original': original,
+                            'candidate': candidate, 'scenario': root / 'pair-setup/user-commands.json',
+                            'manifest': root / 'user-commands' / label / 'comparison.json'})
+          copy_info = root / 'copy-store/experiment.json'
+          if not copy_info.is_file():
+              raise SystemExit('User terminal copy-store probe missing; cannot attest three-way run')
+          copy_data = json.loads(copy_info.read_text())
+          if copy_data.get('status') != 'built_unverified':
+              raise SystemExit('User terminal copy-store probe not built; cannot attest three-way run')
+          specs.append({'label': 'user-commands-copy-store', 'original': original,
+                        'candidate': Path(copy_data['variant_hex']),
+                        'scenario': root / 'pair-setup/user-commands.json',
+                        'manifest': root / 'user-commands/copy-store/comparison.json'})
           for experiment in ('copy-store', 'flash-order'):
               info_path = root / experiment / 'experiment.json'
               if not info_path.is_file():
@@ -1099,6 +1165,72 @@ jobs:
           print(f"::notice title=RX IRQ comparison {summary['status']}::{detail[:800]}")
           PY
           fi
+      - name: Exercise copy-store probe with concurrent UART RX interrupt
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ir-copy-irq"
+          avr-gcc -mmcu=atmega2560 -std=gnu11 -Os -DF_CPU=16000000UL \
+            integrations/simulide_sr2/uart_copy_irq_smoke.c -o "$RUNNER_TEMP/ir-copy-irq/firmware.elf"
+          avr-objcopy -O ihex -R .eeprom "$RUNNER_TEMP/ir-copy-irq/firmware.elf" "$RUNNER_TEMP/ir-copy-irq/firmware.hex"
+          python tools/profile_avr_reconstruction.py --firmware "$RUNNER_TEMP/ir-copy-irq/firmware.hex" \
+            --mcu atmega2560 --f-cpu 16000000 --output "$RUNNER_TEMP/ir-copy-irq/diagnostic"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from tools.probe_avr_copy_store import inline_postincrement_data_store
+          from tools.probe_avr_memory_fastpath import build
+          from tools.compare_simulide_pair import compare
+          from tools.summarize_simulide_baseline import summarize_run
+          root = Path(os.environ['RUNNER_TEMP'])
+          base = root / 'ir-copy-irq'
+          generated = base / 'diagnostic'
+          current = generated / 'candidate.hex'
+          if not current.is_file():
+              raise SystemExit('Copy/IRQ fixture failed to build a product candidate')
+          experiment = build(generated / 'generated.cpp', current, current,
+                             base / 'copy-store', transform=inline_postincrement_data_store,
+                             change='Guarded post-increment SRAM copy with concurrent USART RX ISR')
+          if experiment['status'] != 'built_unverified':
+              raise SystemExit(f'Copy/IRQ probe not verified: {experiment.get("reason")}')
+          plan = json.loads((root / 'ir-rx-irq/scenario.json').read_text())
+          plan['serial']['inputs'] = [{'time_s': .025, 'text': 'G6\n'}]
+          plan['serial']['required_outputs'] = []
+          (base / 'scenario.json').write_text(json.dumps(plan))
+          original = base / 'firmware.hex'
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          circuit = root / 'pair-setup/circuit.sim1'
+          reports = []
+          for label, candidate in (('product', current),
+                                   ('copy-store', Path(experiment['variant_hex']))):
+              path = base / label
+              manifest = compare(runner, circuit, 'mega2560-63', 'atmega2560',
+                                 original, candidate, base / 'scenario.json', path, timeout_s=120)
+              if manifest['status'] == 'not_verified':
+                  raise SystemExit(f'Copy/IRQ {label} not verified: {manifest.get("error")}')
+              # Full provenance, decoder, UART and VCD timestamps; never infer
+              # equivalence just because the echo bytes happen to agree.
+              summarize_run(runner=runner, circuit=circuit, original=original,
+                            candidate=candidate, scenario=base / 'scenario.json',
+                            manifest=path / 'comparison.json')
+              report = json.loads(Path(manifest['report_path']).read_text())
+              if (not report['uart_rx_delivery_original']['complete'] or
+                      not report['uart_rx_delivery_reconstructed']['complete'] or
+                      report['uart_rx_irq_original']['entry_count'] == 0 or
+                      report['uart_rx_irq_reconstructed']['entry_count'] == 0):
+                  raise SystemExit(f'Copy/IRQ {label}: RX or ISR not observed on both MCUs')
+              reports.append(report)
+              print(f'::notice title=Copy/IRQ {label} (not equivalence)::'
+                    f'RX-ISR={report["uart_rx_irq_reconstructed"]["entry_count"]}, '
+                    f'UART-match={report["serial_matched"]}, '
+                    f'mismatches={report["mismatch_count"]}; VCD/timing not waived')
+          if (reports[0]['serial_reconstructed_hex'] != reports[1]['serial_reconstructed_hex'] or
+                  reports[0]['uart_rx_irq_reconstructed']['entry_count'] !=
+                  reports[1]['uart_rx_irq_reconstructed']['entry_count']):
+              raise SystemExit('Copy/IRQ probe changed observable UART bytes or ISR count')
+          PY
       - name: Probe Arduino HardwareSerial and String in an independent sketch
         env:
           QT_QPA_PLATFORM: offscreen
@@ -1501,6 +1633,12 @@ jobs:
             ${{ runner.temp }}/ir-irq/compare/**
             ${{ runner.temp }}/ir-rx-irq/diagnostic/diagnostic.json
             ${{ runner.temp }}/ir-rx-irq/compare/**
+            ${{ runner.temp }}/ir-copy-irq/diagnostic/diagnostic.json
+            ${{ runner.temp }}/ir-copy-irq/copy-store/experiment.json
+            ${{ runner.temp }}/ir-copy-irq/product/**
+            ${{ runner.temp }}/ir-copy-irq/copy-store/**
+            ${{ runner.temp }}/user-commands/**
+            ${{ runner.temp }}/pair-setup/user-commands.json
             ${{ runner.temp }}/arduino-uart/diagnostic/diagnostic.json
             ${{ runner.temp }}/arduino-uart/compare/**
             ${{ runner.temp }}/arduino-uart/late-compare/**
