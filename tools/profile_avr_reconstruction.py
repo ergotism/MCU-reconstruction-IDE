@@ -106,7 +106,8 @@ def possible_call_cycles(program) -> list[list[str]]:
     return sorted(cycles, key=lambda component: component[0])[:20]
 
 
-def profile(firmware: Path, mcu: str, f_cpu: int, output: Path) -> dict:
+def profile(firmware: Path, mcu: str, f_cpu: int, output: Path, *,
+            legacy_memory_order: bool = False) -> dict:
     output.mkdir(parents=True, exist_ok=True)
     report = {"input_sha256": hashlib.sha256(firmware.read_bytes()).hexdigest(),
               "mcu": mcu, "f_cpu": f_cpu, "status": "started", "stages_s": {},
@@ -145,6 +146,13 @@ def profile(firmware: Path, mcu: str, f_cpu: int, output: Path) -> dict:
         if not result.ok:
             report["status"] = "blocked"
         else:
+            if legacy_memory_order:
+                # Only reproduce an earlier control HEX in diagnostics; product
+                # emit_cpp() always uses its current runtime. Fail closed when
+                # that exact reversible change is not present.
+                from tools.probe_avr_memory_fastpath import restore_legacy_source
+                result.code = restore_legacy_source(result.code)
+            report["diagnostic_runtime_order"] = "legacy_control" if legacy_memory_order else "current"
             report["cpp_characters"] = len(result.code)
             # Compare the original program's emulated SRAM region against the
             # actual static RAM of the compiled candidate. Neither includes
@@ -204,8 +212,11 @@ def main() -> int:
     parser.add_argument("--mcu", required=True)
     parser.add_argument("--f-cpu", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--legacy-memory-order", action="store_true",
+                        help="Rebuild a historical control candidate only; not product code")
     args = parser.parse_args()
-    result = profile(args.firmware, args.mcu, args.f_cpu, args.output)
+    result = profile(args.firmware, args.mcu, args.f_cpu, args.output,
+                     legacy_memory_order=args.legacy_memory_order)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 1 if result["status"] == "analysis_error" else 0
 

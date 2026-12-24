@@ -70,12 +70,13 @@ FW_NOINLINE uint8_t mem_read(uint16_t a, uint16_t at) {
 }
 
 FW_NOINLINE void mem_write(uint16_t a, uint8_t v, uint16_t at) {
-  if (a < 0x20) r[a] = v;
+  // Common SRAM writes first; the lower bound prevents unsigned I/O aliasing.
+  if (a >= kRamStart && (uint16_t)(a - kRamStart) < kDataSize) g_data[a - kRamStart] = v;
+  else if (a < 0x20) r[a] = v;
   else if (a == 0x5D) vsp_set((uint16_t)((vsp & 0xFF00) | v));
   else if (a == 0x5E) vsp_set((uint16_t)((vsp & 0x00FF) | ((uint16_t)v << 8)));
   else if (a == 0x5F) sreg_set(v);
   else if (a < kRamStart) _SFR_MEM8(a) = v;
-  else if ((uint16_t)(a - kRamStart) < kDataSize) g_data[a - kRamStart] = v;
   else if ((uint16_t)(a - kStackBase) < kStackSize) g_stack[a - kStackBase] = v;
   else trap(at);
 }

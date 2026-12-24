@@ -4,13 +4,14 @@ from unittest.mock import patch
 import pytest
 
 from core.analysis.ir_cpp_runtime import core_runtime
-from tools.probe_avr_memory_fastpath import reordered_source, build
+from tools.probe_avr_memory_fastpath import reordered_source, restore_legacy_source, build
 
 
 @pytest.mark.parametrize('far', [False, True])
 def test_reorder_only_virtual_data_branch_and_preserve_special_registers(far):
-    original = core_runtime('', far, far)
-    changed = reordered_source(original)
+    changed = core_runtime('', far, far)
+    original = restore_legacy_source(changed)
+    assert reordered_source(original) == changed
     assert changed != original
     assert changed.count('g_data[a - kRamStart] = v;') == 1
     for special in ('a == 0x5D', 'a == 0x5E', 'a == 0x5F',
@@ -46,7 +47,7 @@ def test_address_partition_same_for_all_16bit_avr_addresses(ram_start, data_size
 
 def test_baseline_must_match_frozen_candidate_before_compile(tmp_path):
     source = tmp_path / 'generated.cpp'
-    source.write_text(core_runtime('', True, True))
+    source.write_text(restore_legacy_source(core_runtime('', True, True)))
     baseline, frozen = tmp_path / 'baseline.hex', tmp_path / 'frozen.hex'
     baseline.write_text('a')
     frozen.write_text('b')

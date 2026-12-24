@@ -20,7 +20,7 @@ from core.cpp_compiler import CppCompiler
 # SREG/SP and stack branches byte-for-byte unchanged.
 FIRST = "  if (a < 0x20) r[a] = v;"
 DATA = "  else if ((uint16_t)(a - kRamStart) < kDataSize) g_data[a - kRamStart] = v;"
-FAST = ("  // Data lower bound prevents 16-bit subtraction wrapping I/O into SRAM.\n"
+FAST = ("  // Common SRAM writes first; the lower bound prevents unsigned I/O aliasing.\n"
         "  if (a >= kRamStart && (uint16_t)(a - kRamStart) < kDataSize) "
         "g_data[a - kRamStart] = v;\n"
         "  else if (a < 0x20) r[a] = v;")
@@ -38,6 +38,22 @@ def reordered_source(source: str) -> str:
     if body.count(FIRST) != 1 or body.count(DATA) != 1 or body.index(FIRST) > body.index(DATA):
         raise ValueError("Virtual memory write layout changed; no experiment built")
     changed = body.replace(FIRST, FAST, 1).replace(DATA + "\n", "", 1)
+    return source[:matches[0].start()] + changed + source[matches[0].end():]
+
+
+def restore_legacy_source(source: str) -> str:
+    """Reproduce the pinned *old* HEX for a control, never for product output."""
+    import re
+    matches = list(re.finditer(
+        r"FW_NOINLINE void mem_write\(uint16_t a, uint8_t v, uint(?:16|32)_t at\) \{.*?\n\}",
+        source, flags=re.DOTALL))
+    if len(matches) != 1:
+        raise ValueError("Expected one current generated AVR mem_write function")
+    body = matches[0].group()
+    io = "  else if (a < kRamStart) _SFR_MEM8(a) = v;"
+    if body.count(FAST) != 1 or body.count(io) != 1 or DATA in body:
+        raise ValueError("Current virtual write layout changed; pinned control cannot be rebuilt")
+    changed = body.replace(FAST, FIRST, 1).replace(io, io + "\n" + DATA, 1)
     return source[:matches[0].start()] + changed + source[matches[0].end():]
 
 

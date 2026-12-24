@@ -47,6 +47,16 @@ def _mega_program():
     return build_ir_program(MEGA_FIXTURE.read_text(encoding="utf-8"), mcu_type="atmega2560", f_cpu=16_000_000)
 
 
+def test_emitted_runtime_uses_guarded_sram_fast_path_by_default():
+    for program in (_program(), _mega_program()):
+        generated = emit_cpp(program)
+        assert generated.ok, generated.problems
+        code = generated.code
+        assert code.count('if (a >= kRamStart && (uint16_t)(a - kRamStart) < kDataSize) '
+                          'g_data[a - kRamStart] = v;') == 1
+        assert 'else if ((uint16_t)(a - kRamStart) < kDataSize) g_data[a - kRamStart] = v;' not in code
+
+
 def test_ir_program_resolves_switch_tables_and_constructors_on_mega():
     program = _mega_program()
     assert not program.problems and not program.report.unresolved_transfers

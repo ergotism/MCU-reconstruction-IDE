@@ -10,7 +10,7 @@ import subprocess
 import pytest
 
 from core.analysis.ir_cpp_runtime import core_runtime
-from tools.probe_avr_memory_fastpath import reordered_source
+from tools.probe_avr_memory_fastpath import reordered_source, restore_legacy_source
 
 
 _FUNCTION = re.compile(r'FW_NOINLINE void mem_write\(.*?\n\}', re.DOTALL)
@@ -68,8 +68,9 @@ def test_original_and_fast_path_cpp_have_identical_effects_for_all_addresses(tmp
     parts = ['#include <cstdint>\n#include <cstring>\n#include <initializer_list>\n']
     checks = []
     for index, (far, wide, start, size, stack_base, stack_size) in enumerate(cases):
-        original = core_runtime('', far, wide)
-        changed = reordered_source(original)
+        changed = core_runtime('', far, wide)
+        original = restore_legacy_source(changed)
+        assert reordered_source(original) == changed
         old, new = f'old_{index}', f'new_{index}'
         parts.append(_variant(old, original, start=start, size=size,
                               stack_base=stack_base, stack_size=stack_size))

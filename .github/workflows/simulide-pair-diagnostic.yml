@@ -15,6 +15,8 @@ on:
       - 'integrations/simulide_sr2/uart_data_smoke.c'
       - 'integrations/simulide_sr2/uno_uart_fixture.py'
       - 'tools/probe_avr_memory_fastpath.py'
+      - 'core/analysis/ir_cpp_runtime.py'
+      - 'tools/profile_avr_reconstruction.py'
       - 'tests/test_probe_avr_memory_native.py'
       - 'tests/test_probe_avr_memory_fastpath.py'
       - 'integrations/simulide_sr2/uart_irq_smoke.c'
@@ -83,8 +85,12 @@ jobs:
           set -euo pipefail
           timeout 720s python tools/profile_avr_reconstruction.py \
             --firmware "$RUNNER_TEMP/reference/convey15.hex" \
-            --mcu atmega2560 --f-cpu 16000000 \
+            --mcu atmega2560 --f-cpu 16000000 --legacy-memory-order \
             --output "$RUNNER_TEMP/stack-map" || true
+          timeout 720s python tools/profile_avr_reconstruction.py \
+            --firmware "$RUNNER_TEMP/reference/convey15.hex" \
+            --mcu atmega2560 --f-cpu 16000000 \
+            --output "$RUNNER_TEMP/current-candidate" || true
           python - <<'PY'
           import hashlib, json, os
           from pathlib import Path
@@ -93,15 +99,23 @@ jobs:
           symbols = root / 'stack-map/candidate_symbols.json'
           candidate = root / 'candidate/candidate.hex'
           if not diag.is_file() or not symbols.is_file():
-              print('::notice title=Stack map unavailable::Reconstruction did not emit an ELF symbol map.')
-          else:
-              summary = json.loads(diag.read_text())
-              image = json.loads(symbols.read_text())
-              matches = image['candidate_sha256'] == hashlib.sha256(candidate.read_bytes()).hexdigest()
-              print(f'::notice title=Stack map identity::same HEX={matches}, '
-                    f'status={summary["status"]}, symbols={summary.get("candidate_symbol_count")}, '
-                    f'candidate static SRAM end excl={summary.get("ram_static_end_exclusive")}, '
-                    f'possible indirect call cycles={summary.get("possible_call_cycles", [])[:3]}')
+              raise SystemExit('Frozen control symbol map unavailable; no replacement baseline')
+          summary = json.loads(diag.read_text())
+          image = json.loads(symbols.read_text())
+          frozen_sha = '2cec1fdf145967fcb3b0374421ab4c5fc25a90dd5ff6f297cdec1aae3c2735e6'
+          matches = (image['candidate_sha256'] == hashlib.sha256(candidate.read_bytes()).hexdigest()
+                     == frozen_sha)
+          if not matches or summary.get('diagnostic_runtime_order') != 'legacy_control':
+              raise SystemExit('Historical candidate HEX cannot be reproduced exactly')
+          current = json.loads((root / 'current-candidate/diagnostic.json').read_text())
+          if (current.get('status') != 'candidate_unverified' or
+                  current.get('diagnostic_runtime_order') != 'current' or
+                  not (root / 'current-candidate/candidate.hex').is_file()):
+              raise SystemExit('Current product generator failed to produce an independent candidate')
+          print(f'::notice title=Stack map identity::same HEX={matches}, '
+                f'status={summary["status"]}, symbols={summary.get("candidate_symbol_count")}, '
+                f'candidate static SRAM end excl={summary.get("ram_static_end_exclusive")}, '
+                f'possible indirect call cycles={summary.get("possible_call_cycles", [])[:3]}')
           PY
       - name: Compare two distinct images on a minimal UART jig
         env:
@@ -566,17 +580,21 @@ jobs:
                          root / 'stack-map/candidate.hex',
                          root / 'candidate/candidate.hex', experiment)
           if result['status'] != 'built_unverified':
-              print(f'::notice title=Memory fast-path unavailable::{result.get("reason")}')
-          else:
-              print(f'::notice title=Memory fast-path candidate (not verified)::'
-                    f'baseline={result["baseline_sha256"]}, variant={result["variant_sha256"]}')
-              for name, scenario in [('early', 'scenario.json'), ('late-dual', 'late-dual.json')]:
+              raise SystemExit(f'Production SRAM fast path unavailable: {result.get("reason")}')
+          import hashlib
+          product = root / 'current-candidate/candidate.hex'
+          product_digest = hashlib.sha256(product.read_bytes()).hexdigest()
+          if result['variant_sha256'] != product_digest:
+              raise SystemExit('Product generated HEX differs from independently built fast-path HEX')
+          print(f'::notice title=Production SRAM fast path (not verified)::'
+                f'legacy={result["baseline_sha256"]}, product={product_digest}')
+          for name, scenario in [('early', 'scenario.json'), ('late-dual', 'late-dual.json')]:
                   comparison = compare(root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide',
                                        root / 'pair-setup/circuit.sim1', 'mega2560-63', 'atmega2560',
-                                       root / 'reference/convey15.hex', Path(result['variant_hex']),
+                                       root / 'reference/convey15.hex', product,
                                        root / 'pair-setup' / scenario, experiment / name, timeout_s=120)
                   if comparison['status'] == 'not_verified':
-                      raise SystemExit(f'Experimental {name} comparison not verified: {comparison.get("error")}')
+                      raise SystemExit(f'Production {name} comparison not verified: {comparison.get("error")}')
                   report = json.loads(Path(comparison['report_path']).read_text())
                   rxen = report['uart_rx_enable_reconstructed']
                   first = next((e for e in rxen['events'] if e['module'].endswith('USART0')
@@ -649,7 +667,14 @@ jobs:
               specs.append({'label': label, 'original': original, 'candidate': frozen,
                             'scenario': root / 'pair-setup' / scenario,
                             'manifest': root / label / 'comparison.json'})
-          for experiment in ('mem-fastpath', 'flash-order'):
+          # The product HEX must have been emitted via the normal generator;
+          # mem-fastpath is an independent byte-for-byte compilation cross-check.
+          product = root / 'current-candidate/candidate.hex'
+          for label, scenario in (('early', 'scenario.json'), ('late-dual', 'late-dual.json')):
+              specs.append({'label': f'product-{label}', 'original': original,
+                            'candidate': product, 'scenario': root / 'pair-setup' / scenario,
+                            'manifest': root / 'mem-fastpath' / label / 'comparison.json'})
+          for experiment in ('flash-order',):
               info_path = root / experiment / 'experiment.json'
               if not info_path.is_file():
                   continue
@@ -704,7 +729,7 @@ jobs:
           import json, os
           from pathlib import Path
           from integrations.simulide_sr2.uno_uart_fixture import fixture, MCU, TERM
-          from tools.probe_avr_memory_fastpath import build
+          from tools.probe_avr_memory_fastpath import build, restore_legacy_source
           from tools.compare_simulide_pair import compare
           root = Path(os.environ['RUNNER_TEMP'])
           base = root / 'uno-data'
@@ -720,12 +745,13 @@ jobs:
           if not candidate.is_file():
               raise SystemExit('Independent ATmega328P IR candidate not built')
           experiment = build(base / 'diagnostic/generated.cpp', candidate, candidate,
-                             base / 'fastpath', mcu='atmega328p')
+                             base / 'fastpath', mcu='atmega328p', transform=restore_legacy_source,
+                             change='Rebuild historical virtual-memory control for independent comparison')
           if experiment['status'] != 'built_unverified':
-              raise SystemExit(f'Independent ATmega328P fast path unavailable: {experiment.get("reason")}')
+              raise SystemExit(f'Independent ATmega328P legacy control unavailable: {experiment.get("reason")}')
           runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
           results = []
-          for label, firmware in (('control', candidate), ('fastpath', Path(experiment['variant_hex']))):
+          for label, firmware in (('control', Path(experiment['variant_hex'])), ('fastpath', candidate)):
               manifest = compare(runner, circuit, MCU, 'atmega328p', base / 'data.hex',
                                  firmware, base / 'scenario.json', base / label, timeout_s=120)
               if manifest['status'] == 'not_verified':
@@ -854,7 +880,7 @@ jobs:
           python - <<'PY'
           import json, os
           from pathlib import Path
-          from tools.probe_avr_memory_fastpath import build
+          from tools.probe_avr_memory_fastpath import build, restore_legacy_source
           from tools.compare_simulide_pair import compare
           root = Path(os.environ['RUNNER_TEMP'])
           runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
@@ -866,21 +892,25 @@ jobs:
               diagnostic = base / 'diagnostic'
               variant = base / 'fastpath'
               candidate = diagnostic / 'candidate.hex'
-              experiment = build(diagnostic / 'generated.cpp', candidate, candidate, variant)
+              experiment = build(diagnostic / 'generated.cpp', candidate, candidate, variant,
+                                 transform=restore_legacy_source,
+                                 change='Rebuild historical virtual-memory control')
               if experiment['status'] != 'built_unverified':
                   if 'identical HEX' in experiment.get('reason', ''):
                       print(f'::notice title={fixture} fast-path not exercised::same HEX')
                       continue
-                  raise SystemExit(f'{fixture} fast-path build unavailable: {experiment.get("reason")}')
+                  raise SystemExit(f'{fixture} legacy control unavailable: {experiment.get("reason")}')
               exercised += 1
               probe = compare(runner, root / 'pair-setup/circuit.sim1', 'mega2560-63',
                               'atmega2560', base / original, Path(experiment['variant_hex']),
                               base / scenario, variant / 'compare', timeout_s=120)
               if probe['status'] == 'not_verified':
-                  raise SystemExit(f'{fixture} fast-path comparison not verified: {probe.get("error")}')
-              baseline = json.loads(Path(json.loads((base / 'compare/comparison.json').read_text())
-                                             ['report_path']).read_text())
-              result = json.loads(Path(probe['report_path']).read_text())
+                  raise SystemExit(f'{fixture} legacy comparison not verified: {probe.get("error")}')
+              baseline = json.loads(Path(probe['report_path']).read_text())
+              current_manifest = json.loads((base / 'compare/comparison.json').read_text())
+              if current_manifest['status'] == 'not_verified':
+                  raise SystemExit(f'{fixture} product comparison not verified')
+              result = json.loads(Path(current_manifest['report_path']).read_text())
               if (baseline['serial_reconstructed_hex'] != result['serial_reconstructed_hex'] or
                       baseline['uart_rx_delivery_reconstructed']['complete'] !=
                       result['uart_rx_delivery_reconstructed']['complete']):
