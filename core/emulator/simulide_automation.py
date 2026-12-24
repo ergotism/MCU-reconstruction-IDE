@@ -121,6 +121,32 @@ def validate_uart_tx_write_trace(reply: dict, duration_s: float, flash_words: in
             type(trace.get("truncated")) is not bool or
             trace["truncated"] != (count > 256) or len(events) != min(256, count)):
         raise SimulIDEError("Неверный размер истории UART TX.")
+    startup_steps = trace.get("steps_before_first_write")
+    hot = trace.get("pre_tx_pc_hotspots")
+    if (type(startup_steps) not in (int, float) or not math.isfinite(startup_steps) or
+            int(startup_steps) != startup_steps or not 0 <= startup_steps < 1e12 or
+            not isinstance(hot, list) or len(hot) > 16 or
+            (events and (not isinstance(events[0], dict) or
+                         events[0].get("cpu_steps_before_write") != startup_steps))):
+        raise SimulIDEError("Неверный профиль PC до первой записи UART TX.")
+    seen_pcs = set()
+    last_rank = None
+    ranked_sum = 0
+    for item in hot:
+        if not isinstance(item, dict) or set(item) != {"pc_word", "opcode_word", "steps"}:
+            raise SimulIDEError("Неверная точка профиля UART TX.")
+        pc, opcode, steps = (item[k] for k in ("pc_word", "opcode_word", "steps"))
+        if (type(pc) is not int or not 0 <= pc < flash_words or pc in seen_pcs or
+                type(opcode) is not int or not 0 <= opcode <= 65535 or
+                type(steps) not in (int, float) or not math.isfinite(steps) or
+                int(steps) != steps or not 0 < steps <= startup_steps or
+                (last_rank is not None and (-steps, pc) < last_rank)):
+            raise SimulIDEError("Неверные PC или частота до первого UART TX.")
+        ranked_sum += steps
+        seen_pcs.add(pc)
+        last_rank = (-steps, pc)
+    if ranked_sum > startup_steps or (startup_steps and not hot):
+        raise SimulIDEError("Профиль UART TX противоречит числу шагов.")
     previous_time = -1
     previous_steps = 0
     for event in events:

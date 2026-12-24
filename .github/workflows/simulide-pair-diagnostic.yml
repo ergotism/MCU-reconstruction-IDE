@@ -190,6 +190,15 @@ jobs:
                     f'counts=({original["count"]},{candidate["count"]}), '
                     f'truncated=({original["truncated"]},{candidate["truncated"]}); '
                     f'UDR write PC is not a call site or source line')
+              raw_top = candidate['pre_tx_pc_hotspots'][:6]
+              named = [(point['pc_word'], point['steps'],
+                        (nearest(point) or {}).get('name')) for point in raw_top]
+              print(f'::notice title={label} pre-TX CPU hotspots::'
+                    f'original-steps={original["steps_before_first_write"]}, '
+                    f'candidate-steps={candidate["steps_before_first_write"]}, '
+                    f'original-top={original["pre_tx_pc_hotspots"][:4]}, '
+                    f'candidate-top={raw_top}, candidate-nearest-symbols={named}; '
+                    f'bounded PC frequency, not a call stack or proof of source-level cause')
           for label in ('pair-result', 'pair-late'):
               path = root / label / 'comparison.json'
               if not path.is_file():
