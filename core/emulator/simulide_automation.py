@@ -108,6 +108,37 @@ def validate_uart_rx_trace(reply: dict, duration_s: float) -> dict:
     return trace
 
 
+def validate_uart_rx_enable_trace(reply: dict, duration_s: float, flash_words: int) -> dict:
+    """Validate RXEN changes of selected MCU, not the terminal's transmitted bytes."""
+    trace = reply.get("uart_rx_enable_trace")
+    if (type(flash_words) is not int or not 0 < flash_words <= 1_048_576 or
+            not isinstance(trace, dict) or not isinstance(trace.get("events"), list)):
+        raise SimulIDEError("Runner не подтвердил переходы RXEN выбранного AVR.")
+    events = trace["events"]
+    count = trace.get("count")
+    if (type(count) not in (int, float) or not math.isfinite(count) or int(count) != count or
+            not 0 <= count < 1e9 or len(events) > 64 or len(events) > count or
+            type(trace.get("truncated")) is not bool or
+            trace["truncated"] != (count > 64) or len(events) != min(64, count)):
+        raise SimulIDEError("Неверная история RXEN выбранного AVR.")
+    previous_time = -1
+    for event in events:
+        if not isinstance(event, dict) or set(event) != {
+                "module", "enabled", "control", "pc_word", "time_ps"}:
+            raise SimulIDEError("Неверная запись перехода RXEN.")
+        when = event["time_ps"]
+        if (not isinstance(event["module"], str) or not 0 < len(event["module"]) <= 128 or
+                type(event["enabled"]) is not bool or
+                type(event["control"]) is not int or not 0 <= event["control"] <= 255 or
+                event["enabled"] != bool(event["control"] & 0x10) or
+                type(event["pc_word"]) is not int or not 0 <= event["pc_word"] < flash_words or
+                type(when) not in (int, float) or not math.isfinite(when) or int(when) != when or
+                not 0 <= when <= math.ceil(duration_s * 1e12) or when < previous_time):
+            raise SimulIDEError("Неверные данные, PC или время изменения RXEN.")
+        previous_time = when
+    return trace
+
+
 def validate_uart_tx_write_trace(reply: dict, duration_s: float, flash_words: int) -> dict:
     """Check accepted USART data-register writes, not decoded terminal output."""
     trace = reply.get("uart_tx_write_trace")
@@ -636,6 +667,10 @@ class SimulIDEAutomation:
                     validate_uart_tx_write_trace(reply, plan["duration_s"], reply.get("flash_size_words"))
                 elif "uart_tx_write_trace" in reply:
                     raise SimulIDEError("Runner вернул TX-записи без заявленной возможности.")
+                if caps.get("uart_rx_enable_trace") is True:
+                    validate_uart_rx_enable_trace(reply, plan["duration_s"], reply.get("flash_size_words"))
+                elif "uart_rx_enable_trace" in reply:
+                    raise SimulIDEError("Runner вернул RXEN-переходы без заявленной возможности.")
                 if caps.get("serial_timestamps") is True:
                     uart_times.append(decode_uart_times(reply, len(received), plan["duration_s"],
                                                         uart["capture_from_s"]))
@@ -661,6 +696,11 @@ class SimulIDEAutomation:
                 result["uart_rx_irq_reconstructed"] = runs[1]["response"]["uart_rx_irq_trace"]
                 result["uart_rx_irq_note"] = ("USART0 RX interrupt dispatch and RETI boundaries; "
                                               "entry does not prove the ISR read a byte or stored it in SRAM.")
+            if caps.get("uart_rx_enable_trace") is True:
+                result["uart_rx_enable_original"] = runs[0]["response"]["uart_rx_enable_trace"]
+                result["uart_rx_enable_reconstructed"] = runs[1]["response"]["uart_rx_enable_trace"]
+                result["uart_rx_enable_note"] = ("Selected AVR USART receiver RXEN changes; "
+                                                 "a terminal input sent before RXEN may not be decoded.")
             if caps.get("uart_tx_write_trace") is True:
                 result["uart_tx_write_original"] = runs[0]["response"]["uart_tx_write_trace"]
                 result["uart_tx_write_reconstructed"] = runs[1]["response"]["uart_tx_write_trace"]

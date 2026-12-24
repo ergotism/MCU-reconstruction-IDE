@@ -276,10 +276,18 @@ index d7b8571..ee35201 100644
      QSettings settings( QStandardPaths::standardLocations( QStandardPaths::DataLocation).first()+"/simulide.ini",  QSettings::IniFormat, 0l );
  
 diff --git a/src/microsim/cores/avr/avrusart.cpp b/src/microsim/cores/avr/avrusart.cpp
-index d0a095e..1e69cdb 100644
+index d0a095e..518dd5b 100644
 --- a/src/microsim/cores/avr/avrusart.cpp
 +++ b/src/microsim/cores/avr/avrusart.cpp
-@@ -163,6 +163,7 @@ void AvrUsart::sendByte(  uint8_t data ) // Buffer is being written
+@@ -97,6 +97,7 @@ void AvrUsart::configureB( uint8_t newUCSRnB ) // UCSRnB changed
+         }
+         else m_receiver->getPin()->controlPin( false, false );
+         m_receiver->enable( rxEn );
++        if( m_mcu ) m_mcu->observeUartRxEnable( m_name, rxEn, newUCSRnB );
+     }
+     if( getRegBitsBool( newUCSRnB, m_UDRIE ) ) // Buffer empty Interrupt enabled?
+     {
+@@ -163,6 +164,7 @@ void AvrUsart::sendByte(  uint8_t data ) // Buffer is being written
      if( getRegBitsBool( *m_UCSRnA, m_UDRE ) )  // Buffer is empty?
      {
          m_interrupt->clearFlag();//clearRegBits( m_UDRE ); // Transmit buffer now full: Clear UDREn bit
@@ -288,10 +296,10 @@ index d0a095e..1e69cdb 100644
  }   }
  
 diff --git a/src/microsim/e_mcu.cpp b/src/microsim/e_mcu.cpp
-index e0e5ab1..2fa9a71 100644
+index e0e5ab1..73ca212 100644
 --- a/src/microsim/e_mcu.cpp
 +++ b/src/microsim/e_mcu.cpp
-@@ -21,6 +21,16 @@
+@@ -21,6 +21,21 @@
  
  eMcu* eMcu::m_pSelf = NULL;
  
@@ -305,10 +313,15 @@ index e0e5ab1..2fa9a71 100644
 +    if( m_uartTxWriteObserver ) m_uartTxWriteObserver(name, value, m_cpu->getPC());
 +}
 +
++void eMcu::observeUartRxEnable( const QString& name, bool enabled, uint8_t control )
++{
++    if( m_uartRxEnableObserver ) m_uartRxEnableObserver(name, enabled, control, m_cpu->getPC());
++}
++
  eMcu::eMcu( Mcu* comp, QString id )
      : DataSpace()
      , eIou( comp, id )
-@@ -109,7 +119,9 @@ void eMcu::stepCpu()
+@@ -109,7 +124,9 @@ void eMcu::stepCpu()
      if( !m_flashSize || m_cpu->getPC() < m_flashSize )
      {
          if( m_state == mcuRunning ) m_cpu->runStep();
@@ -319,7 +332,7 @@ index e0e5ab1..2fa9a71 100644
          m_state = mcuError;
          m_component->crash( true );
 diff --git a/src/microsim/e_mcu.h b/src/microsim/e_mcu.h
-index 923100d..be43753 100644
+index 923100d..bcbce9f 100644
 --- a/src/microsim/e_mcu.h
 +++ b/src/microsim/e_mcu.h
 @@ -6,6 +6,7 @@
@@ -330,7 +343,7 @@ index 923100d..be43753 100644
  #include "e_iou.h"
  #include "mcutimer.h"
  #include "mcuuart.h"
-@@ -60,6 +61,19 @@ class eMcu : public DataSpace, public eIou
+@@ -60,6 +61,22 @@ class eMcu : public DataSpace, public eIou
          inline int sleepMode() { return m_sleepModule->mode(); }
  
          void stepCpu();
@@ -344,13 +357,16 @@ index 923100d..be43753 100644
 +        // Accepted AVR UART data-register writes, before the shift register runs.
 +        void setUartTxWriteObserver( std::function<void(const QString&,uint8_t,uint32_t)> cb ) { m_uartTxWriteObserver = cb; }
 +        void observeUartTxWrite( const QString& name, uint8_t value );
++        // Receiver enable transitions observed on this selected AVR, not UART payload.
++        void setUartRxEnableObserver( std::function<void(const QString&,bool,uint8_t,uint32_t)> cb ) { m_uartRxEnableObserver = cb; }
++        void observeUartRxEnable( const QString& name, bool enabled, uint8_t control );
 +        void observeUartRx( const QString& name, bool decoded, uint8_t byte, bool overrun, int pending ) {
 +            if( m_uartRxObserver ) m_uartRxObserver(name, decoded, byte, overrun, pending);
 +        }
  
          void setDebugger( BaseDebugger* deb );
          void setDebugging( bool d );
-@@ -158,6 +172,10 @@ class eMcu : public DataSpace, public eIou
+@@ -158,6 +175,11 @@ class eMcu : public DataSpace, public eIou
          // Debugger:
          BaseDebugger* m_debugger;
          bool          m_debugging;
@@ -358,6 +374,7 @@ index 923100d..be43753 100644
 +        std::function<void(const QString&,bool,uint8_t,bool,int)> m_uartRxObserver;
 +        std::function<void(const QString&,bool,uint16_t,uint32_t)> m_interruptObserver;
 +        std::function<void(const QString&,uint8_t,uint32_t)> m_uartTxWriteObserver;
++        std::function<void(const QString&,bool,uint8_t,uint32_t)> m_uartRxEnableObserver;
  };
  
  #endif
@@ -555,10 +572,10 @@ index c380e1a..cdbb89b 100644
          void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..a7ff182
+index 0000000..61db1c3
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,592 @@
+@@ -0,0 +1,608 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -722,6 +739,7 @@ index 0000000..a7ff182
 +            {"simulated_time", true}, {"digital_inputs", true}, {"vcd_capture", true},
 +            {"serial_uart", true}, {"serial_timestamps", true}, {"uart_rx_trace", true},
 +            {"uart_rx_irq_trace", true}, {"uart_tx_write_trace", true},
++            {"uart_rx_enable_trace", true},
 +            {"physical_sp_samples", true}, {"flash_identity", true},
 +            {"mcus", QJsonArray{"atmega328p", "atmega2560"}}};
 +        std::printf("%s\n", QJsonDocument(caps).toJson(QJsonDocument::Compact).constData());
@@ -865,6 +883,17 @@ index 0000000..a7ff182
 +            {"pc_word", int(pc)},
 +            {"opcode_word", int(pc < selected->flashSize() ? selected->getFlashValue(pc) : 0xFFFF)},
 +            {"cpu_steps_before_write", double(observedCpuSteps)},
++            {"time_ps", double(tick ? tick - 1 : 0)}});
++    });
++    QJsonArray uartRxEnableEvents;
++    quint64 uartRxEnableCount = 0;
++    if (hasUart) selected->setUartRxEnableObserver([&](const QString& name, bool enabled,
++                                                       uint8_t control, uint32_t pc) {
++        ++uartRxEnableCount;
++        if (uartRxEnableEvents.size() >= 64) return;
++        const quint64 tick = sim->circTime();
++        uartRxEnableEvents.append(QJsonObject{{"module", name}, {"enabled", enabled},
++            {"control", int(control)}, {"pc_word", int(pc)},
 +            {"time_ps", double(tick ? tick - 1 : 0)}});
 +    });
 +    QJsonArray uartRxEvents;
@@ -1064,6 +1093,7 @@ index 0000000..a7ff182
 +    selected->setStepObserver({});
 +    selected->setUartRxObserver({});
 +    selected->setUartTxWriteObserver({});
++    selected->setUartRxEnableObserver({});
 +    selected->setInterruptObserver({});
 +    sim->stopSim();
 +    QJsonArray preTxHotspots, preTxPages, preTxRanked;
@@ -1118,6 +1148,9 @@ index 0000000..a7ff182
 +            {"first_outside_time_ps", outsideCount ? QJsonValue(double(firstOutsideAtPs)) : QJsonValue::Null},
 +            {"scope", "selected AVR SP after step; PC before, after instruction and after interrupts; bounded history, not a call stack; heap and writes not measured"}}}};
 +    if (hasUart) {
++        reply.insert("uart_rx_enable_trace", QJsonObject{{"count", double(uartRxEnableCount)},
++            {"truncated", uartRxEnableCount > 64}, {"events", uartRxEnableEvents},
++            {"scope", "Selected MCU AVR USART RXEN transition after configureB; PC at register write; no terminal input attribution"}});
 +        reply.insert("uart_tx_write_trace", QJsonObject{{"count", double(uartTxWriteCount)},
 +            {"truncated", uartTxWriteCount > 256}, {"events", uartTxWriteEvents},
 +            {"steps_before_first_write", double(preTxSteps)}, {"pre_tx_pc_hotspots", preTxHotspots},

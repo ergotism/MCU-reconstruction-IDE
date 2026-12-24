@@ -252,12 +252,16 @@ jobs:
                       events = [e for e in rx['events'] if e['module'].endswith('USART0Rx')]
                       decoded = bytes(e['byte'] for e in events if e['event'] == 'decoded')
                       reads = bytes(e['byte'] for e in events if e['event'] == 'read')
-                      stage.append(f'{side}: decoded={decoded!r}/{rx["decoded_count"]}, '
+                      rxen = comparison[f'uart_rx_enable_{side}']
+                      enables = [e for e in rxen['events']
+                                 if e['module'].endswith('USART0') and e['enabled']]
+                      first_en = enables[0] if enables else None
+                      stage.append(f'{side}: first-RXEN={first_en}, '
+                                   f'decoded={decoded!r}/{rx["decoded_count"]}, '
                                    f'CPU-reads={reads!r}/{rx["read_count"]}, '
                                    f'FIFO-overruns={rx["overrun_count"]}, '
                                    f'RX-ISR={irq["entry_count"]}/{irq["exit_count"]}, '
-                                   f'last={events[-1] if events else None}, '
-                                   f'truncated={rx["truncated"] or irq["truncated"]}')
+                                   f'truncated={rx["truncated"] or irq["truncated"] or rxen["truncated"]}')
                   print(f'::notice title=pair-result early RX stages::expected={expected!r}; '
                         + '; '.join(stage)[:1400])
               if label != 'pair-result':
