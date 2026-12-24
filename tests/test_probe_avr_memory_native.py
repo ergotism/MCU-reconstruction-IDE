@@ -16,7 +16,7 @@ from tools.probe_avr_memory_fastpath import reordered_source, restore_legacy_sou
 _FUNCTION = re.compile(r'FW_NOINLINE void mem_write\(.*?\n\}', re.DOTALL)
 
 
-def _variant(namespace, source, *, start, size, stack_base, stack_size):
+def _variant(namespace, source, *, start, size, stack_base, stack_size, fast_store=False):
     function = _FUNCTION.search(source)
     assert function
     return f'''
@@ -36,6 +36,9 @@ void trap(uint32_t at) {{ ++trap_count; trap_at = at; }}
 #define _SFR_MEM8(a) sfr[(a)]
 #define FW_NOINLINE
 {function.group()}
+void copy_st(uint16_t p, uint8_t v, uint32_t at) {{
+    {'if (p >= kRamStart && (uint16_t)(p - kRamStart) < kDataSize) g_data[p - kRamStart] = v; else ' if fast_store else ''}mem_write(p, v, at);
+}}
 #undef _SFR_MEM8
 #undef FW_NOINLINE
 }}
@@ -54,6 +57,9 @@ for (unsigned address = 0; address <= 0xffff; ++address) {{
         {old}::mem_write(uint16_t(address), uint8_t(value), 0x1234);
         {new}::mem_write(uint16_t(address), uint8_t(value), 0x1234);
         if (!({pairs} && {arrays})) return 1;
+        {old}::copy_st(uint16_t(address), uint8_t(value ^ 0x3c), 0x5678);
+        {new}::copy_st(uint16_t(address), uint8_t(value ^ 0x3c), 0x5678);
+        if (!({pairs} && {arrays})) return 2;
     }}
 }}
 '''
@@ -75,7 +81,8 @@ def test_original_and_fast_path_cpp_have_identical_effects_for_all_addresses(tmp
         parts.append(_variant(old, original, start=start, size=size,
                               stack_base=stack_base, stack_size=stack_size))
         parts.append(_variant(new, changed, start=start, size=size,
-                              stack_base=stack_base, stack_size=stack_size))
+                              stack_base=stack_base, stack_size=stack_size,
+                              fast_store=True))
         checks.append(_check_pair(old, new))
     source = tmp_path / 'probe.cpp'
     source.write_text(''.join(parts) + 'int main() {\n' + ''.join(checks) + 'return 0;\n}\n')
