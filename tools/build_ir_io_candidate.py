@@ -14,6 +14,7 @@ from core.analysis.ir_behavioral_cpp import emit_behavioral_cpp
 from core.analysis.ir_cpp_emitter import emit_cpp
 from core.analysis.ir_program import build_ir_program
 from core.analysis.ir_structured_loops import describe_copy_loop_candidates
+from core.analysis.ir_pointer_provenance import pointer_writer_sites
 from core.backends.avr_backend import AVRBackend
 from core.cpp_compiler import CppCompiler
 
@@ -39,13 +40,18 @@ def build(firmware: Path, ordinary_cpp: Path, output: Path, *, mcu: str, f_cpu: 
         compiled = CppCompiler().compile_cpp(candidate.code, target, mcu_type=mcu, f_cpu=f_cpu)
         if not compiled.get('success'):
             raise ValueError(f"Candidate did not compile: {str(compiled.get('error'))[:400]}")
+        provenance = pointer_writer_sites(ir)
+        if (len(provenance) != len(candidate.pointer_sites) or
+                {(site['pc'], site['function']) for site in provenance} !=
+                {(site['pc'], site['function']) for site in candidate.pointer_sites}):
+            raise ValueError('IR pointer inventory and CFG writer provenance disagree')
         report.update(status='candidate_unverified', source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
                       original_sha256=original,
                       candidate_sha256=hashlib.sha256(target.read_bytes()).hexdigest(),
                       named_accesses=candidate.named_accesses,
                       structured_loops=candidate.structured_loops,
                       static_io_sites=list(candidate.io_sites),
-                      unresolved_pointer_sites=list(candidate.unresolved_pointer_sites),
+                      pointer_sites=provenance,
                       copy_loop_cfg=describe_copy_loop_candidates(ir),
                       source=str(source), firmware=str(target))
     except (OSError, ValueError, KeyError, RuntimeError) as exc:

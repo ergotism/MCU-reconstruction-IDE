@@ -27,9 +27,9 @@ def test_names_static_io_without_rewriting_virtual_memory_or_state():
     assert 'pointer data accesses (may reach I/O, not resolved)' in result.code
     assert any(site['register'] == 'DDRB' and site['access'] == 'write'
                for site in result.io_sites)
-    assert any(site['mnemonic'] == 'st' for site in result.unresolved_pointer_sites)
+    assert any(site['mnemonic'] == 'st' for site in result.pointer_sites)
     assert len(result.io_sites) == result.named_accesses
-    assert all('address' not in site for site in result.unresolved_pointer_sites)
+    assert all('address' not in site for site in result.pointer_sites)
     assert json.loads(json.dumps(result.io_sites))[0]['pc'].startswith('0x')
     assert '_SFR_MEM8(mem_TCCR2A) = r[24];  // 00CA' in result.code
     assert 'mem_write(p, r[1], 0x0080)' in result.code  # pointer: no invented register name

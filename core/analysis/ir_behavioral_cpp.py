@@ -27,7 +27,7 @@ class BehavioralCppResult:
     named_accesses: int = 0
     structured_loops: int = 0
     io_sites: tuple[dict, ...] = ()
-    unresolved_pointer_sites: tuple[dict, ...] = ()
+    pointer_sites: tuple[dict, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -162,4 +162,4 @@ def emit_behavioral_cpp(program: IRProgram, emitted: CppEmitResult) -> Behaviora
     ))
     return BehavioralCppResult(notice + '\n' + code, named_accesses=changes,
                                structured_loops=structured.count,
-                               io_sites=tuple(sites), unresolved_pointer_sites=pointer_sites)
+                               io_sites=tuple(sites), pointer_sites=pointer_sites)
