@@ -119,7 +119,7 @@ def emit_behavioral_cpp(program: IRProgram, emitted: CppEmitResult) -> Behaviora
     notice = '\n'.join((
         _MARKER,
         '// This is readable *low-level* C++, not recovered user source or a new firmware model.',
-        '// Direct I/O accesses have named addresses. Eligible one-entry copy loops use do/while,',
+        '// Direct I/O accesses have named addresses. Eligible copy loops use do/while,',
         '// retaining each original statement and loop_sync. Other CFG, virtual state and ISR',
         '// stay unchanged. This source is NOT bit-exact and is not timing-matched.',
         '// Build a separate HEX and compare both HEX images in the same SimulIDE circuit:',

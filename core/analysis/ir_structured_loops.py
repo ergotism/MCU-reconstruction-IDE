@@ -2,9 +2,9 @@
 
 Only restructures control flow: emitted instruction statements, memory order,
 flags and loop_sync are kept verbatim. No time equivalence is promised. The
-loop must have one entry, one backedge and one exit, with no entry to its
-interior; otherwise it stays in original emitted form or fails closed if an
-eligible IR loop no longer matches its emitted source.
+loop must have one backedge and one exit; a single direct preheader entry at
+the comparison may skip the first copy. Other interior entries are refused.
+An eligible IR loop with mismatched emitted source fails closed.
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ class StructuredLoops:
         return len(self.addresses)
 
 
-def _eligible(program: IRProgram, function, branch: int) -> tuple[int, ...] | None:
+def _eligible(program: IRProgram, function, branch: int) -> tuple[tuple[int, ...], bool] | None:
     records = program.records
     rec = records[branch]
     start = record_target(rec)
@@ -61,17 +61,27 @@ def _eligible(program: IRProgram, function, branch: int) -> tuple[int, ...] | No
     interior = set(by_address[1:])
     if function.entry in interior:
         return None
+    compare = by_address[-3]
+    external = []
     for addr in function.addresses:
         successors = successor_addresses(addr, records, program.flash, function.indirect)
         if addr in by_address[:-1]:
             if successors != [addr + 2]:
                 return None
         elif addr == branch:
-            if set(successors) != {start, branch + 2}:
+            if len(successors) != 2 or set(successors) != {start, branch + 2}:
                 return None
-        elif any(target in interior for target in successors):
-            return None
-    return tuple(by_address)
+        else:
+            external.extend((addr, target) for target in successors if target in interior)
+    # A preheader may skip the initial copy and enter only at the comparison.
+    # This is common in compiler-generated Flash/.bss initialization. Keep its
+    # original goto into the while body; never synthesize a speculative copy.
+    precheck = bool(external)
+    if precheck and (external != [(start - 2, compare)] or
+                     records[start - 2]['mnemonic'] != 'rjmp' or
+                     record_target(records[start - 2]) != compare):
+        return None
+    return tuple(by_address), precheck
 
 
 def describe_copy_loop_candidates(program: IRProgram) -> list[dict]:
@@ -106,37 +116,57 @@ def structure_copy_loops(program: IRProgram, source: str) -> StructuredLoops:
     transformed = []
     for function in program.functions.values():
         for branch in function.addresses:
-            block = _eligible(program, function, branch)
-            if not block:
+            eligible = _eligible(program, function, branch)
+            if not eligible:
                 continue
+            block, precheck = eligible
             label = f'L_{block[0]:04X}:'
             positions = [i for i, line in enumerate(lines) if line == label]
             if len(positions) != 1:
                 raise ValueError(f'IR loop 0x{block[0]:04X}: missing or ambiguous entry label')
             start = positions[0]
-            next_label = next((i for i in range(start + 1, len(lines))
-                               if re.fullmatch(r'L_[0-9A-F]{4,6}:', lines[i])), len(lines))
-            segment = lines[start + 1:next_label]
+            # Scan through a possible comparison label, but never into the
+            # next instruction after the branch. Every line is then checked.
+            expected = list(block)
+            segment = lines[start + 1:]
             annotated = []
             for index, line in enumerate(segment):
                 match = re.search(r'// ([0-9A-F]{4,6}):\s', line)
                 if match:
                     annotated.append((index, int(match.group(1), 16)))
-            if [a for _, a in annotated[:len(block)]] != list(block):
+                    if len(annotated) == len(block):
+                        break
+            if [a for _, a in annotated] != expected:
                 raise ValueError(f'IR loop 0x{block[0]:04X}: emitted instruction order changed')
-            last = annotated[len(block) - 1][0]
+            last = annotated[-1][0]
+            segment = segment[:last + 1]
+            branch_line = segment[last]
             if (not re.fullmatch(r'  if \(!\(sr & 0x02\)\) goto L_' + f'{block[0]:04X}' +
-                                     r';  // ' + f'{branch:04X}' + r': brne .+', segment[last]) or
-                    any(line != '  loop_sync();' for index, line in enumerate(segment[:last])
-                        if index not in {i for i, _ in annotated}) or
+                                     r';  // ' + f'{branch:04X}' + r': brne .+', branch_line) or
                     segment.count('  loop_sync();') != 1 or segment[last - 1] != '  loop_sync();'):
                 raise ValueError(f'IR loop 0x{block[0]:04X}: extra CFG/flags/memory operation')
-            # Keep label for any legitimate external jump into the first
-            # instruction. Replace ONLY the final virtual-Z branch with the
-            # same condition at the end of a do/while; keep loop_sync inside.
-            lines.insert(start + 1, f'  do {{  // structured IR copy loop 0x{block[0]:04X}..0x{branch:04X}')
-            branch_line = start + 2 + last
-            lines[branch_line] = ('  } while (!(sr & 0x02));  // ' +
-                                  segment[last].split('  // ', 1)[1])
+            allowed_labels = {f'L_{block[-3]:04X}:'} if precheck else set()
+            annotated_indices = {i for i, _ in annotated}
+            if any(line != '  loop_sync();' and line not in allowed_labels
+                   for index, line in enumerate(segment[:last]) if index not in annotated_indices):
+                raise ValueError(f'IR loop 0x{block[0]:04X}: extra CFG/flags/memory operation')
+            if precheck and segment.count(f'L_{block[-3]:04X}:') != 1:
+                raise ValueError(f'IR loop 0x{block[0]:04X}: missing comparison label')
+            if precheck:
+                preheader = (f'  goto L_{block[-3]:04X};  // '
+                             f'{block[0] - 2:04X}: rjmp ')
+                if sum(line.startswith(preheader) for line in lines) != 1:
+                    raise ValueError(f'IR loop 0x{block[0]:04X}: preheader source changed')
+                # A direct goto from the original preheader may enter at the
+                # comparison label. No declarations are crossed (instruction
+                # temporaries are in their own scopes). No copy is synthesized.
+                lines.insert(start + 1, f'  while (true) {{  // structured IR copy loop with precheck 0x{block[0]:04X}..0x{branch:04X}')
+                lines[start + 2 + last:start + 3 + last] = [
+                    '  if (sr & 0x02) break;  // ' + branch_line.split('  // ', 1)[1],
+                    '  }']
+            else:
+                lines.insert(start + 1, f'  do {{  // structured IR copy loop 0x{block[0]:04X}..0x{branch:04X}')
+                lines[start + 2 + last] = ('  } while (!(sr & 0x02));  // ' +
+                                          branch_line.split('  // ', 1)[1])
             transformed.append(block[0])
     return StructuredLoops('\n'.join(lines) + '\n', tuple(transformed))

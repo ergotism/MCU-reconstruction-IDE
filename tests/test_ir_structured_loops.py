@@ -54,11 +54,18 @@ def test_generic_five_instruction_flash_copy_cfg_and_emitted_form():
     assert structure_copy_loops(ir, code).count == 0
 
 
-def test_second_entry_to_comparison_refuses_structure():
+def test_direct_preheader_to_comparison_preserves_skip_path():
     program, code = emitted()
     result = structure_copy_loops(program, code.code)
-    assert result.count == 0
-    assert 'goto L_0080;' in result.code
+    assert result.addresses == (0x0080,)
+    assert 'while (true) {  // structured IR copy loop with precheck' in result.code
+    assert 'L_0082:\n  do_cp(' in result.code
+    assert 'if (sr & 0x02) break;' in result.code
+    assert 'goto L_0082;' in result.code
+    changed = code.code.replace('  goto L_0082;  // 007E: rjmp',
+                                '  goto L_0080;  // 007E: rjmp')
+    with pytest.raises(ValueError, match='preheader source changed'):
+        structure_copy_loops(program, changed)
 
 
 def test_single_entry_preserves_statements_flags_sync_and_exit():
@@ -82,7 +89,6 @@ def test_single_entry_preserves_statements_flags_sync_and_exit():
 
 
 @pytest.mark.parametrize('old,new', [
-    (DIRECT, PREHEADER),
     ('st X+, r1  ; 0x0080: 1d 92', 'st X+, r26  ; 0x0080: ad 93'),
     ('cpc r27, r18  ; 0x0084: b2 07', 'cpc r27, r1  ; 0x0084: b1 07'),
     ('brne loc_0080  ; 0x0086: e1 f7', 'brne loc_0082  ; 0x0086: d9 f7'),

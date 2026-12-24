@@ -8,10 +8,11 @@ from tests.test_ir_structured_loops import BASE, DIRECT, PREHEADER, emitted
 from core.analysis.ir_structured_loops import structure_copy_loops
 
 
-def test_host_loop_state_and_order_with_interleaved_register_change(tmp_path):
+@pytest.mark.parametrize('precheck', [False, True])
+def test_host_loop_state_and_order_with_interleaved_register_change(tmp_path, precheck):
     if not shutil.which('g++'):
         pytest.skip('g++ unavailable')
-    program, original = emitted(BASE.replace(PREHEADER, DIRECT))
+    program, original = emitted(BASE if precheck else BASE.replace(PREHEADER, DIRECT))
     new = structure_copy_loops(program, original.code)
     assert new.count == 1
 
@@ -73,6 +74,9 @@ int main() {
 }
 '''
     cpp = '#include <initializer_list>\n' + cpp.replace('ORIGINAL', loop(original.code)).replace('CANDIDATE', loop(new.code))
+    if precheck:
+        cpp = cpp.replace('goto L_0080; // exercise the preheader\'s external entry',
+                          'if (initial == 0x100) { goto L_0080; }\n  goto L_0082; // exercise both entries')
     path, binary = tmp_path / 'loop.cpp', tmp_path / 'loop'
     path.write_text(cpp)
     subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-Werror', str(path), '-o', str(binary)], check=True)
