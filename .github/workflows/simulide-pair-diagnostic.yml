@@ -281,6 +281,25 @@ jobs:
                             f'{rxen["steps_before_first_usart0_enable"]}, '
                             f'nearest-preceding-text-symbol-buckets={grouped_rx.most_common(12)}; '
                             f'not ownership, call stack, or elapsed-time profile')
+                      # The same linked ELF produced the profiled HEX. Refuse
+                      # instruction attribution if that identity cannot be checked.
+                      import hashlib, subprocess
+                      elf = root / 'stack-map/candidate.elf'
+                      if elf.is_file() and hashlib.sha256(elf.read_bytes()).hexdigest() == symbol_map['elf_sha256']:
+                          from tools.profile_avr_reconstruction import avr_disassembly_at_pcs
+                          hot = ranked_rx[:12]
+                          listing = subprocess.run(['avr-objdump', '-d', '-C', str(elf)],
+                                                   capture_output=True, text=True, timeout=30,
+                                                   check=True).stdout
+                          instructions = avr_disassembly_at_pcs(listing, [x['pc_word'] for x in hot])
+                          if len(instructions) != len(hot):
+                              raise SystemExit('Exact pre-RXEN0 PC not found in candidate ELF disassembly')
+                          print(f'::notice title=pair-result pre-RXEN0 exact instructions::'
+                                f'{[(x["pc_word"], x["steps"], instructions[x["pc_word"]]) for x in hot]}; '
+                                f'word PC is not source IR address or execution call stack')
+                      else:
+                          print('::notice title=Pre-RXEN0 instruction attribution unavailable::'
+                                'Exact candidate ELF/HEX identity not established')
               if label != 'pair-result':
                   continue  # Avoid redundant startup profiles and annotation caps.
               rxen_profiles = {side: comparison[f'uart_rx_enable_{side}']

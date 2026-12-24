@@ -38,6 +38,23 @@ def parse_avr_text_symbols(text: str) -> list[dict]:
     return result[:10000]
 
 
+def avr_disassembly_at_pcs(listing: str, pc_words: list[int]) -> dict[int, str]:
+    """Match *exact* AVR word PCs to objdump byte addresses, never nearest lines.
+
+    Returns only requested instruction text; it does not infer C++ source lines
+    or a call stack. Caller must independently attest ELF/HEX identity.
+    """
+    requested = {pc * 2: pc for pc in pc_words if type(pc) is int and pc >= 0}
+    found: dict[int, str] = {}
+    for line in listing.splitlines():
+        match = re.match(r"^\s*([0-9a-fA-F]+):\s+(?:[0-9a-fA-F]{2}\s+)+(\S.*)$", line)
+        if match:
+            address = int(match.group(1), 16)
+            if address in requested:
+                found[requested[address]] = match.group(2).strip()[:180]
+    return found
+
+
 def resolve_pc_symbol(pc_word: int, symbols: list[dict]) -> dict | None:
     """Nearest preceding text symbol; only use with an exact candidate HEX match."""
     address = pc_word * 2
