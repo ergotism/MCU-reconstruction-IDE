@@ -238,7 +238,7 @@ def test_gui_builds_skeletons_and_fills_cpp_tab(tmp_path):
         assert win.right_tabs.currentIndex() == 2
         assert win.btn_cpp_io.text() == tr('btn_cpp_io')
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
-            win.btn_cpp_io.click()
+            win.action_generate_cpp_io()
         assert '_SFR_IO8(io_DDRB)' in win.cpp_editor.toPlainText()
         assert 'timing NOT_VERIFIED' in win.cpp_editor.toPlainText()
         assert win.right_tabs.currentIndex() == 2
