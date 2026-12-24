@@ -307,10 +307,11 @@ jobs:
                           print(f'::notice title=pair-result pre-RXEN0 exact instructions::'
                                 f'{[(x["pc_word"], x["steps"], instructions[x["pc_word"]]) for x in hot]}; '
                                 f'word PC is not source IR address or execution call stack')
+                          per_symbol = [(name, [(p['pc_word'], p['steps'], instructions[p['pc_word']])
+                                                 for p in points[:3]])
+                                        for name, points in sorted(grouped_hot.items())]
                           print(f'::notice title=pair-result pre-RXEN0 per-symbol exact PCs::'
-                                f'{[(name, [(p["pc_word"], p["steps"], instructions[p["pc_word"]]) '
-                                f'for p in points[:3]]) for name, points in sorted(grouped_hot.items())]}; '
-                                f'nearest preceding symbol is not ownership or a call stack')
+                                f'{per_symbol}; nearest preceding symbol is not ownership or a call stack')
                       else:
                           print('::notice title=Pre-RXEN0 instruction attribution unavailable::'
                                 'Exact candidate ELF/HEX identity not established')
