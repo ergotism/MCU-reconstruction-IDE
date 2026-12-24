@@ -16,6 +16,9 @@ on:
       - 'integrations/simulide_sr2/uart_flash_copy_scale.c'
       - 'tools/analyze_flash_copy_scale.py'
       - 'tests/test_analyze_flash_copy_scale.py'
+      - 'tools/probe_avr_copy_block.py'
+      - 'tests/test_probe_avr_copy_block.py'
+      - 'tests/test_probe_avr_copy_block_cpp.py'
       - 'integrations/simulide_sr2/uno_uart_fixture.py'
       - 'tools/probe_avr_memory_fastpath.py'
       - 'tools/probe_avr_copy_store.py'
@@ -61,7 +64,7 @@ jobs:
           # IR reachability imports AnalysisDB (Pydantic), unlike the runner-only harness.
           python -m pip install intelhex 'pydantic>=2' pytest
       - name: Exhaustively compare virtual SRAM write effects on the host
-        run: python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py
+        run: python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py
       - name: Build isolated managed SR2
         shell: bash
         run: |
@@ -214,6 +217,47 @@ jobs:
               raise SystemExit(f'Copy-scale feasibility NOT_VERIFIED: {result.get("reason")}')
           print(f'::notice title=Copy-scale adjacent observed differences (not cycle costs)::'
                 f'{result["adjacent_observed_differences"]}')
+          PY
+      - name: Probe guarded copy block on independent 32-byte AVR fixture
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from tools.probe_avr_copy_block import direct_copy_block_source
+          from tools.probe_avr_memory_fastpath import build
+          from tools.compare_simulide_pair import compare
+          root = Path(os.environ['RUNNER_TEMP'])
+          case = root / 'flash-scale/32'
+          product = case / 'diagnostic'
+          try:
+              direct_copy_block_source((product / 'generated.cpp').read_text())
+          except ValueError as exc:
+              # Not applicable is a measured refusal, not a successful AVR
+              # comparison or permission to optimize another instruction.
+              print(f'::notice title=Guarded block NOT_APPLICABLE::{exc}')
+          else:
+              variant = build(product / 'generated.cpp', product / 'candidate.hex',
+                              product / 'candidate.hex', case / 'guarded-block',
+                              transform=direct_copy_block_source,
+                              change='Only exact adjacent (E)LPM Z+ and ST X+ with IRQ-off SRAM/Flash guards')
+              if variant['status'] != 'built_unverified':
+                  raise SystemExit(f'Guarded block build NOT_VERIFIED: {variant.get("reason")}')
+              runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+              manifest = compare(runner, root / 'flash-scale/setup/circuit.sim1',
+                                 'mega2560-63', 'atmega2560', case / 'original.hex',
+                                 Path(variant['variant_hex']), root / 'flash-scale/scenario.json',
+                                 case / 'guarded-block/compare', timeout_s=120)
+              if manifest['status'] == 'not_verified':
+                  raise SystemExit(f'Guarded block AVR NOT_VERIFIED: {manifest.get("error")}')
+              report = json.loads(Path(manifest['report_path']).read_text())
+              print(f'::notice title=Guarded block AVR (not equivalence)::'
+                    f'RX-decoded={report["uart_rx_delivery_reconstructed"]["complete"]}, '
+                    f'UART-match={report["serial_matched"]}, '
+                    f'VCD-mismatches={report["mismatch_count"]}; no PASS')
           PY
       - name: Compare two distinct images on a minimal UART jig
         env:
