@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from core.emulator.simulide_controller import SimulIDEError, prepare_circuit
+from core.emulator.simulide_indirect_trace import validate_indirect_data_trace
 from core.emulator.simulide_inspector import inspect_circuit
 from core.emulator.simulide_vcd import compare_vcd
 from core.hex_utils import load_firmware_image
@@ -726,6 +727,10 @@ class SimulIDEAutomation:
                     validate_uart_rx_enable_trace(reply, plan["duration_s"], reply.get("flash_size_words"))
                 elif "uart_rx_enable_trace" in reply:
                     raise SimulIDEError("Runner вернул RXEN-переходы без заявленной возможности.")
+                if caps.get("indirect_data_pre_rxen_trace") is True:
+                    validate_indirect_data_trace(reply, plan["duration_s"])
+                elif "indirect_data_pre_rxen_trace" in reply:
+                    raise SimulIDEError("Runner вернул наблюдения косвенной памяти без заявленной возможности.")
                 if caps.get("serial_timestamps") is True:
                     uart_times.append(decode_uart_times(reply, len(received), plan["duration_s"],
                                                         uart["capture_from_s"]))
@@ -766,6 +771,12 @@ class SimulIDEAutomation:
                 result["uart_rx_irq_reconstructed"] = runs[1]["response"]["uart_rx_irq_trace"]
                 result["uart_rx_irq_note"] = ("USART0 RX interrupt dispatch and RETI boundaries; "
                                               "entry does not prove the ISR read a byte or stored it in SRAM.")
+            if caps.get("indirect_data_pre_rxen_trace") is True:
+                result["indirect_data_original"] = runs[0]["response"]["indirect_data_pre_rxen_trace"]
+                result["indirect_data_reconstructed"] = runs[1]["response"]["indirect_data_pre_rxen_trace"]
+                result["indirect_data_note"] = ("Selected AVR indirect X/Y/Z decoder addresses before RXEN0; "
+                                                "not direct memory accesses, pointer source provenance, "
+                                                "an execution path, or instruction-cycle timestamps.")
             if caps.get("uart_rx_enable_trace") is True:
                 result["uart_rx_enable_original"] = runs[0]["response"]["uart_rx_enable_trace"]
                 result["uart_rx_enable_reconstructed"] = runs[1]["response"]["uart_rx_enable_trace"]

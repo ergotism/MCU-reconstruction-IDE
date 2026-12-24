@@ -10,6 +10,7 @@ on:
       - '.github/workflows/simulide-pair-diagnostic.yml'
       - 'tools/compare_simulide_pair.py'
       - 'core/emulator/simulide_*.py'
+      - 'tests/test_simulide_indirect_trace.py'
       - 'integrations/simulide_sr2/automation.patch'
       - 'integrations/simulide_sr2/uart_smoke.c'
       - 'integrations/simulide_sr2/uart_data_smoke.c'
@@ -79,7 +80,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_ir_behavioral_cpp.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
+          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_simulide_indirect_trace.py tests/test_ir_behavioral_cpp.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
             tail -n 110 "$RUNNER_TEMP/host-tests.log"
             echo "::error title=Host tests failed::$(tail -n 45 "$RUNNER_TEMP/host-tests.log" | tr '\n' ' ' | cut -c1-3800)"
             exit 1
@@ -218,6 +219,17 @@ jobs:
               if manifest['status'] == 'not_verified':
                   raise SystemExit(f'Copy-scale {count}: comparison not verified: {manifest.get("error")}')
               report = json.loads(Path(manifest['report_path']).read_text())
+              if count == 32:
+                  for side in ('original', 'reconstructed'):
+                      trace = report[f'indirect_data_{side}']
+                      # Independent compiled AVR fixture, not a firmware/pin-specific optimization.
+                      sample = [e for e in trace['events']
+                                if e['access'] == 'write' and 0x200 <= e['address'] < 0x2200]
+                      if not trace['rxen0_seen'] or trace['count'] < 32 or not sample:
+                          raise SystemExit(f'Independent copy fixture {side}: indirect SRAM trace NOT_VERIFIED')
+                      print(f'::notice title=Independent AVR indirect {side} before RXEN0::'
+                            f'count={trace["count"]}, regions={trace["region_counts"]}, '
+                            f'first-SRAM-write={sample[0]}; not an execution-path or timing proof')
               require_uart_transcript(bytes.fromhex(report['serial_original_hex']),
                                       ['K', 'G5 S1000\n'])
               measured = summarize_run(runner=runner, circuit=circuit, original=original,
@@ -1071,6 +1083,14 @@ jobs:
               if label == 'post-startup':
                   candidate_measured = measured
           measured = candidate_measured
+          post_manifest = json.loads((output / 'post-startup/comparison.json').read_text())
+          observed = json.loads(Path(post_manifest['report_path']).read_text())
+          for side in ('original', 'reconstructed'):
+              trace = observed[f'indirect_data_{side}']
+              print(f'::notice title=Measured indirect AVR data {side} before RXEN0 (not timing)::'
+                    f'count={trace["count"]}, reads={trace["reads"]}, writes={trace["writes"]}, '
+                    f'regions={trace["region_counts"]}, top-PC={trace["top_pc_addresses"][:4]}, '
+                    f'events-truncated={trace["events_truncated"]}; no cycle-cost or parser claim')
           print(f'::notice title=I/O-readable C++ candidate (not equivalence)::'
                 f'named-accesses={candidate["named_accesses"]}, '
                 f'structured-loops={candidate["structured_loops"]}, '
