@@ -266,6 +266,21 @@ jobs:
                                    f'truncated={rx["truncated"] or irq["truncated"] or rxen["truncated"]}')
                   print(f'::notice title=pair-result early RX stages::expected={expected!r}; '
                         + '; '.join(stage)[:1400])
+                  if symbol_map and symbol_map['candidate_sha256'] == summary['candidate_sha256']:
+                      symbols = sorted(symbol_map['symbols'], key=lambda x: x['address_byte'])
+                      addrs = [item['address_byte'] for item in symbols]
+                      rxen = comparison['uart_rx_enable_reconstructed']
+                      ranked_rx = rxen['pre_rxen_ranked_pcs']
+                      grouped_rx = Counter()
+                      for item in ranked_rx:
+                          index = bisect_right(addrs, item['pc_word'] * 2) - 1
+                          name = symbols[index]['name'] if index >= 0 else '<no preceding symbol>'
+                          grouped_rx[name] += item['steps']
+                      print(f'::notice title=pair-result pre-RXEN0 symbol buckets::'
+                            f'coverage={sum(x["steps"] for x in ranked_rx)}/'
+                            f'{rxen["steps_before_first_usart0_enable"]}, '
+                            f'nearest-preceding-text-symbol-buckets={grouped_rx.most_common(12)}; '
+                            f'not ownership, call stack, or elapsed-time profile')
               if label != 'pair-result':
                   continue  # Avoid redundant startup profiles and annotation caps.
               rxen_profiles = {side: comparison[f'uart_rx_enable_{side}']
@@ -318,17 +333,6 @@ jobs:
                         f'coverage={sum(x["steps"] for x in ranked)}/'
                         f'{candidate["steps_before_first_write"]}, ranked-PC-count={len(ranked)}, '
                         f'nearest-preceding-text-symbol-buckets={grouped.most_common(12)}; '
-                        f'not function ownership, call stack or elapsed-time profile')
-                  rx_ranked = rxen_profiles['reconstructed']['pre_rxen_ranked_pcs']
-                  rx_groups = Counter()
-                  for item in rx_ranked:
-                      index = bisect_right(addrs, item['pc_word'] * 2) - 1
-                      name = symbols[index]['name'] if index >= 0 else '<no preceding symbol>'
-                      rx_groups[name] += item['steps']
-                  print(f'::notice title={label} pre-RXEN0 candidate symbol buckets::'
-                        f'coverage={sum(x["steps"] for x in rx_ranked)}/'
-                        f'{rxen_profiles["reconstructed"]["steps_before_first_usart0_enable"]}, '
-                        f'nearest-preceding-text-symbol-buckets={rx_groups.most_common(12)}; '
                         f'not function ownership, call stack or elapsed-time profile')
           for label in ('pair-result', 'pair-late'):
               path = root / label / 'comparison.json'
