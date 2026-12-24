@@ -20,6 +20,9 @@ on:
       - 'tests/test_probe_avr_copy_block.py'
       - 'tests/test_probe_avr_copy_block_cpp.py'
       - 'tools/probe_avr_post_startup.py'
+      - 'core/analysis/ir_behavioral_cpp.py'
+      - 'tools/build_ir_io_candidate.py'
+      - 'tests/test_ir_behavioral_cpp.py'
       - 'tests/test_probe_avr_post_startup.py'
       - 'integrations/simulide_sr2/uno_uart_fixture.py'
       - 'tools/probe_avr_memory_fastpath.py'
@@ -64,9 +67,11 @@ jobs:
             build-essential gcc-avr binutils-avr avr-libc qtbase5-dev qt5-qmake qttools5-dev-tools \
             libqt5svg5-dev libqt5serialport5-dev qtmultimedia5-dev libgl1-mesa-dev
           # IR reachability imports AnalysisDB (Pydantic), unlike the runner-only harness.
-          python -m pip install intelhex 'pydantic>=2' pytest
+          python -m pip install -r requirements.txt pytest
       - name: Exhaustively compare virtual SRAM write effects on the host
-        run: python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_attribute_avr_startup.py
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_ir_behavioral_cpp.py tests/test_ir_pipeline.py
       - name: Build isolated managed SR2
         shell: bash
         run: |
@@ -957,6 +962,60 @@ jobs:
                     f'VCD-mismatches={measured["vcd_mismatch_count"]}, '
                     f'total-mismatches={measured["mismatch_count"]}; no PASS')
           PY
+      - name: Build separately generated I/O-readable IR C++ and compare after startup
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from tools.build_ir_io_candidate import build
+          from tools.compare_simulide_pair import compare
+          from tools.summarize_simulide_baseline import summarize_run
+          root = Path(os.environ['RUNNER_TEMP'])
+          original = root / 'reference/convey15.hex'
+          output = root / 'io-readable-candidate'
+          candidate = build(original, root / 'current-candidate/generated.cpp', output,
+                            mcu='atmega2560', f_cpu=16_000_000)
+          if candidate['status'] != 'candidate_unverified':
+              raise SystemExit(f'I/O-readable candidate NOT_VERIFIED: {candidate.get("reason")}')
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          circuit = root / 'pair-setup/circuit.sim1'
+          scenario = root / 'post-startup/scenario.json'
+          firmware = Path(candidate['firmware'])
+          manifest = compare(runner, circuit, 'mega2560-63', 'atmega2560', original,
+                             firmware, scenario, output / 'post-startup', timeout_s=120)
+          if manifest['status'] == 'not_verified':
+              raise SystemExit(f'I/O-readable compare NOT_VERIFIED: {manifest.get("error")}')
+          measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                                   candidate=firmware, scenario=scenario,
+                                   manifest=output / 'post-startup/comparison.json')
+          report = json.loads(Path(manifest['report_path']).read_text())
+          commands = json.loads(scenario.read_text())['serial']['inputs']
+          first, second = [round(item['time_s'] * 1e12) for item in commands]
+          marker = b'convey15 v2.4.0'  # fixture only
+          for side in ('original', 'reconstructed'):
+              entry = measured['sides'][side]
+              data = bytes.fromhex(report[f'serial_{side}_hex'])
+              times = report[f'serial_{side}_time_ps']
+              start = data.find(marker)
+              response = data.find(marker, start + len(marker)) if start >= 0 else -1
+              g5 = data.find(b'G5: speed=1000')
+              if (not entry['input_at_decoder'] or entry['rxen0_time_ps'] >= first or
+                      start < 0 or response < 0 or g5 < 0 or
+                      times[start + len(marker) - 1] >= first or
+                      times[response] <= first or times[g5] <= second):
+                  raise SystemExit(f'I/O-readable {side}: RX or response NOT_VERIFIED')
+          print(f'::notice title=I/O-readable C++ candidate (not equivalence)::'
+                f'named-accesses={candidate["named_accesses"]}, '
+                f'compiled-HEX={candidate["candidate_sha256"][:16]}, '
+                f'product-HEX={json.loads((root / "current-candidate/diagnostic.json").read_text())["candidate_sha256"][:16]}, '
+                f'UART-match={measured["uart_text_matched"]}, '
+                f'RX-decoded={measured["sides"]["reconstructed"]["input_at_decoder"]}, '
+                f'VCD-mismatches={measured["vcd_mismatch_count"]}; no PASS')
+          PY
       - name: Attribute product and combined startup PCs only with exact debug Flash
         shell: bash
         run: |
@@ -1241,6 +1300,10 @@ jobs:
                             'candidate': candidate,
                             'scenario': root / 'post-startup/scenario.json',
                             'manifest': root / 'post-startup' / label / 'comparison.json'})
+          specs.append({'label': 'io-readable-post-startup', 'original': original,
+                        'candidate': root / 'io-readable-candidate/io_candidate.hex',
+                        'scenario': root / 'post-startup/scenario.json',
+                        'manifest': root / 'io-readable-candidate/post-startup/comparison.json'})
           for when in (25, 35, 45):
               label = f'{when:03d}ms'
               for candidate_name, candidate in (
@@ -2187,6 +2250,9 @@ jobs:
             ${{ runner.temp }}/post-startup/evidence.json
             ${{ runner.temp }}/post-startup/product/**
             ${{ runner.temp }}/post-startup/guarded-block/**
+            ${{ runner.temp }}/io-readable-candidate/diagnostic.json
+            ${{ runner.temp }}/io-readable-candidate/io_candidate.cpp
+            ${{ runner.temp }}/io-readable-candidate/post-startup/**
             ${{ runner.temp }}/flash-scale/32/guarded-block/experiment.json
             ${{ runner.temp }}/flash-scale/32/guarded-block/compare/**
             ${{ runner.temp }}/flash-inline/experiment.json
