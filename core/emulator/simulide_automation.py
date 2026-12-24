@@ -137,6 +137,37 @@ def validate_uart_rx_enable_trace(reply: dict, duration_s: float, flash_words: i
             type(trace.get("truncated")) is not bool or
             trace["truncated"] != (count > 64) or len(events) != min(64, count)):
         raise SimulIDEError("Неверная история RXEN выбранного AVR.")
+    steps = trace.get("steps_before_first_usart0_enable")
+    ranked = trace.get("pre_rxen_ranked_pcs")
+    bins = trace.get("pre_rxen_flash_bins")
+    if (steps is not None and (type(steps) not in (int, float) or
+            not math.isfinite(steps) or int(steps) != steps or not 0 <= steps < 1e12)):
+        raise SimulIDEError("Неверное число инструкций до RXEN0.")
+    if not isinstance(ranked, list) or not isinstance(bins, list) or len(ranked) > 4096 or len(bins) > 16:
+        raise SimulIDEError("Неверный профиль до RXEN0.")
+    if steps is None and (ranked or bins):
+        raise SimulIDEError("Профиль RXEN0 без перехода приёмника.")
+    for series, address_key, cap in ((ranked, "pc_word", 4096), (bins, "word_begin", 16)):
+        total = 0
+        previous_rank = None
+        seen = set()
+        for point in series:
+            if not isinstance(point, dict) or set(point) != {address_key, "steps"}:
+                raise SimulIDEError("Неверный адрес профиля RXEN0.")
+            address, frequency = point[address_key], point["steps"]
+            if (type(address) is not int or not 0 <= address < flash_words or
+                    (address_key == "word_begin" and address % 256) or address in seen or
+                    type(frequency) not in (int, float) or not math.isfinite(frequency) or
+                    int(frequency) != frequency or not 0 < frequency <= steps or
+                    (previous_rank is not None and (-frequency, address) < previous_rank)):
+                raise SimulIDEError("Неверная частота или Flash-адрес до RXEN0.")
+            total += frequency
+            previous_rank = (-frequency, address)
+            seen.add(address)
+        if (steps is not None and (total > steps or
+                (steps > 0 and not series) or
+                (len(series) < cap and total != steps))):
+            raise SimulIDEError("Профиль RXEN0 не покрывает заявленные шаги.")
     previous_time = -1
     for event in events:
         if not isinstance(event, dict) or set(event) != {
@@ -152,6 +183,11 @@ def validate_uart_rx_enable_trace(reply: dict, duration_s: float, flash_words: i
                 not 0 <= when <= math.ceil(duration_s * 1e12) or when < previous_time):
             raise SimulIDEError("Неверные данные, PC или время изменения RXEN.")
         previous_time = when
+    first_usart0 = next((event for event in events
+                         if event["module"].endswith("USART0") and event["enabled"]), None)
+    if (steps is None and first_usart0 is not None or
+            steps is not None and first_usart0 is None and not trace["truncated"]):
+        raise SimulIDEError("Переход RXEN0 и стартовый профиль противоречат друг другу.")
     return trace
 
 

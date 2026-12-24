@@ -268,6 +268,17 @@ jobs:
                         + '; '.join(stage)[:1400])
               if label != 'pair-result':
                   continue  # Avoid redundant startup profiles and annotation caps.
+              rxen_profiles = {side: comparison[f'uart_rx_enable_{side}']
+                               for side in ('original', 'reconstructed')}
+              for side, profile in rxen_profiles.items():
+                  ranked_rx = profile['pre_rxen_ranked_pcs']
+                  bins_rx = profile['pre_rxen_flash_bins']
+                  print(f'::notice title={label} {side} pre-RXEN0 profile::'
+                        f'steps={profile["steps_before_first_usart0_enable"]}, '
+                        f'ranked-coverage={sum(item["steps"] for item in ranked_rx)}, '
+                        f'PC-count={len(ranked_rx)}, '
+                        f'Flash-bin-coverage={sum(item["steps"] for item in bins_rx)}, '
+                        f'top-bins={bins_rx[:6]}; instruction counts are not elapsed time')
               raw_top = candidate['pre_tx_pc_hotspots'][:6]
               named = [(point['pc_word'], point['steps'],
                         (nearest(point) or {}).get('name')) for point in raw_top]
@@ -307,6 +318,17 @@ jobs:
                         f'coverage={sum(x["steps"] for x in ranked)}/'
                         f'{candidate["steps_before_first_write"]}, ranked-PC-count={len(ranked)}, '
                         f'nearest-preceding-text-symbol-buckets={grouped.most_common(12)}; '
+                        f'not function ownership, call stack or elapsed-time profile')
+                  rx_ranked = rxen_profiles['reconstructed']['pre_rxen_ranked_pcs']
+                  rx_groups = Counter()
+                  for item in rx_ranked:
+                      index = bisect_right(addrs, item['pc_word'] * 2) - 1
+                      name = symbols[index]['name'] if index >= 0 else '<no preceding symbol>'
+                      rx_groups[name] += item['steps']
+                  print(f'::notice title={label} pre-RXEN0 candidate symbol buckets::'
+                        f'coverage={sum(x["steps"] for x in rx_ranked)}/'
+                        f'{rxen_profiles["reconstructed"]["steps_before_first_usart0_enable"]}, '
+                        f'nearest-preceding-text-symbol-buckets={rx_groups.most_common(12)}; '
                         f'not function ownership, call stack or elapsed-time profile')
           for label in ('pair-result', 'pair-late'):
               path = root / label / 'comparison.json'

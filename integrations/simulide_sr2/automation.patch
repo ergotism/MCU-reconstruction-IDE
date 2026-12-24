@@ -572,10 +572,10 @@ index c380e1a..cdbb89b 100644
          void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..61db1c3
+index 0000000..cd88005
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,608 @@
+@@ -0,0 +1,649 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -872,6 +872,12 @@ index 0000000..61db1c3
 +    auto* sim = Simulator::self();
 +    auto* selected = mcu->automationDataSpace();
 +    quint64 observedCpuSteps = 0;
++    // Stop at the first selected USART0 RXEN transition; no command timing changes.
++    QHash<quint32,quint64> preRxenPcCounts;
++    QHash<quint32,quint64> preRxenPageCounts;
++    bool firstRxenSeen = false;
++    quint64 stepsBeforeRxen = 0;
++    quint32 previousPcWord = 0;
 +    QJsonArray uartTxWriteEvents;
 +    quint64 uartTxWriteCount = 0;
 +    if (hasUart) selected->setUartTxWriteObserver([&](const QString& name, uint8_t byte, uint32_t pc) {
@@ -890,6 +896,10 @@ index 0000000..61db1c3
 +    if (hasUart) selected->setUartRxEnableObserver([&](const QString& name, bool enabled,
 +                                                       uint8_t control, uint32_t pc) {
 +        ++uartRxEnableCount;
++        if (name.endsWith("USART0") && enabled && !firstRxenSeen) {
++            firstRxenSeen = true;
++            stepsBeforeRxen = observedCpuSteps;
++        }
 +        if (uartRxEnableEvents.size() >= 64) return;
 +        const quint64 tick = sim->circTime();
 +        uartRxEnableEvents.append(QJsonObject{{"module", name}, {"enabled", enabled},
@@ -938,7 +948,7 @@ index 0000000..61db1c3
 +    quint64 spSamples = 0, minSpAtPs = 0, outsideCount = 0, firstOutsideAtPs = 0;
 +    const quint16 sramStart = requestedMcu == "atmega2560" ? 0x200 : 0x100;
 +    quint16 firstSp = 0, lastSp = 0, minSp = 0xFFFF, firstOutsideSp = 0;
-+    quint32 firstOutsidePcWord = 0, previousPcWord = 0;
++    quint32 firstOutsidePcWord = 0;
 +    QHash<quint32,quint64> preTxPcCounts;
 +    QHash<quint32,quint64> preTxPageCounts;
 +    quint64 preTxSteps = 0;
@@ -950,6 +960,10 @@ index 0000000..61db1c3
 +    const quint32 stackStep = qMax(quint32(1), (ramSize - sramStart) / 8);
 +    selected->setStepObserver([&](uint32_t pcAfterInstruction){
 +        ++observedCpuSteps;
++        if (hasUart && !firstRxenSeen) {
++            ++preRxenPcCounts[previousPcWord];
++            ++preRxenPageCounts[previousPcWord >> 8];
++        }
 +        if (hasUart && !uartTxWriteCount) {
 +            ++preTxPcCounts[previousPcWord];
 +            ++preTxPageCounts[previousPcWord >> 8]; // 256-word / 512-byte Flash bins
@@ -1096,6 +1110,31 @@ index 0000000..61db1c3
 +    selected->setUartRxEnableObserver({});
 +    selected->setInterruptObserver({});
 +    sim->stopSim();
++    QJsonArray preRxenRanked, preRxenPages;
++    if (hasUart && firstRxenSeen) {
++        QVector<QPair<quint32,quint64>> ranked;
++        for (auto it=preRxenPcCounts.constBegin(); it!=preRxenPcCounts.constEnd(); ++it)
++            ranked.append(qMakePair(it.key(), it.value()));
++        std::sort(ranked.begin(), ranked.end(), [](const QPair<quint32,quint64>& a,
++                                                    const QPair<quint32,quint64>& b) {
++            return a.second != b.second ? a.second > b.second : a.first < b.first;
++        });
++        for (int i=0; i<ranked.size() && i<4096; ++i) {
++            if (ranked[i].first >= selected->flashSize()) return fail("Pre-RXEN PC outside loaded Flash");
++            preRxenRanked.append(QJsonObject{{"pc_word", int(ranked[i].first)},
++                {"steps", double(ranked[i].second)}});
++        }
++        QVector<QPair<quint32,quint64>> pages;
++        for (auto it=preRxenPageCounts.constBegin(); it!=preRxenPageCounts.constEnd(); ++it)
++            pages.append(qMakePair(it.key(), it.value()));
++        std::sort(pages.begin(), pages.end(), [](const QPair<quint32,quint64>& a,
++                                                  const QPair<quint32,quint64>& b) {
++            return a.second != b.second ? a.second > b.second : a.first < b.first;
++        });
++        for (int i=0; i<pages.size() && i<16; ++i)
++            preRxenPages.append(QJsonObject{{"word_begin", int(pages[i].first << 8)},
++                {"steps", double(pages[i].second)}});
++    }
 +    QJsonArray preTxHotspots, preTxPages, preTxRanked;
 +    if (hasUart) {
 +        QVector<QPair<quint32,quint64>> ranked;
@@ -1150,7 +1189,9 @@ index 0000000..61db1c3
 +    if (hasUart) {
 +        reply.insert("uart_rx_enable_trace", QJsonObject{{"count", double(uartRxEnableCount)},
 +            {"truncated", uartRxEnableCount > 64}, {"events", uartRxEnableEvents},
-+            {"scope", "Selected MCU AVR USART RXEN transition after configureB; PC at register write; no terminal input attribution"}});
++            {"steps_before_first_usart0_enable", firstRxenSeen ? QJsonValue(double(stepsBeforeRxen)) : QJsonValue::Null},
++            {"pre_rxen_ranked_pcs", preRxenRanked}, {"pre_rxen_flash_bins", preRxenPages},
++            {"scope", "Selected MCU AVR USART0 RXEN transition; prior instruction PC histogram, bounded; not a call stack or source line"}});
 +        reply.insert("uart_tx_write_trace", QJsonObject{{"count", double(uartTxWriteCount)},
 +            {"truncated", uartTxWriteCount > 256}, {"events", uartTxWriteEvents},
 +            {"steps_before_first_write", double(preTxSteps)}, {"pre_tx_pc_hotspots", preTxHotspots},
