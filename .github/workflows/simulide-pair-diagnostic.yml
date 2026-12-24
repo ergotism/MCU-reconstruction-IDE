@@ -203,6 +203,13 @@ jobs:
                     f'original-top={original["pre_tx_pc_hotspots"][:4]}, '
                     f'candidate-top={raw_top}, candidate-nearest-symbols={named}; '
                     f'bounded PC frequency, not a call stack or proof of source-level cause')
+              left_bins = original['pre_tx_flash_bins']
+              right_bins = candidate['pre_tx_flash_bins']
+              print(f'::notice title={label} pre-TX Flash bins (256 words)::'
+                    f'original={left_bins[:10]}, candidate={right_bins[:10]}, '
+                    f'coverage=({sum(x["steps"] for x in left_bins)}/{original["steps_before_first_write"]}, '
+                    f'{sum(x["steps"] for x in right_bins)}/{candidate["steps_before_first_write"]}); '
+                    f'bins are not functions or a proof of causality')
           for label in ('pair-result', 'pair-late'):
               path = root / label / 'comparison.json'
               if not path.is_file():

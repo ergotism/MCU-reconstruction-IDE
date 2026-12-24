@@ -147,6 +147,27 @@ def validate_uart_tx_write_trace(reply: dict, duration_s: float, flash_words: in
         last_rank = (-steps, pc)
     if ranked_sum > startup_steps or (startup_steps and not hot):
         raise SimulIDEError("Профиль UART TX противоречит числу шагов.")
+    bins = trace.get("pre_tx_flash_bins")
+    if not isinstance(bins, list) or len(bins) > 16 or (startup_steps and not bins):
+        raise SimulIDEError("Отсутствует профиль Flash-диапазонов до UART TX.")
+    bin_sum = 0
+    seen_bins = set()
+    previous_rank = None
+    for item in bins:
+        if not isinstance(item, dict) or set(item) != {"word_begin", "steps"}:
+            raise SimulIDEError("Неверный Flash-диапазон до UART TX.")
+        begin, steps = item["word_begin"], item["steps"]
+        if (type(begin) is not int or not 0 <= begin < flash_words or begin % 256 or
+                begin in seen_bins or type(steps) not in (int, float) or
+                not math.isfinite(steps) or int(steps) != steps or
+                not 0 < steps <= startup_steps or
+                (previous_rank is not None and (-steps, begin) < previous_rank)):
+            raise SimulIDEError("Неверный адрес или частота Flash-диапазона.")
+        bin_sum += steps
+        seen_bins.add(begin)
+        previous_rank = (-steps, begin)
+    if bin_sum > startup_steps:
+        raise SimulIDEError("Профиль Flash-диапазонов противоречит числу шагов.")
     previous_time = -1
     previous_steps = 0
     for event in events:

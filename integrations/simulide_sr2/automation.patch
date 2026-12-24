@@ -555,10 +555,10 @@ index c380e1a..cdbb89b 100644
          void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..bbb558d
+index 0000000..ab3e42f
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,573 @@
+@@ -0,0 +1,586 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -911,6 +911,7 @@ index 0000000..bbb558d
 +    quint16 firstSp = 0, lastSp = 0, minSp = 0xFFFF, firstOutsideSp = 0;
 +    quint32 firstOutsidePcWord = 0, previousPcWord = 0;
 +    QHash<quint32,quint64> preTxPcCounts;
++    QHash<quint32,quint64> preTxPageCounts;
 +    quint64 preTxSteps = 0;
 +    QJsonArray stackCheckpoints;
 +    QJsonArray recentSpChanges, firstOutsideSpChanges;
@@ -922,6 +923,7 @@ index 0000000..bbb558d
 +        ++observedCpuSteps;
 +        if (hasUart && !uartTxWriteCount) {
 +            ++preTxPcCounts[previousPcWord];
++            ++preTxPageCounts[previousPcWord >> 8]; // 256-word / 512-byte Flash bins
 +            ++preTxSteps;
 +        }
 +        const uint8_t* ram = selected->getRam();
@@ -1064,7 +1066,7 @@ index 0000000..bbb558d
 +    selected->setUartTxWriteObserver({});
 +    selected->setInterruptObserver({});
 +    sim->stopSim();
-+    QJsonArray preTxHotspots;
++    QJsonArray preTxHotspots, preTxPages;
 +    if (hasUart) {
 +        QVector<QPair<quint32,quint64>> ranked;
 +        for (auto it=preTxPcCounts.constBegin(); it!=preTxPcCounts.constEnd(); ++it)
@@ -1080,6 +1082,16 @@ index 0000000..bbb558d
 +                {"opcode_word", int(selected->getFlashValue(pc))},
 +                {"steps", double(ranked[i].second)}});
 +        }
++        QVector<QPair<quint32,quint64>> pages;
++        for (auto it=preTxPageCounts.constBegin(); it!=preTxPageCounts.constEnd(); ++it)
++            pages.append(qMakePair(it.key(), it.value()));
++        std::sort(pages.begin(), pages.end(), [](const QPair<quint32,quint64>& a,
++                                                  const QPair<quint32,quint64>& b) {
++            return a.second != b.second ? a.second > b.second : a.first < b.first;
++        });
++        for (int i=0; i<pages.size() && i<16; ++i)
++            preTxPages.append(QJsonObject{{"word_begin", int(pages[i].first << 8)},
++                {"steps", double(pages[i].second)}});
 +    }
 +    QJsonObject reply{{"protocol", protocol}, {"circuit_sha256", hashFile(circuit)},
 +        {"firmware_sha256", hashFile(firmware)}, {"mcu", req.value("mcu")},
@@ -1104,6 +1116,7 @@ index 0000000..bbb558d
 +        reply.insert("uart_tx_write_trace", QJsonObject{{"count", double(uartTxWriteCount)},
 +            {"truncated", uartTxWriteCount > 256}, {"events", uartTxWriteEvents},
 +            {"steps_before_first_write", double(preTxSteps)}, {"pre_tx_pc_hotspots", preTxHotspots},
++            {"pre_tx_flash_bins", preTxPages},
 +            {"scope", "Selected MCU AVR USART data-register writes accepted by SR2; PC during write; not terminal-decoded bytes or source line"}});
 +        reply.insert("uart_rx_irq_trace", QJsonObject{{"entry_count", double(rxIrqEntries)},
 +            {"exit_count", double(rxIrqExits)},
