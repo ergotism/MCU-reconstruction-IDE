@@ -243,6 +243,23 @@ jobs:
                     f'counts=({original["count"]},{candidate["count"]}), '
                     f'truncated=({original["truncated"]},{candidate["truncated"]}); '
                     f'UDR write PC is not a call site or source line')
+              if label == 'pair-result':
+                  expected = ''.join(e['text'] for e in comparison['scenario']['serial']['inputs']).encode('ascii')
+                  stage = []
+                  for side in ('original', 'reconstructed'):
+                      rx = comparison[f'uart_rx_{side}']
+                      irq = comparison[f'uart_rx_irq_{side}']
+                      events = [e for e in rx['events'] if e['module'].endswith('USART0Rx')]
+                      decoded = bytes(e['byte'] for e in events if e['event'] == 'decoded')
+                      reads = bytes(e['byte'] for e in events if e['event'] == 'read')
+                      stage.append(f'{side}: decoded={decoded!r}/{rx["decoded_count"]}, '
+                                   f'CPU-reads={reads!r}/{rx["read_count"]}, '
+                                   f'FIFO-overruns={rx["overrun_count"]}, '
+                                   f'RX-ISR={irq["entry_count"]}/{irq["exit_count"]}, '
+                                   f'last={events[-1] if events else None}, '
+                                   f'truncated={rx["truncated"] or irq["truncated"]}')
+                  print(f'::notice title=pair-result early RX stages::expected={expected!r}; '
+                        + '; '.join(stage)[:1400])
               if label != 'pair-result':
                   continue  # Avoid redundant startup profiles and annotation caps.
               raw_top = candidate['pre_tx_pc_hotspots'][:6]
