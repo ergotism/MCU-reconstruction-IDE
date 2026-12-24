@@ -782,6 +782,23 @@ jobs:
                                f'last-event={events[-1] if events else None}, '
                                f'truncated={rx.get("truncated")}')
               print(f'::notice title=RX stages {label} {mode}::' + '; '.join(parts)[:1400])
+              if mode == 'extended':
+                  scenario = report['scenario']['serial']
+                  sent = ''.join(event['text'] for event in scenario['inputs']).encode('ascii')
+                  for side in ('original', 'reconstructed'):
+                      rx = report[f'uart_rx_{side}']
+                      irq = report[f'uart_rx_irq_{side}']
+                      selected_events = [event for event in rx['events']
+                                         if event['module'].endswith('USART0Rx')]
+                      decoded_bytes = bytes(e['byte'] for e in selected_events if e['event'] == 'decoded')
+                      read_bytes = bytes(e['byte'] for e in selected_events if e['event'] == 'read')
+                      if (rx['truncated'] or irq['truncated'] or
+                              decoded_bytes != sent or read_bytes != sent or
+                              rx['overrun_count'] or
+                              irq['entry_count'] != len(sent) or irq['exit_count'] != len(sent) or
+                              irq['final_state']['rx_irq_pending']):
+                          raise SystemExit(f'{label} {side}: dense RX hardware/ISR regression; '
+                                           'this does not assert application/VCD equivalence')
               for side in ('original', 'reconstructed'):
                   irq = report.get(f'uart_rx_irq_{side}', {})
                   events = irq.get('events', [])
