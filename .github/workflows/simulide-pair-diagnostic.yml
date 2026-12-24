@@ -17,6 +17,8 @@ on:
       - 'tools/probe_avr_memory_fastpath.py'
       - 'tools/probe_avr_copy_store.py'
       - 'tools/probe_avr_flash_inline.py'
+      - 'tools/probe_avr_combined_startup.py'
+      - 'tests/test_probe_avr_combined_startup.py'
       - 'tests/test_probe_avr_flash_inline.py'
       - 'tests/test_probe_avr_copy_store.py'
       - 'integrations/simulide_sr2/terminal_scenarios.py'
@@ -52,7 +54,7 @@ jobs:
           # IR reachability imports AnalysisDB (Pydantic), unlike the runner-only harness.
           python -m pip install intelhex 'pydantic>=2' pytest
       - name: Exhaustively compare virtual SRAM write effects on the host
-        run: python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_terminal_scenarios.py
+        run: python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py
       - name: Build isolated managed SR2
         shell: bash
         run: |
@@ -684,6 +686,42 @@ jobs:
                     f'UART-match={report["serial_matched"]}, '
                     f'mismatches={report["mismatch_count"]}; VCD/timing not waived')
           PY
+      - name: Combine isolated copy-store and Flash-inline probes without changing product
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from tools.probe_avr_combined_startup import combined_startup_source
+          from tools.probe_avr_memory_fastpath import build
+          from tools.compare_simulide_pair import compare
+          root = Path(os.environ['RUNNER_TEMP'])
+          product = root / 'current-candidate'
+          output = root / 'combined-startup'
+          result = build(product / 'generated.cpp', product / 'candidate.hex',
+                         product / 'candidate.hex', output,
+                         transform=combined_startup_source,
+                         change='Only independent guarded postincrement ST and fw_lpm inlining')
+          if result['status'] != 'built_unverified':
+              raise SystemExit(f'Combined startup probe not verified: {result.get("reason")}')
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          for label, scenario in (('early', 'scenario.json'), ('late-dual', 'late-dual.json')):
+              manifest = compare(runner, root / 'pair-setup/circuit.sim1', 'mega2560-63',
+                                 'atmega2560', root / 'reference/convey15.hex',
+                                 Path(result['variant_hex']), root / 'pair-setup' / scenario,
+                                 output / label, timeout_s=120)
+              if manifest['status'] == 'not_verified':
+                  raise SystemExit(f'Combined startup {label} not verified: {manifest.get("error")}')
+              report = json.loads(Path(manifest['report_path']).read_text())
+              print(f'::notice title=Combined startup {label} (not equivalence)::'
+                    f'RXEN0-steps={report["uart_rx_enable_reconstructed"]["steps_before_first_usart0_enable"]}, '
+                    f'RX-decoded={report["uart_rx_delivery_reconstructed"]["complete"]}, '
+                    f'UART-match={report["serial_matched"]}, '
+                    f'mismatches={report["mismatch_count"]}; VCD/timing not waived')
+          PY
       - name: Probe disjoint Flash lookup order in a separate candidate
         env:
           QT_QPA_PLATFORM: offscreen
@@ -750,13 +788,15 @@ jobs:
           runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
           copy = json.loads((root / 'copy-store/experiment.json').read_text())
           flash = json.loads((root / 'flash-inline/experiment.json').read_text())
-          if copy.get('status') != 'built_unverified' or flash.get('status') != 'built_unverified':
-              raise SystemExit('Copy-store or Flash-inline HEX unavailable for user commands')
+          combined = json.loads((root / 'combined-startup/experiment.json').read_text())
+          if any(x.get('status') != 'built_unverified' for x in (copy, flash, combined)):
+              raise SystemExit('Isolated/combined HEX unavailable for user commands')
           seen = []
           for label, candidate in (('control', root / 'candidate/candidate.hex'),
                                    ('product', root / 'current-candidate/candidate.hex'),
                                    ('copy-store', Path(copy['variant_hex'])),
-                                   ('flash-inline', Path(flash['variant_hex']))):
+                                   ('flash-inline', Path(flash['variant_hex'])),
+                                   ('combined-startup', Path(combined['variant_hex']))):
               manifest = compare(runner, setup / 'circuit.sim1', 'mega2560-63',
                                  'atmega2560', original, candidate, scenario,
                                  root / 'user-commands' / label, timeout_s=120)
@@ -775,6 +815,58 @@ jobs:
                     'VCD/byte times retained, no per-command parser PASS')
           if len(set(seen)) != 1:
               raise SystemExit('Reference output not repeatable across the isolated comparisons')
+          PY
+      - name: Measure isolated UART input windows around startup without moving baseline
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from core.emulator.simulide_automation import require_uart_transcript
+          from integrations.simulide_sr2.terminal_scenarios import scheduled_commands
+          from tools.compare_simulide_pair import compare
+          root = Path(os.environ['RUNNER_TEMP'])
+          setup = root / 'pair-setup'
+          base = json.loads((setup / 'late.json').read_text())
+          combined = json.loads((root / 'combined-startup/experiment.json').read_text())
+          if combined.get('status') != 'built_unverified':
+              raise SystemExit('Combined HEX unavailable for scheduled RX comparison')
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          original = root / 'reference/convey15.hex'
+          seen = {}
+          for when in (.025, .035, .045):
+              label = f'{int(when * 1000):03d}ms'
+              scenario = setup / f'rx-window-{label}.json'
+              scenario.write_text(json.dumps(scheduled_commands(
+                  base, duration_s=.17, commands=[(when, 'I6\n')])))
+              for candidate_name, candidate in (
+                      ('product', root / 'current-candidate/candidate.hex'),
+                      ('combined-startup', Path(combined['variant_hex']))):
+                  manifest = compare(runner, setup / 'circuit.sim1', 'mega2560-63',
+                                     'atmega2560', original, candidate, scenario,
+                                     root / 'rx-window' / label / candidate_name, timeout_s=120)
+                  if manifest['status'] == 'not_verified':
+                      raise SystemExit(f'RX window {label}/{candidate_name} not verified: {manifest.get("error")}')
+                  report = json.loads(Path(manifest['report_path']).read_text())
+                  if not report['uart_rx_delivery_original']['complete']:
+                      raise SystemExit(f'RX window {label}: reference did not decode input')
+                  require_uart_transcript(bytes.fromhex(report['serial_original_hex']),
+                                          ['convey15 v2.4.0'])
+                  observed = report['serial_original_hex']
+                  if label in seen and observed != seen[label]:
+                      raise SystemExit(f'RX window {label}: reference TX not repeatable')
+                  seen[label] = observed
+                  rxen = report['uart_rx_enable_reconstructed']
+                  first = next((event for event in rxen['events']
+                                if event['module'].endswith('USART0') and event['enabled']), None)
+                  print(f'::notice title=RX window {label} {candidate_name} (not equivalence)::'
+                        f'RXEN0-ps={first["time_ps"] if first else None}, '
+                        f'decoded={report["uart_rx_delivery_reconstructed"]["complete"]}, '
+                        f'UART-match={report["serial_matched"]}, '
+                        f'mismatches={report["mismatch_count"]}; VCD/timing retained')
           PY
       - name: Freeze attested baseline and variant measurements
         shell: bash
@@ -827,7 +919,26 @@ jobs:
                         'candidate': Path(flash_data['variant_hex']),
                         'scenario': root / 'pair-setup/user-commands.json',
                         'manifest': root / 'user-commands/flash-inline/comparison.json'})
-          for experiment in ('copy-store', 'flash-inline', 'flash-order'):
+          combined_info = root / 'combined-startup/experiment.json'
+          if not combined_info.is_file():
+              raise SystemExit('Combined startup probe missing; cannot attest user commands')
+          combined_data = json.loads(combined_info.read_text())
+          if combined_data.get('status') != 'built_unverified':
+              raise SystemExit('Combined startup probe not built; cannot attest user commands')
+          specs.append({'label': 'user-commands-combined-startup', 'original': original,
+                        'candidate': Path(combined_data['variant_hex']),
+                        'scenario': root / 'pair-setup/user-commands.json',
+                        'manifest': root / 'user-commands/combined-startup/comparison.json'})
+          for when in (25, 35, 45):
+              label = f'{when:03d}ms'
+              for candidate_name, candidate in (
+                      ('product', product),
+                      ('combined-startup', Path(combined_data['variant_hex']))):
+                  specs.append({'label': f'rx-window-{label}-{candidate_name}',
+                                'original': original, 'candidate': candidate,
+                                'scenario': root / 'pair-setup' / f'rx-window-{label}.json',
+                                'manifest': root / 'rx-window' / label / candidate_name / 'comparison.json'})
+          for experiment in ('copy-store', 'flash-inline', 'combined-startup', 'flash-order'):
               info_path = root / experiment / 'experiment.json'
               if not info_path.is_file():
                   continue
@@ -968,6 +1079,29 @@ jobs:
                   variant['uart_rx_delivery_reconstructed']['complete']):
               raise SystemExit('ATmega328P Flash inline regressed UART bytes or RX delivery')
           print(f'::notice title=ATmega328P Flash inline (not equivalence)::'
+                f'product-RXEN0={variant["uart_rx_enable_reconstructed"]["steps_before_first_usart0_enable"]}, '
+                f'probe-RXEN0={observed["uart_rx_enable_reconstructed"]["steps_before_first_usart0_enable"]}, '
+                f'RX-decoded={observed["uart_rx_delivery_reconstructed"]["complete"]}, '
+                f'UART-match={observed["serial_matched"]}, mismatches={observed["mismatch_count"]}; '
+                'VCD/timing not waived')
+          from tools.probe_avr_combined_startup import combined_startup_source
+          combined = build(base / 'diagnostic/generated.cpp', candidate, candidate,
+                           base / 'combined-startup', mcu='atmega328p',
+                           transform=combined_startup_source,
+                           change='Independent composition of guarded ST and inlined fw_lpm')
+          if combined['status'] != 'built_unverified':
+              raise SystemExit(f'ATmega328P combined startup unavailable: {combined.get("reason")}')
+          manifest = compare(runner, circuit, MCU, 'atmega328p', base / 'data.hex',
+                             Path(combined['variant_hex']), base / 'scenario.json',
+                             base / 'combined-startup/compare', timeout_s=120)
+          if manifest['status'] == 'not_verified':
+              raise SystemExit(f'ATmega328P combined startup not verified: {manifest.get("error")}')
+          observed = json.loads(Path(manifest['report_path']).read_text())
+          if (observed['serial_reconstructed_hex'] != variant['serial_reconstructed_hex'] or
+                  observed['uart_rx_delivery_reconstructed']['complete'] !=
+                  variant['uart_rx_delivery_reconstructed']['complete']):
+              raise SystemExit('ATmega328P combined startup regressed UART bytes or RX delivery')
+          print(f'::notice title=ATmega328P combined startup (not equivalence)::'
                 f'product-RXEN0={variant["uart_rx_enable_reconstructed"]["steps_before_first_usart0_enable"]}, '
                 f'probe-RXEN0={observed["uart_rx_enable_reconstructed"]["steps_before_first_usart0_enable"]}, '
                 f'RX-decoded={observed["uart_rx_delivery_reconstructed"]["complete"]}, '
@@ -1327,6 +1461,33 @@ jobs:
                   reports[0]['uart_rx_irq_reconstructed']['entry_count']):
               raise SystemExit('Flash-inline/IRQ probe regressed observable RX, UART or ISR count')
           print(f'::notice title=Flash-inline IRQ (not equivalence)::'
+                f'RX-ISR={report["uart_rx_irq_reconstructed"]["entry_count"]}, '
+                f'UART-match={report["serial_matched"]}, '
+                f'mismatches={report["mismatch_count"]}; VCD/timing not waived')
+          from tools.probe_avr_combined_startup import combined_startup_source
+          combined = build(generated / 'generated.cpp', current, current,
+                           base / 'combined-startup', transform=combined_startup_source,
+                           change='Guarded ST plus inlined fw_lpm with concurrent USART RX ISR')
+          if combined['status'] != 'built_unverified':
+              raise SystemExit(f'Combined/IRQ probe not verified: {combined.get("reason")}')
+          path = base / 'combined-startup/compare'
+          manifest = compare(runner, circuit, 'mega2560-63', 'atmega2560',
+                             original, Path(combined['variant_hex']),
+                             base / 'scenario.json', path, timeout_s=120)
+          if manifest['status'] == 'not_verified':
+              raise SystemExit(f'Combined/IRQ comparison not verified: {manifest.get("error")}')
+          summarize_run(runner=runner, circuit=circuit, original=original,
+                        candidate=Path(combined['variant_hex']), scenario=base / 'scenario.json',
+                        manifest=path / 'comparison.json')
+          report = json.loads(Path(manifest['report_path']).read_text())
+          if (not report['uart_rx_delivery_original']['complete'] or
+                  not report['uart_rx_delivery_reconstructed']['complete'] or
+                  report['uart_rx_irq_reconstructed']['entry_count'] == 0 or
+                  report['serial_reconstructed_hex'] != reports[0]['serial_reconstructed_hex'] or
+                  report['uart_rx_irq_reconstructed']['entry_count'] !=
+                  reports[0]['uart_rx_irq_reconstructed']['entry_count']):
+              raise SystemExit('Combined/IRQ probe regressed observable RX, UART or ISR count')
+          print(f'::notice title=Combined startup IRQ (not equivalence)::'
                 f'RX-ISR={report["uart_rx_irq_reconstructed"]["entry_count"]}, '
                 f'UART-match={report["serial_matched"]}, '
                 f'mismatches={report["mismatch_count"]}; VCD/timing not waived')
@@ -1709,6 +1870,11 @@ jobs:
             ${{ runner.temp }}/flash-inline/experiment.json
             ${{ runner.temp }}/flash-inline/early/**
             ${{ runner.temp }}/flash-inline/late-dual/**
+            ${{ runner.temp }}/combined-startup/experiment.json
+            ${{ runner.temp }}/combined-startup/early/**
+            ${{ runner.temp }}/combined-startup/late-dual/**
+            ${{ runner.temp }}/rx-window/**
+            ${{ runner.temp }}/pair-setup/rx-window-*.json
             ${{ runner.temp }}/flash-order/experiment.json
             ${{ runner.temp }}/flash-order/early/**
             ${{ runner.temp }}/flash-order/late-dual/**
@@ -1721,6 +1887,8 @@ jobs:
             ${{ runner.temp }}/uno-data/copy-store/compare/**
             ${{ runner.temp }}/uno-data/flash-inline/experiment.json
             ${{ runner.temp }}/uno-data/flash-inline/compare/**
+            ${{ runner.temp }}/uno-data/combined-startup/experiment.json
+            ${{ runner.temp }}/uno-data/combined-startup/compare/**
             ${{ runner.temp }}/pair-result/**
             ${{ runner.temp }}/pair-late/**
             ${{ runner.temp }}/pair-late-dual/**
@@ -1744,6 +1912,8 @@ jobs:
             ${{ runner.temp }}/ir-copy-irq/copy-store/**
             ${{ runner.temp }}/ir-copy-irq/flash-inline/experiment.json
             ${{ runner.temp }}/ir-copy-irq/flash-inline/compare/**
+            ${{ runner.temp }}/ir-copy-irq/combined-startup/experiment.json
+            ${{ runner.temp }}/ir-copy-irq/combined-startup/compare/**
             ${{ runner.temp }}/user-commands/**
             ${{ runner.temp }}/pair-setup/user-commands.json
             ${{ runner.temp }}/arduino-uart/diagnostic/diagnostic.json
