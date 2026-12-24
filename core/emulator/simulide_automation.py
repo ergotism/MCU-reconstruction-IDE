@@ -650,6 +650,7 @@ class SimulIDEAutomation:
     def verify(self, circuit: str | Path, circ_id: str, mcu: str,
                original: str | Path, reconstructed: str | Path,
                scenario: dict, output_dir: str | Path) -> dict:
+        runner_digest = _sha256(self.runner)
         caps = self.capabilities()  # fail before preparing circuits or claiming results
         if mcu.lower() not in [str(x).lower() for x in caps.get("mcus", [])]:
             raise SimulIDEError(f"Runner не заявил поддержку MCU {mcu}.")
@@ -821,7 +822,10 @@ class SimulIDEAutomation:
                                                  "first_time_ps": sp["first_outside_time_ps"]})
                     result["mismatch_count"] += 1
                     result["matched_observations"] = False
-        result.update({"runner_protocol": PROTOCOL, "scenario": plan, "runs": runs,
+        if _sha256(self.runner) != runner_digest:
+            raise SimulIDEError("Runner изменился во время двух запусков; результат неопределён.")
+        result.update({"runner_protocol": PROTOCOL, "runner_binary_sha256": runner_digest,
+                       "runner_capabilities": caps, "scenario": plan, "runs": runs,
                        "circuit_source_sha256": template_hash, "equivalence_proven": False,
                        "scope_note": "Runner attested to isolated runs, input events and simulated time; "
                                      "this relies on the runner's correctness, not independent proof. "

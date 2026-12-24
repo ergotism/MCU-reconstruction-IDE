@@ -623,6 +623,58 @@ jobs:
                         f'input-at-decoder={rx["complete"]}, UART-text-match={report["serial_matched"]}, '
                         f'mismatch-count={report["mismatch_count"]}; VCD/timing not waived')
           PY
+      - name: Freeze attested baseline and variant measurements
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from tools.summarize_simulide_baseline import digest, write_summary
+          root = Path(os.environ['RUNNER_TEMP'])
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          circuit = root / 'pair-setup/circuit.sim1'
+          original = root / 'reference/convey15.hex'
+          frozen = root / 'candidate/candidate.hex'
+          specs = []
+          for label, scenario in (('pair-result', 'scenario.json'),
+                                  ('pair-late', 'late.json'),
+                                  ('pair-late-dual', 'late-dual.json')):
+              specs.append({'label': label, 'original': original, 'candidate': frozen,
+                            'scenario': root / 'pair-setup' / scenario,
+                            'manifest': root / label / 'comparison.json'})
+          for experiment in ('mem-fastpath', 'flash-order'):
+              info_path = root / experiment / 'experiment.json'
+              if not info_path.is_file():
+                  continue
+              info = json.loads(info_path.read_text())
+              if info.get('status') != 'built_unverified':
+                  continue
+              for label, scenario in (('early', 'scenario.json'),
+                                      ('late-dual', 'late-dual.json')):
+                  specs.append({'label': f'{experiment}-{label}', 'original': original,
+                                'candidate': Path(info['variant_hex']),
+                                'scenario': root / 'pair-setup' / scenario,
+                                'manifest': root / experiment / label / 'comparison.json'})
+          result = write_summary(runner=runner, circuit=circuit, specs=specs,
+                                 output=root / 'baseline-summary/summary.json', provenance={
+                                     'upstream_sr2_commit': 'f0d26330790b783c2929a01c2f7b10c565af63b9',
+                                     'automation_patch_sha256': digest(Path('integrations/simulide_sr2/automation.patch')),
+                                     'workflow_commit': os.environ['GITHUB_SHA']})
+          for label, entry in result['runs'].items():
+              if entry['status'] == 'not_verified':
+                  print(f'::error title={label} baseline unavailable::{entry["reason"]}')
+              else:
+                  side = entry['sides']['reconstructed']
+                  print(f'::notice title={label} frozen measurements::'
+                        f'candidate={entry["candidate_sha256"][:16]}, RXEN0={side["rxen0_time_ps"]}, '
+                        f'steps={side["steps_before_rxen0"]}, input-at-decoder={side["input_at_decoder"]}, '
+                        f'UART-match={entry["uart_text_matched"]}, '
+                        f'VCD-mismatches={entry["vcd_mismatch_count"]}, '
+                        f'total-mismatches={entry["mismatch_count"]}; not equivalence')
+          if result['status'] != 'measured':
+              raise SystemExit('Required two-HEX baseline not fully attested; see summary.json')
+          PY
       - name: Isolate generic IR UART behavior with a small firmware
         env:
           QT_QPA_PLATFORM: offscreen
@@ -1258,6 +1310,7 @@ jobs:
             ${{ runner.temp }}/flash-order/experiment.json
             ${{ runner.temp }}/flash-order/early/**
             ${{ runner.temp }}/flash-order/late-dual/**
+            ${{ runner.temp }}/baseline-summary/summary.json
             ${{ runner.temp }}/pair-result/**
             ${{ runner.temp }}/pair-late/**
             ${{ runner.temp }}/pair-late-dual/**
