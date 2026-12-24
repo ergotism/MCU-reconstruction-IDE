@@ -256,7 +256,9 @@ jobs:
                       enables = [e for e in rxen['events']
                                  if e['module'].endswith('USART0') and e['enabled']]
                       first_en = enables[0] if enables else None
-                      stage.append(f'{side}: first-RXEN={first_en}, '
+                      delivery = comparison[f'uart_rx_delivery_{side}']
+                      stage.append(f'{side}: input-at-decoder={delivery["complete"]}, '
+                                   f'first-RXEN={first_en}, '
                                    f'decoded={decoded!r}/{rx["decoded_count"]}, '
                                    f'CPU-reads={reads!r}/{rx["read_count"]}, '
                                    f'FIFO-overruns={rx["overrun_count"]}, '

@@ -64,6 +64,22 @@ def decode_uart_times(reply: dict, byte_count: int, duration_s: float,
     return times
 
 
+def summarize_uart_rx_delivery(trace: dict, inputs: list[dict]) -> dict:
+    """Ordered UART0 decoder bytes for one run, not a software-buffer or causality proof.
+
+    A truncated multi-USART trace cannot certify all expected bytes even when
+    its aggregate counter matches. This is deliberately not a transcript PASS.
+    """
+    expected = b"".join(item["text"].encode("ascii") for item in inputs)
+    events = trace["events"]
+    decoded = bytes(item["byte"] for item in events
+                    if item["event"] == "decoded" and item["module"].endswith("USART0Rx"))
+    return {"expected_hex": expected.hex(), "decoded_hex": decoded.hex(),
+            "expected_count": len(expected), "decoded_observed_count": len(decoded),
+            "complete": None if trace["truncated"] else decoded == expected,
+            "scope": "Selected USART0 ordered decoder bytes; no per-input causality, ISR, software ring-buffer or parser proof"}
+
+
 def validate_uart_rx_trace(reply: dict, duration_s: float) -> dict:
     """Validate bounded receiver/FIFO observations, not a software-buffer proof."""
     trace = reply.get("uart_rx_trace")
@@ -603,6 +619,8 @@ class SimulIDEAutomation:
             raise SimulIDEError(f"Runner не заявил поддержку MCU {mcu}.")
         if "serial" in scenario and caps.get("serial_uart") is not True:
             raise SimulIDEError("Runner не подтвердил UART-подачу и захват байтов.")
+        if "serial" in scenario and caps.get("uart_rx_trace") is not True:
+            raise SimulIDEError("Runner не подтверждает доставку UART-входов до приёмника выбранного MCU.")
         source = Path(circuit).resolve()
         inventory = inspect_circuit(source)
         plan = validate_scenario(scenario, inventory, circ_id)
@@ -691,6 +709,21 @@ class SimulIDEAutomation:
                 result["uart_rx_reconstructed"] = runs[1]["response"]["uart_rx_trace"]
                 result["uart_rx_note"] = ("Decoded bytes and CPU reads at the selected MCU USART receiver; "
                                           "no attribution to a particular command or Arduino software buffer.")
+                for side in ("original", "reconstructed"):
+                    delivery = summarize_uart_rx_delivery(result[f"uart_rx_{side}"], plan["serial"]["inputs"])
+                    result[f"uart_rx_delivery_{side}"] = delivery
+                    if delivery["complete"] is None:
+                        raise SimulIDEError("История UART RX ограничена: доставка всех входов не подтверждена.")
+                    if delivery["complete"] is False:
+                        result["mismatches"].append({"signal": "UART_RX", "field": "decoder_delivery",
+                                                     "firmware": side, "expected_hex": delivery["expected_hex"],
+                                                     "decoded_hex": delivery["decoded_hex"],
+                                                     "trace_truncated": False})
+                        result["mismatch_count"] += 1
+                        result["matched_observations"] = False
+                result["uart_rx_delivery_note"] = ("A missing or truncated selected-USART0 decoder history "
+                                                   "cannot certify a command input; aggregate ordered bytes "
+                                                   "do not establish per-event causality or parser handling.")
             if caps.get("uart_rx_irq_trace") is True:
                 result["uart_rx_irq_original"] = runs[0]["response"]["uart_rx_irq_trace"]
                 result["uart_rx_irq_reconstructed"] = runs[1]["response"]["uart_rx_irq_trace"]

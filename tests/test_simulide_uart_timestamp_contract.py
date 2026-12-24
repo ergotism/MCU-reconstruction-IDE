@@ -17,7 +17,8 @@ p = 'mcu-ide-simulide-runner-v1'
 if sys.argv[1] == '--mcu-ide-capabilities':
     print(json.dumps(dict(protocol=p, mcus=['atmega2560'], fresh_instance=True,
          simulated_time=True, digital_inputs=True, vcd_capture=True,
-         serial_uart=True, serial_timestamps=True, physical_sp_samples=True)))
+         serial_uart=True, serial_timestamps=True, physical_sp_samples=True,
+         uart_rx_trace=True)))
 else:
     req = json.loads(sys.stdin.readline())
     out = pathlib.Path(req['output_vcd'])
@@ -33,6 +34,11 @@ else:
                   applied_serial=req['scenario']['serial']['inputs'],
                   serial_terminal_id=req['scenario']['serial']['terminal_id'],
                   serial_baudrate=req['scenario']['serial']['baudrate'], serial_tx_hex=tx.hex(),
+                  uart_rx_trace=dict(decoded_count=3, read_count=3, overrun_count=0,
+                       truncated=False, events=[
+                           dict(module='mega2560-63-USART0Rx', event=kind, byte=byte,
+                                overrun=False, pending=0, time_ps=260_000_000_000+i*1_000_000)
+                           for i, byte in enumerate(b'G5\\n') for kind in ('decoded', 'read')]),
                   physical_sp_samples=dict(count=1000, first=0x21ff, last=0x21fe,
                       min=0x21e0, min_time_ps=250_000_000_000, ram_start=0x200,
                       ram_end=0x21ff, outside_sram_count=0, checkpoints=[],
