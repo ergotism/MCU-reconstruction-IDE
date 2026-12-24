@@ -789,6 +789,9 @@ jobs:
                         f'entries={irq.get("entry_count")}, exits={irq.get("exit_count")}, '
                         f'first={events[:3]}, last={events[-3:]}, '
                         f'final={irq.get("final_state")}, truncated={irq.get("truncated")}')
+                  print(f'::notice title=IRQ transitions {label} {mode} {side}::'
+                        f'count={irq.get("global_irq_transition_count")}, '
+                        f'last={irq.get("global_irq_transitions", [])[-8:]}')
           paths = {'echo': 'ir-uart/compare', 'data': 'ir-data/compare',
                    'tx-irq': 'ir-irq/compare', 'rx-irq': 'ir-rx-irq/compare',
                    'arduino-string': 'arduino-uart/compare',

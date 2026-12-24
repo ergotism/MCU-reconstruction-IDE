@@ -10,6 +10,7 @@ from core.emulator.simulide_automation import SimulIDEError, validate_uart_irq_t
 def trace():
     return {"uart_rx_irq_trace": {
         "entry_count": 1, "exit_count": 1, "truncated": False,
+        "global_irq_transition_count": 0, "global_irq_transitions": [],
         "final_state": {"pc_word": 0x529, "sreg": 0x80, "ucsr0a": 0x80,
                         "ucsr0b": 0x98, "irq_controller_enabled": True},
         "events": [
@@ -58,6 +59,19 @@ def test_reject_invalid_final_interrupt_state(key, value):
     reply["uart_rx_irq_trace"]["final_state"][key] = value
     with pytest.raises(SimulIDEError):
         validate_uart_irq_trace(reply, .9, 262144)
+
+
+def test_irq_transition_history_must_match_final_state():
+    reply = trace()
+    irq = reply["uart_rx_irq_trace"]
+    irq["global_irq_transition_count"] = 1
+    irq["global_irq_transitions"] = [{"pc_word_before": 123, "pc_word_after": 124,
+                                      "sreg_i": False, "controller_enabled": False,
+                                      "time_ps": 250000200000}]
+    with pytest.raises(SimulIDEError):
+        validate_uart_irq_trace(reply, .9, 262144)
+    irq["final_state"].update(sreg=0, irq_controller_enabled=False)
+    assert validate_uart_irq_trace(reply, .9, 262144)["global_irq_transition_count"] == 1
 
 
 def test_reject_exit_before_entry_and_wrong_vector_pc():

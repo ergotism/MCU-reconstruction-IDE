@@ -457,10 +457,10 @@ index c380e1a..cdbb89b 100644
          void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..9ead3e4
+index 0000000..41f5009
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,506 @@
+@@ -0,0 +1,526 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -798,6 +798,9 @@ index 0000000..9ead3e4
 +    quint32 firstOutsidePcWord = 0, previousPcWord = 0;
 +    QJsonArray stackCheckpoints;
 +    QJsonArray recentSpChanges, firstOutsideSpChanges;
++    QJsonArray irqTransitions;
++    quint64 irqTransitionCount = 0;
++    bool prevSregI = false, prevControllerEnabled = false;
 +    const quint32 stackStep = qMax(quint32(1), (ramSize - sramStart) / 8);
 +    selected->setStepObserver([&](uint32_t pcAfterInstruction){
 +        const uint8_t* ram = selected->getRam();
@@ -815,6 +818,21 @@ index 0000000..9ead3e4
 +                {"pc_word_after", int(mcu->cpu()->getPC())},
 +                {"time_ps", double(tick ? tick - 1 : 0)}});
 +            if (recentSpChanges.size() > 32) recentSpChanges.removeAt(0);
++        }
++        if (hasUart) {
++            const bool sregI = bool(ram[sregAddr] & 0x80);
++            const bool controllerEnabled = bool(selected->m_interrupts.enabled());
++            if (spSamples && (sregI != prevSregI || controllerEnabled != prevControllerEnabled)) {
++                ++irqTransitionCount;
++                const quint64 tick = sim->circTime();
++                irqTransitions.append(QJsonObject{{"pc_word_before", int(previousPcWord)},
++                    {"pc_word_after", int(mcu->cpu()->getPC())},
++                    {"sreg_i", sregI}, {"controller_enabled", controllerEnabled},
++                    {"time_ps", double(tick ? tick - 1 : 0)}});
++                if (irqTransitions.size() > 64) irqTransitions.removeAt(0);
++            }
++            prevSregI = sregI;
++            prevControllerEnabled = controllerEnabled;
 +        }
 +        lastSp = sp;
 +        previousPcWord = mcu->cpu()->getPC();
@@ -946,6 +964,8 @@ index 0000000..9ead3e4
 +            {"exit_count", double(rxIrqExits)},
 +            {"truncated", rxIrqEntries + rxIrqExits > 128}, {"events", rxIrqEvents},
 +            {"final_state", finalRxIrqState},
++            {"global_irq_transition_count", double(irqTransitionCount)},
++            {"global_irq_transitions", irqTransitions},
 +            {"scope", "Selected MCU USART0 RX interrupt dispatch and RETI boundary; not proof of ISR body or software ring-buffer writes"}});
 +        reply.insert("uart_rx_trace", QJsonObject{{"decoded_count", double(uartDecoded)},
 +            {"read_count", double(uartRead)}, {"overrun_count", double(uartOverruns)},

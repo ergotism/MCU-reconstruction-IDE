@@ -135,6 +135,29 @@ def validate_uart_irq_trace(reply: dict, duration_s: float, flash_words: int) ->
                 for key in ("sreg", "ucsr0a", "ucsr0b")) or
             type(final["irq_controller_enabled"]) is not bool):
         raise SimulIDEError("Неверные регистры финального состояния RX-прерываний.")
+    transitions = trace.get("global_irq_transitions")
+    count = trace.get("global_irq_transition_count")
+    if (not isinstance(transitions, list) or len(transitions) > 64 or
+            type(count) not in (int, float) or not math.isfinite(count) or
+            int(count) != count or not len(transitions) <= count < 1e9 or
+            (count <= 64 and len(transitions) != count)):
+        raise SimulIDEError("Неверная история глобального флага прерываний.")
+    previous_transition_time = -1
+    for event in transitions:
+        if not isinstance(event, dict) or set(event) != {
+                "pc_word_before", "pc_word_after", "sreg_i", "controller_enabled", "time_ps"}:
+            raise SimulIDEError("Неверное изменение глобального флага прерываний.")
+        when = event["time_ps"]
+        if (any(type(event[key]) is not int or not 0 <= event[key] < flash_words
+                for key in ("pc_word_before", "pc_word_after")) or
+                type(event["sreg_i"]) is not bool or type(event["controller_enabled"]) is not bool or
+                type(when) not in (int, float) or not math.isfinite(when) or int(when) != when or
+                not previous_transition_time <= when <= math.ceil(duration_s * 1e12)):
+            raise SimulIDEError("Неверные PC или время изменения глобального флага прерываний.")
+        previous_transition_time = when
+    if transitions and (transitions[-1]["sreg_i"] != bool(final["sreg"] & 0x80) or
+                        transitions[-1]["controller_enabled"] != final["irq_controller_enabled"]):
+        raise SimulIDEError("Финальное состояние IRQ противоречит истории переходов.")
     observed_entries = observed_exits = 0
     previous_time = -1
     for event in events:
