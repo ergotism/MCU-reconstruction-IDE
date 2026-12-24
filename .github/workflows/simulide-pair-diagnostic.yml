@@ -1049,6 +1049,42 @@ jobs:
                         f'bytes={len(times)}, first_ps={times[:10]}, '
                         f'last_ps={times[-1] if times else None}, text={text[:80]!r}')
           PY
+      - name: Attribute startup PCs only against byte-identical debug Flash
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from tools.attribute_avr_startup import diagnose
+          root = Path(os.environ['RUNNER_TEMP'])
+          manifest = root / 'pair-result/comparison.json'
+          if not manifest.is_file():
+              print('::notice title=IR attribution unavailable::Comparison missing')
+          else:
+              summary = json.loads(manifest.read_text())
+              report = summary.get('report_path')
+              if not report:
+                  print('::notice title=IR attribution unavailable::Two-HEX report missing')
+              else:
+                  result = diagnose(root / 'candidate/candidate.hex',
+                                    root / 'stack-map/generated.cpp',
+                                    root / 'stack-map/candidate_symbols.json',
+                                    Path(report), root / 'ir-attribution')
+                  if result['status'] != 'attributed':
+                      print(f'::notice title=IR attribution unavailable::{result.get("reason")}')
+                  else:
+                      print(f'::notice title=IR attribution scope::'
+                            f'debug Flash matches candidate; observed={result["observed_steps"]}, '
+                            f'ranked-PC={result["ranked_pc_steps"]}, '
+                            f'exact-IR-comment={result["exact_ir_comment_steps"]}, '
+                            f'mapped-C++={result["mapped_cpp_steps"]}, '
+                            f'unmapped={result["unmapped_steps"]}; no call stack or timing proof')
+                      print(f'::notice title=Pre-RXEN0 exact IR-address groups::'
+                            f'{result["top_ir_addresses"][:15]}')
+                      print(f'::notice title=Pre-RXEN0 generated C++ lines::'
+                            f'{result["top_cpp_lines"][:8]}')
+          PY
       - name: Publish two-HEX report (not equivalence proof)
         if: always()
         uses: actions/upload-artifact@v4
@@ -1057,6 +1093,7 @@ jobs:
           path: |
             ${{ runner.temp }}/stack-map/diagnostic.json
             ${{ runner.temp }}/stack-map/candidate_symbols.json
+            ${{ runner.temp }}/ir-attribution/attribution.json
             ${{ runner.temp }}/pair-result/**
             ${{ runner.temp }}/pair-late/**
             ${{ runner.temp }}/pair-late-dual/**
