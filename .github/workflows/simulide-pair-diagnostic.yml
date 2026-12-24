@@ -192,6 +192,21 @@ jobs:
                   if label == 'pair-late-dual':
                       raise SystemExit('Two late commands not verified: TX write trace missing')
                   continue
+              if label == 'pair-late-dual':
+                  if not comparison.get('serial_matched') or not comparison.get('serial_timestamps_available'):
+                      raise SystemExit('Late dual-command UART response differs or lacks time evidence')
+                  for side in ('original', 'reconstructed'):
+                      data = bytes.fromhex(comparison[f'serial_{side}_hex'])
+                      times = comparison[f'serial_{side}_time_ps']
+                      marker = b'convey15 v2.4.0'
+                      first = data.find(marker)
+                      second = data.find(marker, first + len(marker)) if first >= 0 else -1
+                      g5 = data.find(b'G5: speed=1000')
+                      if (len(times) != len(data) or second < 0 or g5 < 0 or
+                              times[second] <= 250_000_000_000 or
+                              times[g5] <= 400_000_000_000):
+                          raise SystemExit(f'{side}: late I6/G5 responses not confirmed after inputs')
+                  # UART text equality only; no VCD/timing or firmware PASS.
               original = comparison['uart_tx_write_original']
               candidate = comparison['uart_tx_write_reconstructed']
               print(f'::notice title={label} complete UART observation::'
