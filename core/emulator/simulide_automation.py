@@ -168,6 +168,28 @@ def validate_uart_tx_write_trace(reply: dict, duration_s: float, flash_words: in
         previous_rank = (-steps, begin)
     if bin_sum > startup_steps:
         raise SimulIDEError("Профиль Flash-диапазонов противоречит числу шагов.")
+    ranked = trace.get("pre_tx_ranked_pcs")
+    if not isinstance(ranked, list) or len(ranked) > 4096 or (startup_steps and not ranked):
+        raise SimulIDEError("Отсутствует ограниченный профиль PC до UART TX.")
+    ranked_coverage = 0
+    seen_ranked = set()
+    previous_rank = None
+    for item in ranked:
+        if not isinstance(item, dict) or set(item) != {"pc_word", "steps"}:
+            raise SimulIDEError("Неверная частота PC до UART TX.")
+        pc, steps = item["pc_word"], item["steps"]
+        if (type(pc) is not int or not 0 <= pc < flash_words or pc in seen_ranked or
+                type(steps) not in (int, float) or not math.isfinite(steps) or
+                int(steps) != steps or not 0 < steps <= startup_steps or
+                (previous_rank is not None and (-steps, pc) < previous_rank)):
+            raise SimulIDEError("Неверная ограниченная история PC до UART TX.")
+        ranked_coverage += steps
+        seen_ranked.add(pc)
+        previous_rank = (-steps, pc)
+    if (ranked_coverage > startup_steps or
+            [(x["pc_word"], x["steps"]) for x in hot] !=
+            [(x["pc_word"], x["steps"]) for x in ranked[:len(hot)]]):
+        raise SimulIDEError("Профили горячих PC и отсортированной истории расходятся.")
     previous_time = -1
     previous_steps = 0
     for event in events:

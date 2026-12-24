@@ -149,6 +149,8 @@ jobs:
           fi
           python - <<'PY'
           import json, os
+          from bisect import bisect_right
+          from collections import Counter
           from pathlib import Path
           root = Path(os.environ['RUNNER_TEMP'])
           symbol_path = root / 'stack-map/candidate_symbols.json'
@@ -221,6 +223,19 @@ jobs:
                   print(f'::notice title={label} pre-TX candidate bin boundaries::'
                         f'{interval_names}; nearest preceding symbols at both boundaries, '
                         f'not ownership of all instructions in a bin')
+                  symbols = sorted(symbol_map['symbols'], key=lambda x: x['address_byte'])
+                  addrs = [item['address_byte'] for item in symbols]
+                  grouped = Counter()
+                  ranked = candidate['pre_tx_ranked_pcs']
+                  for item in ranked:
+                      index = bisect_right(addrs, item['pc_word'] * 2) - 1
+                      name = symbols[index]['name'] if index >= 0 else '<no preceding symbol>'
+                      grouped[name] += item['steps']
+                  print(f'::notice title={label} pre-TX candidate symbol buckets::'
+                        f'coverage={sum(x["steps"] for x in ranked)}/'
+                        f'{candidate["steps_before_first_write"]}, ranked-PC-count={len(ranked)}, '
+                        f'nearest-preceding-text-symbol-buckets={grouped.most_common(12)}; '
+                        f'not function ownership, call stack or elapsed-time profile')
           for label in ('pair-result', 'pair-late'):
               path = root / label / 'comparison.json'
               if not path.is_file():

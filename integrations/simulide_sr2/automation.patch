@@ -555,10 +555,10 @@ index c380e1a..cdbb89b 100644
          void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..ab3e42f
+index 0000000..a7ff182
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,586 @@
+@@ -0,0 +1,592 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -1066,7 +1066,7 @@ index 0000000..ab3e42f
 +    selected->setUartTxWriteObserver({});
 +    selected->setInterruptObserver({});
 +    sim->stopSim();
-+    QJsonArray preTxHotspots, preTxPages;
++    QJsonArray preTxHotspots, preTxPages, preTxRanked;
 +    if (hasUart) {
 +        QVector<QPair<quint32,quint64>> ranked;
 +        for (auto it=preTxPcCounts.constBegin(); it!=preTxPcCounts.constEnd(); ++it)
@@ -1075,6 +1075,11 @@ index 0000000..ab3e42f
 +                                                    const QPair<quint32,quint64>& b) {
 +            return a.second != b.second ? a.second > b.second : a.first < b.first;
 +        });
++        // Bounded sparse histogram for offline symbol aggregation. Do not
++        // claim full coverage when distinct PCs exceed the 4096-entry cap.
++        for (int i=0; i<ranked.size() && i<4096; ++i)
++            preTxRanked.append(QJsonObject{{"pc_word", int(ranked[i].first)},
++                {"steps", double(ranked[i].second)}});
 +        for (int i=0; i<ranked.size() && i<16; ++i) {
 +            const quint32 pc = ranked[i].first;
 +            if (pc >= selected->flashSize()) return fail("Pre-TX PC outside loaded Flash");
@@ -1117,6 +1122,7 @@ index 0000000..ab3e42f
 +            {"truncated", uartTxWriteCount > 256}, {"events", uartTxWriteEvents},
 +            {"steps_before_first_write", double(preTxSteps)}, {"pre_tx_pc_hotspots", preTxHotspots},
 +            {"pre_tx_flash_bins", preTxPages},
++            {"pre_tx_ranked_pcs", preTxRanked},
 +            {"scope", "Selected MCU AVR USART data-register writes accepted by SR2; PC during write; not terminal-decoded bytes or source line"}});
 +        reply.insert("uart_rx_irq_trace", QJsonObject{{"entry_count", double(rxIrqEntries)},
 +            {"exit_count", double(rxIrqExits)},
