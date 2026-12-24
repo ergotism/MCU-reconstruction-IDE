@@ -175,7 +175,7 @@ jobs:
           from tools.profile_avr_reconstruction import resolve_pc_symbol
           # Put the first divergence before verbose legacy diagnostics: GitHub
           # keeps only a bounded number of step annotations.
-          for label in ('pair-result', 'pair-late', 'pair-late-dual'):
+          for label in ('pair-late-dual', 'pair-result', 'pair-late'):
               manifest = root / label / 'comparison.json'
               if not manifest.is_file():
                   if label == 'pair-late-dual':
@@ -228,6 +228,8 @@ jobs:
                     f'counts=({original["count"]},{candidate["count"]}), '
                     f'truncated=({original["truncated"]},{candidate["truncated"]}); '
                     f'UDR write PC is not a call site or source line')
+              if label != 'pair-result':
+                  continue  # Avoid redundant startup profiles and annotation caps.
               raw_top = candidate['pre_tx_pc_hotspots'][:6]
               named = [(point['pc_word'], point['steps'],
                         (nearest(point) or {}).get('name')) for point in raw_top]
