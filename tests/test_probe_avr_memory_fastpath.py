@@ -1,4 +1,6 @@
 """Experiment must preserve memory routing and never overwrite baseline."""
+import hashlib
+import json
 from unittest.mock import patch
 
 import pytest
@@ -56,3 +58,29 @@ def test_baseline_must_match_frozen_candidate_before_compile(tmp_path):
     assert report['status'] == 'not_verified'
     assert 'does not match' in report['reason']
     compiler.assert_not_called()
+
+
+def test_retained_experiment_source_is_bound_to_compiled_hex(tmp_path):
+    source = tmp_path / 'product.cpp'
+    source.write_text('valid original source')
+    baseline = tmp_path / 'product.hex'
+    baseline.write_bytes(b'old hex')
+    output = tmp_path / 'probe'
+
+    def compiled(code, path, **kwargs):
+        assert code == 'valid transformed source'
+        assert kwargs['mcu_type'] == 'atmega2560'
+        path.write_bytes(b'new hex')
+        return {'success': True}
+
+    with patch('tools.probe_avr_memory_fastpath.CppCompiler') as compiler:
+        compiler.return_value.compile_cpp.side_effect = compiled
+        report = build(source, baseline, baseline, output,
+                       transform=lambda _: 'valid transformed source', retain_source=True)
+    assert report['status'] == 'built_unverified'
+    assert baseline.read_bytes() == b'old hex'
+    assert (output / 'generated.cpp').read_text() == 'valid transformed source'
+    identity = json.loads((output / 'source_identity.json').read_text())
+    assert identity['candidate_sha256'] == hashlib.sha256(b'new hex').hexdigest()
+    assert identity['generated_sha256'] == hashlib.sha256(b'valid transformed source').hexdigest()
+    assert report['generated_sha256'] == identity['generated_sha256']

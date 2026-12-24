@@ -59,7 +59,7 @@ def restore_legacy_source(source: str) -> str:
 
 def build(source: Path, baseline_hex: Path, expected_hex: Path, output: Path,
           *, transform=reordered_source, change="Reorder virtual mem_write SRAM data-case before I/O",
-          mcu: str = "atmega2560") -> dict:
+          mcu: str = "atmega2560", retain_source: bool = False) -> dict:
     output.mkdir(parents=True, exist_ok=True)
     report = {"status": "not_verified", "scope": "Experimental generated-code fast path, not firmware equivalence"}
     try:
@@ -75,6 +75,19 @@ def build(source: Path, baseline_hex: Path, expected_hex: Path, output: Path,
         digest = hashlib.sha256(variant.read_bytes()).hexdigest()
         if digest == original:
             raise ValueError("Experiment compiled to identical HEX; no independent performance probe")
+        if retain_source:
+            # Keep the *exact source compiled above*, not a second transform.
+            # A separate -g build must still prove byte-identical program Flash
+            # before any AVR PC is mapped to its lines.
+            generated = output / "generated.cpp"
+            generated.write_text(changed, encoding="utf-8")
+            source_digest = hashlib.sha256(generated.read_bytes()).hexdigest()
+            identity = output / "source_identity.json"
+            identity.write_text(json.dumps({"candidate_sha256": digest,
+                                            "generated_sha256": source_digest,
+                                            "mcu": mcu}, indent=2) + "\n")
+            report.update(generated_cpp=str(generated), source_identity=str(identity),
+                          generated_sha256=source_digest)
         report.update(status="built_unverified", baseline_sha256=original,
                       variant_sha256=digest, variant_hex=str(variant),
                       change=change)

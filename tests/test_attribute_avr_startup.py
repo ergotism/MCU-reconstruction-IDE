@@ -66,6 +66,25 @@ def test_debug_identity_allows_only_exact_ir_line(tmp_path):
     assert run.call_count == 3
 
 
+def test_changed_experiment_source_never_runs_debug_compiler(tmp_path):
+    import hashlib
+    candidate = tmp_path / 'candidate.hex'
+    candidate.write_text(':0100000000FF\n:00000001FF\n')
+    generated = tmp_path / 'generated.cpp'
+    generated.write_text('changed source')
+    identity = tmp_path / 'source_identity.json'
+    identity.write_text(json.dumps({
+        'candidate_sha256': hashlib.sha256(candidate.read_bytes()).hexdigest(),
+        'generated_sha256': hashlib.sha256(b'original source').hexdigest()}))
+    report = tmp_path / 'report.json'
+    report.write_text('{}')
+    with patch('tools.attribute_avr_startup.subprocess.run') as run:
+        result = diagnose(candidate, generated, identity, report, tmp_path / 'out')
+    assert result['status'] == 'unavailable'
+    assert 'source differs' in result['reason']
+    run.assert_not_called()
+
+
 def test_different_debug_flash_never_invokes_addr2line(tmp_path):
     candidate = tmp_path / 'candidate.hex'
     candidate.write_text(':0100000000FF\n:00000001FF\n')

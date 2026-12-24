@@ -86,7 +86,12 @@ def diagnose(candidate: Path, generated: Path, symbols: Path, comparison: Path,
         identity = json.loads(symbols.read_text())
         report = json.loads(comparison.read_text())
         if identity["candidate_sha256"] != result["candidate_sha256"] or not generated.is_file():
-            raise AttributionUnavailable("Candidate HEX / symbol map / source identity unavailable")
+            raise AttributionUnavailable("Candidate HEX / identity manifest / source unavailable")
+        source = generated.read_text()
+        source_digest = hashlib.sha256(generated.read_bytes()).hexdigest()
+        if (identity.get("generated_sha256") is not None and
+                identity["generated_sha256"] != source_digest):
+            raise AttributionUnavailable("Saved generated source differs from attested experiment")
         ranked = report["uart_rx_enable_reconstructed"]["pre_rxen_ranked_pcs"]
         steps = report["uart_rx_enable_reconstructed"]["steps_before_first_usart0_enable"]
         if not ranked or steps is None or sum(x["steps"] for x in ranked) > steps:
@@ -106,7 +111,6 @@ def diagnose(candidate: Path, generated: Path, symbols: Path, comparison: Path,
         lines = response.stdout.splitlines()
         if len(lines) != 2 * len(ranked):
             raise AttributionUnavailable("Unexpected AVR addr2line response")
-        source = generated.read_text()
         result.update(attribute_lines(ranked, lines[1::2], source))
         result["top_ir_context"] = ir_source_context(source, [address for address, _ in
                                                               result["top_ir_addresses"][:6]])

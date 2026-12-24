@@ -18,6 +18,10 @@ on:
       - 'tools/probe_avr_copy_store.py'
       - 'tools/probe_avr_flash_inline.py'
       - 'tools/probe_avr_combined_startup.py'
+      - 'tools/attribute_avr_startup.py'
+      - 'tools/compare_avr_startup_attribution.py'
+      - 'tests/test_attribute_avr_startup.py'
+      - 'tests/test_compare_avr_startup_attribution.py'
       - 'tests/test_probe_avr_combined_startup.py'
       - 'tests/test_probe_avr_flash_inline.py'
       - 'tests/test_probe_avr_copy_store.py'
@@ -54,7 +58,7 @@ jobs:
           # IR reachability imports AnalysisDB (Pydantic), unlike the runner-only harness.
           python -m pip install intelhex 'pydantic>=2' pytest
       - name: Exhaustively compare virtual SRAM write effects on the host
-        run: python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py
+        run: python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py
       - name: Build isolated managed SR2
         shell: bash
         run: |
@@ -703,7 +707,7 @@ jobs:
           output = root / 'combined-startup'
           result = build(product / 'generated.cpp', product / 'candidate.hex',
                          product / 'candidate.hex', output,
-                         transform=combined_startup_source,
+                         transform=combined_startup_source, retain_source=True,
                          change='Only independent guarded postincrement ST and fw_lpm inlining')
           if result['status'] != 'built_unverified':
               raise SystemExit(f'Combined startup probe not verified: {result.get("reason")}')
@@ -1852,6 +1856,56 @@ jobs:
                       print(f'::notice title=Pre-RXEN0 generated C++ lines::'
                             f'{result["top_cpp_lines"][:8]}')
           PY
+      - name: Attribute product and combined startup PCs only with exact debug Flash
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from tools.attribute_avr_startup import diagnose
+          from tools.compare_avr_startup_attribution import write_comparison
+          root = Path(os.environ['RUNNER_TEMP'])
+          selections = (
+              ('product', root / 'current-candidate/candidate.hex',
+               root / 'current-candidate/generated.cpp',
+               root / 'current-candidate/candidate_symbols.json',
+               root / 'mem-fastpath/early/comparison.json'),
+              ('combined-startup', root / 'combined-startup/fastpath.hex',
+               root / 'combined-startup/generated.cpp',
+               root / 'combined-startup/source_identity.json',
+               root / 'combined-startup/early/comparison.json'))
+          output = root / 'startup-hotspots'
+          results = {}
+          for label, firmware, generated, identity, manifest_path in selections:
+              if not manifest_path.is_file():
+                  raise SystemExit(f'{label}: no comparison manifest; PC profile not verified')
+              manifest = json.loads(manifest_path.read_text())
+              if manifest.get('status') == 'not_verified' or not manifest.get('report_path'):
+                  raise SystemExit(f'{label}: no attested early comparison; PC profile not verified')
+              result = diagnose(firmware, generated, identity,
+                                Path(manifest['report_path']), output / label)
+              results[label] = result
+              if result['status'] != 'attributed':
+                  print(f'::error title={label} PC attribution NOT_VERIFIED::{result.get("reason")}')
+              else:
+                  print(f'::notice title={label} exact Flash/PC attribution (not timing proof)::'
+                        f'observed={result["observed_steps"]}, '
+                        f'ranked={result["ranked_pc_steps"]}, '
+                        f'exact-IR={result["exact_ir_comment_steps"]}, '
+                        f'unmapped={result["unmapped_steps"]}, '
+                        f'top-IR={result["top_ir_addresses"][:5]}')
+                  print(f'::notice title={label} generated lines (not call stack)::'
+                        f'{result["top_cpp_lines"][:5]}')
+          comparison = write_comparison(results['product'], results['combined-startup'],
+                                        output / 'comparison.json')
+          if comparison['status'] != 'diagnostic_only':
+              raise SystemExit(f'PC comparison NOT_VERIFIED: {comparison.get("reason")}')
+          print(f'::notice title=Exact IR-comment PC comparison (not causal time)::'
+                f'step-delta={comparison["step_delta"]}, '
+                f'coverage={comparison["coverage"]}, '
+                f'shared-top20={comparison["shared_top20_exact_ir"][:8]}')
+          PY
       - name: Publish two-HEX report (not equivalence proof)
         if: always()
         uses: actions/upload-artifact@v4
@@ -1871,6 +1925,10 @@ jobs:
             ${{ runner.temp }}/flash-inline/early/**
             ${{ runner.temp }}/flash-inline/late-dual/**
             ${{ runner.temp }}/combined-startup/experiment.json
+            ${{ runner.temp }}/combined-startup/source_identity.json
+            ${{ runner.temp }}/startup-hotspots/comparison.json
+            ${{ runner.temp }}/startup-hotspots/product/attribution.json
+            ${{ runner.temp }}/startup-hotspots/combined-startup/attribution.json
             ${{ runner.temp }}/combined-startup/early/**
             ${{ runner.temp }}/combined-startup/late-dual/**
             ${{ runner.temp }}/rx-window/**
