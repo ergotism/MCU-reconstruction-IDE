@@ -13,6 +13,7 @@ from pathlib import Path
 from core.analysis.ir_behavioral_cpp import emit_behavioral_cpp
 from core.analysis.ir_cpp_emitter import emit_cpp
 from core.analysis.ir_program import build_ir_program
+from core.analysis.ir_structured_loops import describe_copy_loop_candidates
 from core.backends.avr_backend import AVRBackend
 from core.cpp_compiler import CppCompiler
 
@@ -43,6 +44,7 @@ def build(firmware: Path, ordinary_cpp: Path, output: Path, *, mcu: str, f_cpu: 
                       candidate_sha256=hashlib.sha256(target.read_bytes()).hexdigest(),
                       named_accesses=candidate.named_accesses,
                       structured_loops=candidate.structured_loops,
+                      copy_loop_cfg=describe_copy_loop_candidates(ir),
                       source=str(source), firmware=str(target))
     except (OSError, ValueError, KeyError, RuntimeError) as exc:
         report['reason'] = f'{type(exc).__name__}: {exc}'[:600]

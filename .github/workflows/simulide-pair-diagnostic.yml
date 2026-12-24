@@ -991,6 +991,7 @@ jobs:
                             mcu='atmega2560', f_cpu=16_000_000)
           print(f'::notice title=Structured I/O candidate build::status={candidate["status"]}, '
                 f'loops={candidate.get("structured_loops")}, '
+                f'cfg={str(candidate.get("copy_loop_cfg"))[:900]}, '
                 f'reason={str(candidate.get("reason"))[:500]}')
           if candidate['status'] != 'candidate_unverified':
               raise SystemExit(f'I/O-readable candidate NOT_VERIFIED: {candidate.get("reason")}')

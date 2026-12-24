@@ -74,6 +74,33 @@ def _eligible(program: IRProgram, function, branch: int) -> tuple[int, ...] | No
     return tuple(by_address)
 
 
+def describe_copy_loop_candidates(program: IRProgram) -> list[dict]:
+    """Bounded CFG evidence for refusals, never an optimization decision."""
+    found = []
+    for function in program.functions.values():
+        addresses = function.addresses
+        for branch in addresses:
+            rec = program.records[branch]
+            start = record_target(rec)
+            if rec['mnemonic'] != 'brne' or start is None or start >= branch:
+                continue
+            body = [a for a in addresses if start <= a <= branch]
+            names = [program.records[a]['mnemonic'] for a in body]
+            if not ({'st', 'cpi', 'cpc'} <= set(names) and len(body) <= 12):
+                continue
+            interior = set(body[1:])
+            external = [(a, target) for a in addresses if a not in body
+                        for target in successor_addresses(a, program.records, program.flash, function.indirect)
+                        if target in interior]
+            found.append({'entry': f'0x{start:04X}', 'branch': f'0x{branch:04X}',
+                          'mnemonics': names, 'external_entries': [
+                              [f'0x{a:04X}', f'0x{target:04X}'] for a, target in external[:8]],
+                          'eligible': _eligible(program, function, branch) is not None})
+            if len(found) == 10:
+                return found
+    return found
+
+
 def structure_copy_loops(program: IRProgram, source: str) -> StructuredLoops:
     lines = source.splitlines()
     transformed = []
