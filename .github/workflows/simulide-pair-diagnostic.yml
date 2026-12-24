@@ -679,6 +679,54 @@ jobs:
           print(f"::notice title=Initialized data comparison {summary['status']}::{detail[:800]}")
           PY
           fi
+      - name: Check fast-path candidate against independent UART and data fixtures
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from tools.probe_avr_memory_fastpath import build
+          from tools.compare_simulide_pair import compare
+          root = Path(os.environ['RUNNER_TEMP'])
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          exercised = 0
+          for fixture, original, scenario in (
+                  ('ir-uart', 'echo.hex', 'echo-scenario.json'),
+                  ('ir-data', 'data.hex', 'scenario.json')):
+              base = root / fixture
+              diagnostic = base / 'diagnostic'
+              variant = base / 'fastpath'
+              candidate = diagnostic / 'candidate.hex'
+              experiment = build(diagnostic / 'generated.cpp', candidate, candidate, variant)
+              if experiment['status'] != 'built_unverified':
+                  if 'identical HEX' in experiment.get('reason', ''):
+                      print(f'::notice title={fixture} fast-path not exercised::same HEX')
+                      continue
+                  raise SystemExit(f'{fixture} fast-path build unavailable: {experiment.get("reason")}')
+              exercised += 1
+              probe = compare(runner, root / 'pair-setup/circuit.sim1', 'mega2560-63',
+                              'atmega2560', base / original, Path(experiment['variant_hex']),
+                              base / scenario, variant / 'compare', timeout_s=120)
+              if probe['status'] == 'not_verified':
+                  raise SystemExit(f'{fixture} fast-path comparison not verified: {probe.get("error")}')
+              baseline = json.loads(Path(json.loads((base / 'compare/comparison.json').read_text())
+                                             ['report_path']).read_text())
+              result = json.loads(Path(probe['report_path']).read_text())
+              if (baseline['serial_reconstructed_hex'] != result['serial_reconstructed_hex'] or
+                      baseline['uart_rx_delivery_reconstructed']['complete'] !=
+                      result['uart_rx_delivery_reconstructed']['complete']):
+                  raise SystemExit(f'{fixture}: experimental bytes or RX delivery regressed')
+              print(f'::notice title={fixture} fast-path fixture (not equivalence)::'
+                    f'baseline-RXEN0={baseline["uart_rx_enable_reconstructed"]["steps_before_first_usart0_enable"]}, '
+                    f'variant-RXEN0={result["uart_rx_enable_reconstructed"]["steps_before_first_usart0_enable"]}, '
+                    f'baseline-mismatches={baseline["mismatch_count"]}, '
+                    f'variant-mismatches={result["mismatch_count"]}; VCD/timing not waived')
+          if not exercised:
+              raise SystemExit('No independent fixture exercised the experimental fast path')
+          PY
       - name: Isolate generic UART interrupt and ring-buffer behavior
         env:
           QT_QPA_PLATFORM: offscreen
@@ -1144,8 +1192,12 @@ jobs:
             ${{ runner.temp }}/pair-late-dual/**
             ${{ runner.temp }}/ir-uart/diagnostic/diagnostic.json
             ${{ runner.temp }}/ir-uart/compare/**
+            ${{ runner.temp }}/ir-uart/fastpath/experiment.json
+            ${{ runner.temp }}/ir-uart/fastpath/compare/**
             ${{ runner.temp }}/ir-data/diagnostic/diagnostic.json
             ${{ runner.temp }}/ir-data/compare/**
+            ${{ runner.temp }}/ir-data/fastpath/experiment.json
+            ${{ runner.temp }}/ir-data/fastpath/compare/**
             ${{ runner.temp }}/ir-irq/diagnostic/diagnostic.json
             ${{ runner.temp }}/ir-irq/compare/**
             ${{ runner.temp }}/ir-rx-irq/diagnostic/diagnostic.json
