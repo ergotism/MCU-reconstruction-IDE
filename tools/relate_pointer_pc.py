@@ -6,6 +6,7 @@ or time spent in any source line. Unmatched top PCs are not zero executions.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 
@@ -24,21 +25,26 @@ def relate_pointer_pcs(attribution: dict, candidate: dict, product: dict) -> dic
                 candidate['original_sha256'] != product['input_sha256'] or
                 not isinstance(top, list) or not top or len(top) > 20 or
                 not isinstance(sites, list) or
+                type(attribution['observed_steps']) is not int or
                 type(attribution['exact_ir_comment_steps']) is not int or
                 type(attribution['ranked_pc_steps']) is not int or
-                not 0 <= attribution['exact_ir_comment_steps'] <= attribution['ranked_pc_steps']):
+                type(attribution['mapped_cpp_steps']) is not int or
+                type(attribution['unmapped_steps']) is not int or
+                not 0 < attribution['ranked_pc_steps'] <= attribution['observed_steps'] or
+                attribution['mapped_cpp_steps'] + attribution['unmapped_steps'] != attribution['ranked_pc_steps'] or
+                not 0 <= attribution['exact_ir_comment_steps'] <= attribution['mapped_cpp_steps']):
             raise ValueError('Flash-attested PC attribution and two identical compiled HEX images required')
         mapped: dict[str, list[dict]] = {}
         for site in sites:
             pc = site['pc']
-            if (not isinstance(pc, str) or not pc.startswith('0x') or
+            if (not isinstance(pc, str) or not re.fullmatch(r'0x[0-9A-F]{4,6}', pc) or
                     not isinstance(site.get('register_writers'), dict)):
                 raise ValueError('Malformed pointer provenance inventory')
             mapped.setdefault(pc[2:].upper(), []).append(site)
         associated = []
         seen = set()
         for address, hits in top:
-            if (not isinstance(address, str) or not address or address in seen or
+            if (not isinstance(address, str) or not re.fullmatch(r'[0-9A-F]{4,6}', address) or address in seen or
                     type(hits) is not int or not 0 < hits <= attribution['exact_ir_comment_steps']):
                 raise ValueError('Malformed exact IR-comment PC ranking')
             seen.add(address)

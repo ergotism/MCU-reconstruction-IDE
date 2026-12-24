@@ -13,7 +13,8 @@ SITE = {'pc': '0x0080', 'function': 'reset_handler', 'register_writers': {
 def _inputs():
     return ({'status': 'attributed', 'debug_flash_identical': True,
              'candidate_sha256': SHA, 'top_ir_addresses': [['0080', 9], ['0082', 3]],
-             'exact_ir_comment_steps': 18, 'ranked_pc_steps': 25},
+             'exact_ir_comment_steps': 18, 'ranked_pc_steps': 25,
+             'observed_steps': 30, 'mapped_cpp_steps': 18, 'unmapped_steps': 7},
             {'candidate_sha256': SHA, 'original_sha256': 'c' * 64,
              'pointer_sites': [SITE]},
             {'candidate_sha256': SHA, 'input_sha256': 'c' * 64})
@@ -41,6 +42,8 @@ def test_flash_or_ranking_mismatch_never_becomes_a_diagnostic():
         lambda a, c, p: p.update(candidate_sha256='b' * 64),
         lambda a, c, p: p.update(input_sha256='b' * 64),
         lambda a, c, p: a.update(top_ir_addresses=[['0080', 30]]),
+        lambda a, c, p: a.update(mapped_cpp_steps=0),
+        lambda a, c, p: a.update(top_ir_addresses=[['bad', 9]]),
         lambda a, c, p: a.update(top_ir_addresses=[['0080', 9], ['0080', 3]]),
         lambda a, c, p: c.update(pointer_sites=[{'pc': '0080'}]),
     ):
