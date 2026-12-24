@@ -661,6 +661,13 @@ jobs:
                                      'upstream_sr2_commit': 'f0d26330790b783c2929a01c2f7b10c565af63b9',
                                      'automation_patch_sha256': digest(Path('integrations/simulide_sr2/automation.patch')),
                                      'workflow_commit': os.environ['GITHUB_SHA']})
+          control = result['runs'].get('pair-result', {})
+          if control.get('status') != 'not_verified':
+              print(f'::notice title=Two-HEX baseline provenance::'
+                    f'runner={control["runner_sha256"]}, circuit={control["circuit_sha256"]}, '
+                    f'original={control["original_sha256"]}, candidate={control["candidate_sha256"]}, '
+                    f'early-scenario={control["scenario_sha256"]}, '
+                    f'patch={result["provenance"]["automation_patch_sha256"]}')
           for label, entry in result['runs'].items():
               if entry['status'] == 'not_verified':
                   print(f'::error title={label} baseline unavailable::{entry["reason"]}')

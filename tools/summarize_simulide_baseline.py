@@ -49,7 +49,8 @@ def summarize_run(*, runner: Path, circuit: Path, original: Path, candidate: Pat
                 raise BaselineError(f"Serial scenario {key} differs from measured run")
     if not isinstance(report.get("runs"), list) or len(report["runs"]) != 2:
         raise BaselineError("Two attested isolated firmware runs required")
-    for run, expected_hash in zip(report["runs"], (original_hash, candidate_hash)):
+    for side, run, expected_hash in zip(("original", "reconstructed"), report["runs"],
+                                        (original_hash, candidate_hash)):
         request, reply = run["request"], run["response"]
         if (request.get("firmware_sha256") != expected_hash or
                 reply.get("firmware_sha256") != expected_hash or
@@ -57,8 +58,12 @@ def summarize_run(*, runner: Path, circuit: Path, original: Path, candidate: Pat
                 request.get("circuit_sha256") != reply.get("circuit_sha256") or
                 digest(Path(request["circuit"])) != request["circuit_sha256"] or
                 digest(Path(request["firmware"])) != expected_hash or
-                digest(Path(request["output_vcd"])) != reply.get("vcd_sha256")):
-            raise BaselineError("Run firmware, prepared circuit or VCD attestation differs")
+                digest(Path(request["output_vcd"])) != reply.get("vcd_sha256") or
+                report[side]["sha256"] != reply.get("vcd_sha256") or
+                reply.get("serial_tx_hex") != report.get(f"serial_{side}_hex") or
+                any(reply.get(trace) != report.get(f"{trace[:-6]}_{side}") for trace in (
+                    "uart_rx_trace", "uart_rx_irq_trace", "uart_rx_enable_trace", "uart_tx_write_trace"))):
+            raise BaselineError("Run firmware, UART, prepared circuit or VCD attestation differs")
     by_side = {}
     for side in ("original", "reconstructed"):
         rx = report[f"uart_rx_{side}"]
@@ -78,6 +83,13 @@ def summarize_run(*, runner: Path, circuit: Path, original: Path, candidate: Pat
             raise BaselineError(f"First RXEN0 not attested: {side}")
         observed_reads = bytes(e["byte"] for e in rx["events"]
                                if e["module"].endswith("USART0Rx") and e["event"] == "read")
+        observed_decoded = bytes(e["byte"] for e in rx["events"]
+                                 if e["module"].endswith("USART0Rx") and e["event"] == "decoded")
+        expected = b"".join(x["text"].encode("ascii") for x in measured["serial"]["inputs"])
+        if (delivery["expected_hex"] != expected.hex() or
+                delivery["decoded_hex"] != observed_decoded.hex() or
+                delivery["complete"] is not (observed_decoded == expected)):
+            raise BaselineError(f"Selected MCU decoder and input schedule differ: {side}")
         by_side[side] = {
             "rxen0_time_ps": first_en["time_ps"],
             "steps_before_rxen0": rxen["steps_before_first_usart0_enable"],

@@ -1,6 +1,8 @@
 """A compact CI baseline cannot convert missing attestation into a PASS."""
 import json
 
+import pytest
+
 from tools.summarize_simulide_baseline import digest, summarize_run, write_summary, BaselineError
 
 
@@ -33,7 +35,8 @@ def _fixture(tmp_path):
               'scenario': measured, 'runs': runs, 'serial_matched': True,
               'serial_original_hex': '4f', 'serial_reconstructed_hex': '4f',
               'inconclusive': False}
-    for side in ('original', 'reconstructed'):
+    for side, vcd, run in zip(('original', 'reconstructed'), vcds, runs):
+        report[side] = {'sha256': digest(vcd)}
         report.update({f'uart_rx_{side}': {'truncated': False, 'events': [
             {'module': 'USART0Rx', 'event': 'decoded', 'byte': 88},
             {'module': 'USART0Rx', 'event': 'read', 'byte': 88}],
@@ -47,6 +50,9 @@ def _fixture(tmp_path):
             f'uart_rx_irq_{side}': {'truncated': False, 'entry_count': 1, 'exit_count': 1},
             f'serial_{side}_hex': '4f', f'serial_{side}_time_ps': [21_000_000],
             f'physical_sp_{side}': {'outside_sram_count': 0}})
+        run['response']['serial_tx_hex'] = report[f'serial_{side}_hex']
+        for trace in ('uart_rx_trace', 'uart_rx_irq_trace', 'uart_rx_enable_trace', 'uart_tx_write_trace'):
+            run['response'][trace] = report[f'{trace[:-6]}_{side}']
     report_path = tmp_path / 'report.json'
     report_path.write_text(json.dumps(report))
     manifest = tmp_path / 'comparison.json'
@@ -85,6 +91,19 @@ def test_changed_runner_or_missing_rxen_is_not_zero(tmp_path):
     assert summary['status'] == 'not_verified'
     assert summary['runs']['early']['status'] == 'not_verified'
     assert (tmp_path / 'summary.json').is_file()
+
+
+def test_report_cannot_invent_uart_or_vcd_evidence(tmp_path):
+    args, report, path = _fixture(tmp_path)
+    report['runs'][1]['response']['serial_tx_hex'] = '00'
+    path.write_text(json.dumps(report))
+    with pytest.raises(BaselineError, match='UART'):
+        summarize_run(**args)
+    report['runs'][1]['response']['serial_tx_hex'] = '4f'
+    report['runs'][1]['response']['vcd_sha256'] = '0' * 64
+    path.write_text(json.dumps(report))
+    with pytest.raises(BaselineError, match='VCD'):
+        summarize_run(**args)
 
 
 def test_optional_absent_experiment_never_becomes_measured(tmp_path):
