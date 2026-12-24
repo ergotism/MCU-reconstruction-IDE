@@ -767,6 +767,33 @@ jobs:
                     f'variant-mismatches={result["mismatch_count"]}; VCD/timing not waived')
           if not exercised:
               raise SystemExit('No independent fixture exercised the experimental fast path')
+          # Flash guard order is only a meaningful independent probe if this
+          # fixture generated multiple disjoint fw_lpm chunks.
+          from tools.probe_avr_flash_order import reordered_flash_source
+          data_source = root / 'ir-data/diagnostic/generated.cpp'
+          try:
+              reordered_flash_source(data_source.read_text())
+          except ValueError as exc:
+              print(f'::notice title=Independent Flash-order fixture not applicable::{exc}')
+          else:
+              variant = root / 'ir-data/flash-order'
+              candidate = root / 'ir-data/diagnostic/candidate.hex'
+              experiment = build(data_source, candidate, candidate, variant,
+                                 transform=reordered_flash_source,
+                                 change='Reverse only non-overlapping fw_lpm Flash range guards')
+              if experiment['status'] != 'built_unverified':
+                  raise SystemExit(f'Independent Flash-order build failed: {experiment.get("reason")}')
+              probe = compare(runner, root / 'pair-setup/circuit.sim1', 'mega2560-63',
+                              'atmega2560', root / 'ir-data/data.hex', Path(experiment['variant_hex']),
+                              root / 'ir-data/scenario.json', variant / 'compare', timeout_s=120)
+              if probe['status'] == 'not_verified':
+                  raise SystemExit(f'Independent Flash-order compare failed: {probe.get("error")}')
+              report = json.loads(Path(probe['report_path']).read_text())
+              print(f'::notice title=Independent Flash-order fixture (not equivalence)::'
+                    f'RXEN0-steps={report["uart_rx_enable_reconstructed"]["steps_before_first_usart0_enable"]}, '
+                    f'input-at-decoder={report["uart_rx_delivery_reconstructed"]["complete"]}, '
+                    f'UART-text-match={report["serial_matched"]}, '
+                    f'mismatches={report["mismatch_count"]}; VCD/timing not waived')
           PY
       - name: Isolate generic UART interrupt and ring-buffer behavior
         env:
@@ -1242,6 +1269,8 @@ jobs:
             ${{ runner.temp }}/ir-data/compare/**
             ${{ runner.temp }}/ir-data/fastpath/experiment.json
             ${{ runner.temp }}/ir-data/fastpath/compare/**
+            ${{ runner.temp }}/ir-data/flash-order/experiment.json
+            ${{ runner.temp }}/ir-data/flash-order/compare/**
             ${{ runner.temp }}/ir-irq/diagnostic/diagnostic.json
             ${{ runner.temp }}/ir-irq/compare/**
             ${{ runner.temp }}/ir-rx-irq/diagnostic/diagnostic.json
