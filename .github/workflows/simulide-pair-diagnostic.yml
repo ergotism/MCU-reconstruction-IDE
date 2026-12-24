@@ -2091,6 +2091,12 @@ jobs:
             ${{ runner.temp }}/copy-store/experiment.json
             ${{ runner.temp }}/copy-store/early/**
             ${{ runner.temp }}/copy-store/late-dual/**
+            ${{ runner.temp }}/guarded-copy-block/experiment.json
+            ${{ runner.temp }}/guarded-copy-block/source_identity.json
+            ${{ runner.temp }}/guarded-copy-block/early/**
+            ${{ runner.temp }}/guarded-copy-block/late-dual/**
+            ${{ runner.temp }}/flash-scale/32/guarded-block/experiment.json
+            ${{ runner.temp }}/flash-scale/32/guarded-block/compare/**
             ${{ runner.temp }}/flash-inline/experiment.json
             ${{ runner.temp }}/flash-inline/early/**
             ${{ runner.temp }}/flash-inline/late-dual/**
