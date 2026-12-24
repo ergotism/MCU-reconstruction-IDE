@@ -62,6 +62,21 @@ def attribute_lines(ranked: list[dict], locations: list[str], generated: str) ->
             "scope": "Exact AVR PC, byte-identical debug Flash, DWARF line; IR only if that exact C++ line has an IR comment. No call stack or timing proof."}
 
 
+def ir_source_context(generated: str, addresses: list[str], radius: int = 2) -> list[dict]:
+    """Show exact emitted instruction comments with bounded neighboring lines."""
+    lines = generated.splitlines()
+    result = []
+    for address in addresses[:8]:
+        pattern = re.compile(r"//\s+" + re.escape(address) + r":\s")
+        matches = [i for i, line in enumerate(lines) if pattern.search(line)]
+        result.append({"ir_address": address, "occurrences": len(matches),
+                       "contexts": [{"line": i + 1,
+                                     "lines": [line.strip()[:180] for line in
+                                               lines[max(0, i - radius):min(len(lines), i + radius + 1)]]}
+                                    for i in matches[:2]]})
+    return result
+
+
 def diagnose(candidate: Path, generated: Path, symbols: Path, comparison: Path,
              output: Path, *, compiler: str = "avr-g++", objcopy: str = "avr-objcopy",
              addr2line: str = "avr-addr2line") -> dict:
@@ -91,7 +106,10 @@ def diagnose(candidate: Path, generated: Path, symbols: Path, comparison: Path,
         lines = response.stdout.splitlines()
         if len(lines) != 2 * len(ranked):
             raise AttributionUnavailable("Unexpected AVR addr2line response")
-        result.update(attribute_lines(ranked, lines[1::2], generated.read_text()))
+        source = generated.read_text()
+        result.update(attribute_lines(ranked, lines[1::2], source))
+        result["top_ir_context"] = ir_source_context(source, [address for address, _ in
+                                                              result["top_ir_addresses"][:6]])
         result.update(status="attributed", observed_steps=steps,
                       debug_flash_identical=True, debug_elf_sha256=hashlib.sha256(elf.read_bytes()).hexdigest())
     except (AttributionUnavailable, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:

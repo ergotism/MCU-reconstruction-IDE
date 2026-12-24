@@ -1082,6 +1082,9 @@ jobs:
                             f'unmapped={result["unmapped_steps"]}; no call stack or timing proof')
                       print(f'::notice title=Pre-RXEN0 exact IR-address groups::'
                             f'{result["top_ir_addresses"][:15]}')
+                      for context in result['top_ir_context'][:5]:
+                          print(f'::notice title=Pre-RXEN0 IR {context["ir_address"]} context::'
+                                f'{context["contexts"][:1]} (occurrences={context["occurrences"]})')
                       print(f'::notice title=Pre-RXEN0 generated C++ lines::'
                             f'{result["top_cpp_lines"][:8]}')
           PY

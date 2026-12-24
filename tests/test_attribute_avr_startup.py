@@ -3,7 +3,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from tools.attribute_avr_startup import attribute_lines, diagnose, identical_flash
+from tools.attribute_avr_startup import attribute_lines, diagnose, identical_flash, ir_source_context
 
 
 def test_canonical_hex_not_text_or_record_encoding(tmp_path):
@@ -27,6 +27,15 @@ def test_only_exact_cpp_line_with_ir_comment_maps_original_address():
     assert result['exact_ir_comment_steps'] == 9
     assert result['top_ir_addresses'] == [('01A0', 9)]
     assert result['unmapped_steps'] == 7
+
+
+def test_ir_context_is_bounded_and_only_exact_comment_matches():
+    source = ('L_0374:\n  fw_lpm(0x0374); // 0374: elpm r0, Z+\n'
+              '  mem_write(0x0376); // 0376: st X+, r0\n  goto L_0374;\n')
+    contexts = ir_source_context(source, ['0374', '0376', '037C'])
+    assert [x['occurrences'] for x in contexts] == [1, 1, 0]
+    assert 'elpm r0' in contexts[0]['contexts'][0]['lines'][1]
+    assert contexts[2]['contexts'] == []
 
 
 def test_different_debug_flash_never_invokes_addr2line(tmp_path):
