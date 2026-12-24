@@ -543,6 +543,45 @@ jobs:
               if report['original_sha256'] == report['candidate_sha256']:
                   raise SystemExit('Identical inputs are not an independent comparison')
           PY
+      - name: Probe generic virtual-SRAM write order with separate candidate
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from tools.probe_avr_memory_fastpath import build
+          from tools.compare_simulide_pair import compare
+          root = Path(os.environ['RUNNER_TEMP'])
+          experiment = root / 'mem-fastpath'
+          result = build(root / 'stack-map/generated.cpp',
+                         root / 'stack-map/candidate.hex',
+                         root / 'candidate/candidate.hex', experiment)
+          if result['status'] != 'built_unverified':
+              print(f'::notice title=Memory fast-path unavailable::{result.get("reason")}')
+          else:
+              print(f'::notice title=Memory fast-path candidate (not verified)::'
+                    f'baseline={result["baseline_sha256"]}, variant={result["variant_sha256"]}')
+              for name, scenario in [('early', 'scenario.json'), ('late-dual', 'late-dual.json')]:
+                  comparison = compare(root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide',
+                                       root / 'pair-setup/circuit.sim1', 'mega2560-63', 'atmega2560',
+                                       root / 'reference/convey15.hex', Path(result['variant_hex']),
+                                       root / 'pair-setup' / scenario, experiment / name, timeout_s=120)
+                  if comparison['status'] == 'not_verified':
+                      raise SystemExit(f'Experimental {name} comparison not verified: {comparison.get("error")}')
+                  report = json.loads(Path(comparison['report_path']).read_text())
+                  rxen = report['uart_rx_enable_reconstructed']
+                  first = next((e for e in rxen['events'] if e['module'].endswith('USART0')
+                                and e['enabled']), None)
+                  rx = report['uart_rx_delivery_reconstructed']
+                  print(f'::notice title=Experimental fast-path {name} (not equivalence)::'
+                        f'first-RXEN0={first}, steps-before-RXEN0={rxen["steps_before_first_usart0_enable"]}, '
+                        f'input-at-decoder={rx["complete"]}, '
+                        f'UART-text-match={report["serial_matched"]}, '
+                        f'mismatch-count={report["mismatch_count"]}; VCD/timing not waived')
+          PY
       - name: Isolate generic IR UART behavior with a small firmware
         env:
           QT_QPA_PLATFORM: offscreen
@@ -1087,45 +1126,6 @@ jobs:
                                 f'{context["contexts"][:1]} (occurrences={context["occurrences"]})')
                       print(f'::notice title=Pre-RXEN0 generated C++ lines::'
                             f'{result["top_cpp_lines"][:8]}')
-          PY
-      - name: Probe generic virtual-SRAM write order with separate candidate
-        env:
-          QT_QPA_PLATFORM: offscreen
-        shell: bash
-        run: |
-          set -euo pipefail
-          python - <<'PY'
-          import json, os
-          from pathlib import Path
-          from tools.probe_avr_memory_fastpath import build
-          from tools.compare_simulide_pair import compare
-          root = Path(os.environ['RUNNER_TEMP'])
-          experiment = root / 'mem-fastpath'
-          result = build(root / 'stack-map/generated.cpp',
-                         root / 'stack-map/candidate.hex',
-                         root / 'candidate/candidate.hex', experiment)
-          if result['status'] != 'built_unverified':
-              print(f'::notice title=Memory fast-path unavailable::{result.get("reason")}')
-          else:
-              print(f'::notice title=Memory fast-path candidate (not verified)::'
-                    f'baseline={result["baseline_sha256"]}, variant={result["variant_sha256"]}')
-              for name, scenario in [('early', 'scenario.json'), ('late-dual', 'late-dual.json')]:
-                  comparison = compare(root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide',
-                                       root / 'pair-setup/circuit.sim1', 'mega2560-63', 'atmega2560',
-                                       root / 'reference/convey15.hex', Path(result['variant_hex']),
-                                       root / 'pair-setup' / scenario, experiment / name, timeout_s=120)
-                  if comparison['status'] == 'not_verified':
-                      raise SystemExit(f'Experimental {name} comparison not verified: {comparison.get("error")}')
-                  report = json.loads(Path(comparison['report_path']).read_text())
-                  rxen = report['uart_rx_enable_reconstructed']
-                  first = next((e for e in rxen['events'] if e['module'].endswith('USART0')
-                                and e['enabled']), None)
-                  rx = report['uart_rx_delivery_reconstructed']
-                  print(f'::notice title=Experimental fast-path {name} (not equivalence)::'
-                        f'first-RXEN0={first}, steps-before-RXEN0={rxen["steps_before_first_usart0_enable"]}, '
-                        f'input-at-decoder={rx["complete"]}, '
-                        f'UART-text-match={report["serial_matched"]}, '
-                        f'mismatch-count={report["mismatch_count"]}; VCD/timing not waived')
           PY
       - name: Publish two-HEX report (not equivalence proof)
         if: always()
