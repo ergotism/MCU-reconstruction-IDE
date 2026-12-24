@@ -855,6 +855,42 @@ jobs:
                     f'UART-match={report["serial_matched"]}, '
                     f'mismatches={report["mismatch_count"]}; VCD/timing not waived')
           PY
+      - name: Probe guarded block on frozen Mega startup with early and late UART
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from tools.probe_avr_copy_block import direct_copy_block_source
+          from tools.probe_avr_memory_fastpath import build
+          from tools.compare_simulide_pair import compare
+          root = Path(os.environ['RUNNER_TEMP'])
+          product = root / 'current-candidate'
+          output = root / 'guarded-copy-block'
+          variant = build(product / 'generated.cpp', product / 'candidate.hex',
+                          product / 'candidate.hex', output,
+                          transform=direct_copy_block_source, retain_source=True,
+                          change='Only exact adjacent (E)LPM Z+ / ST X+ with IRQ-off Flash/SRAM guards')
+          if variant['status'] != 'built_unverified':
+              raise SystemExit(f'Guarded block Mega build NOT_VERIFIED: {variant.get("reason")}')
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          for label, scenario in (('early', 'scenario.json'), ('late-dual', 'late-dual.json')):
+              manifest = compare(runner, root / 'pair-setup/circuit.sim1', 'mega2560-63',
+                                 'atmega2560', root / 'reference/convey15.hex',
+                                 Path(variant['variant_hex']), root / 'pair-setup' / scenario,
+                                 output / label, timeout_s=120)
+              if manifest['status'] == 'not_verified':
+                  raise SystemExit(f'Guarded block Mega {label} NOT_VERIFIED: {manifest.get("error")}')
+              report = json.loads(Path(manifest['report_path']).read_text())
+              print(f'::notice title=Guarded block Mega {label} (not equivalence)::'
+                    f'RXEN0-steps={report["uart_rx_enable_reconstructed"]["steps_before_first_usart0_enable"]}, '
+                    f'RX-decoded={report["uart_rx_delivery_reconstructed"]["complete"]}, '
+                    f'UART-match={report["serial_matched"]}, '
+                    f'VCD-mismatches={report["mismatch_count"]}; no PASS')
+          PY
       - name: Attribute product and combined startup PCs only with exact debug Flash
         shell: bash
         run: |
