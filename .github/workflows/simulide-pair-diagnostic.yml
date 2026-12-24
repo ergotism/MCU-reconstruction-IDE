@@ -210,6 +210,17 @@ jobs:
                     f'coverage=({sum(x["steps"] for x in left_bins)}/{original["steps_before_first_write"]}, '
                     f'{sum(x["steps"] for x in right_bins)}/{candidate["steps_before_first_write"]}); '
                     f'bins are not functions or a proof of causality')
+              if symbol_map and symbol_map['candidate_sha256'] == summary['candidate_sha256']:
+                  interval_names = []
+                  for item in right_bins[:10]:
+                      start = resolve_pc_symbol(item['word_begin'], symbol_map['symbols'])
+                      end = resolve_pc_symbol(item['word_begin'] + 255, symbol_map['symbols'])
+                      interval_names.append((item['word_begin'], item['steps'],
+                                             start['name'] if start else None,
+                                             end['name'] if end else None))
+                  print(f'::notice title={label} pre-TX candidate bin boundaries::'
+                        f'{interval_names}; nearest preceding symbols at both boundaries, '
+                        f'not ownership of all instructions in a bin')
           for label in ('pair-result', 'pair-late'):
               path = root / label / 'comparison.json'
               if not path.is_file():
