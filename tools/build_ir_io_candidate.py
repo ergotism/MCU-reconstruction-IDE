@@ -42,6 +42,7 @@ def build(firmware: Path, ordinary_cpp: Path, output: Path, *, mcu: str, f_cpu: 
                       original_sha256=original,
                       candidate_sha256=hashlib.sha256(target.read_bytes()).hexdigest(),
                       named_accesses=candidate.named_accesses,
+                      structured_loops=candidate.structured_loops,
                       source=str(source), firmware=str(target))
     except (OSError, ValueError, KeyError, RuntimeError) as exc:
         report['reason'] = f'{type(exc).__name__}: {exc}'[:600]

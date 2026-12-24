@@ -1,0 +1,115 @@
+"""Conservative IR-CFG-to-C++ do/while reconstruction for linear copy loops.
+
+Only restructures control flow: emitted instruction statements, memory order,
+flags and loop_sync are kept verbatim. No time equivalence is promised. The
+loop must have one entry, one backedge and one exit, with no entry to its
+interior; otherwise it stays in original emitted form or fails closed if an
+eligible IR loop no longer matches its emitted source.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from core.analysis.dataflow import parse_reg
+from core.analysis.ir_program import IRProgram, record_target, successor_addresses
+
+
+@dataclass(frozen=True)
+class StructuredLoops:
+    code: str
+    addresses: tuple[int, ...]
+
+    @property
+    def count(self) -> int:
+        return len(self.addresses)
+
+
+def _eligible(program: IRProgram, function, branch: int) -> tuple[int, ...] | None:
+    records = program.records
+    rec = records[branch]
+    start = record_target(rec)
+    if rec['mnemonic'] != 'brne' or start is None or start >= branch:
+        return None
+    by_address = [a for a in function.addresses if start <= a <= branch]
+    if not by_address or by_address[0] != start or by_address[-1] != branch:
+        return None
+    names = [records[a]['mnemonic'] for a in by_address]
+    if names not in (['st', 'cpi', 'cpc', 'brne'],
+                     ['lpm', 'st', 'cpi', 'cpc', 'brne'],
+                     ['elpm', 'st', 'cpi', 'cpc', 'brne']):
+        return None
+    if any(records[a]['size_bytes'] != 2 or b != a + 2
+           for a, b in zip(by_address, by_address[1:])):
+        return None
+    st, cpi, cpc = (records[a] for a in by_address[-4:-1])
+    if (len(st['operands']) != 2 or st['operands'][0].upper() != 'X+' or
+            len(cpi['operands']) != 2 or parse_reg(cpi['operands'][0]) != 26 or
+            len(cpc['operands']) != 2 or parse_reg(cpc['operands'][0]) != 27):
+        return None
+    src = parse_reg(st['operands'][1])
+    cmp_reg = parse_reg(cpc['operands'][1])
+    if src is None or cmp_reg is None or src in (26, 27, 30, 31) or cmp_reg in (26, 27, 30, 31, src):
+        return None
+    if len(by_address) == 5:
+        load = records[start]
+        if (len(load['operands']) != 2 or parse_reg(load['operands'][0]) != src or
+                load['operands'][1].upper() != 'Z+'):
+            return None
+    # An ISR may interleave at the same C++ statement boundaries as before;
+    # no instruction is combined or moved across the branch/sync barrier.
+    interior = set(by_address[1:])
+    if function.entry in interior:
+        return None
+    for addr in function.addresses:
+        successors = successor_addresses(addr, records, program.flash, function.indirect)
+        if addr in by_address[:-1]:
+            if successors != [addr + 2]:
+                return None
+        elif addr == branch:
+            if set(successors) != {start, branch + 2}:
+                return None
+        elif any(target in interior for target in successors):
+            return None
+    return tuple(by_address)
+
+
+def structure_copy_loops(program: IRProgram, source: str) -> StructuredLoops:
+    lines = source.splitlines()
+    transformed = []
+    for function in program.functions.values():
+        for branch in function.addresses:
+            block = _eligible(program, function, branch)
+            if not block:
+                continue
+            label = f'L_{block[0]:04X}:'
+            positions = [i for i, line in enumerate(lines) if line == label]
+            if len(positions) != 1:
+                raise ValueError(f'IR loop 0x{block[0]:04X}: missing or ambiguous entry label')
+            start = positions[0]
+            next_label = next((i for i in range(start + 1, len(lines))
+                               if re.fullmatch(r'L_[0-9A-F]{4,6}:', lines[i])), len(lines))
+            segment = lines[start + 1:next_label]
+            annotated = []
+            for index, line in enumerate(segment):
+                match = re.search(r'// ([0-9A-F]{4,6}):\s', line)
+                if match:
+                    annotated.append((index, int(match.group(1), 16)))
+            if [a for _, a in annotated[:len(block)]] != list(block):
+                raise ValueError(f'IR loop 0x{block[0]:04X}: emitted instruction order changed')
+            last = annotated[len(block) - 1][0]
+            if (not re.fullmatch(r'  if \(!\(sr & 0x02\)\) goto L_' + f'{block[0]:04X}' +
+                                     r';  // ' + f'{branch:04X}' + r': brne .+', segment[last]) or
+                    any(line != '  loop_sync();' for index, line in enumerate(segment[:last])
+                        if index not in {i for i, _ in annotated}) or
+                    segment.count('  loop_sync();') != 1 or segment[last - 1] != '  loop_sync();'):
+                raise ValueError(f'IR loop 0x{block[0]:04X}: extra CFG/flags/memory operation')
+            # Keep label for any legitimate external jump into the first
+            # instruction. Replace ONLY the final virtual-Z branch with the
+            # same condition at the end of a do/while; keep loop_sync inside.
+            lines.insert(start + 1, f'  do {{  // structured IR copy loop 0x{block[0]:04X}..0x{branch:04X}')
+            branch_line = start + 2 + last
+            lines[branch_line] = ('  } while (!(sr & 0x02));  // ' +
+                                  segment[last].split('  // ', 1)[1])
+            transformed.append(block[0])
+    return StructuredLoops('\n'.join(lines) + '\n', tuple(transformed))

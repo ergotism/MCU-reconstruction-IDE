@@ -15,6 +15,7 @@ from core.analysis.avr_hardware_defs import get_hardware_defs
 from core.analysis.dataflow import parse_imm
 from core.analysis.ir_cpp_emitter import CppEmitResult
 from core.analysis.ir_program import IRProgram
+from core.analysis.ir_structured_loops import structure_copy_loops
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,7 @@ class BehavioralCppResult:
     code: str | None
     problems: tuple[str, ...] = ()
     named_accesses: int = 0
+    structured_loops: int = 0
 
     @property
     def ok(self) -> bool:
@@ -109,12 +111,19 @@ def emit_behavioral_cpp(program: IRProgram, emitted: CppEmitResult) -> Behaviora
             summaries[matches[0]] = '// Static I/O operands (not all dynamic accesses): ' + ', '.join(accesses)
     code = '\n'.join(line + ('\n' + summaries[line] if line in summaries else '')
                      for line in code.splitlines()) + '\n'
+    try:
+        structured = structure_copy_loops(program, code)
+    except ValueError as exc:
+        return BehavioralCppResult(None, (f'CFG loop conversion refused: {exc}',))
+    code = structured.code
     notice = '\n'.join((
         _MARKER,
         '// This is readable *low-level* C++, not recovered user source or a new firmware model.',
-        '// Direct I/O accesses have named addresses; virtual registers, SRAM, ISR and unknown',
-        '// pointer accesses stay unchanged. This source is NOT bit-exact and is not timing-matched.',
+        '// Direct I/O accesses have named addresses. Eligible one-entry copy loops use do/while,',
+        '// retaining each original statement and loop_sync. Other CFG, virtual state and ISR',
+        '// stay unchanged. This source is NOT bit-exact and is not timing-matched.',
         '// Build a separate HEX and compare both HEX images in the same SimulIDE circuit:',
         '// use terminal inputs after observed startup, then inspect RX, UART and VCD differences.',
     ))
-    return BehavioralCppResult(notice + '\n' + code, named_accesses=changes)
+    return BehavioralCppResult(notice + '\n' + code, named_accesses=changes,
+                               structured_loops=structured.count)
