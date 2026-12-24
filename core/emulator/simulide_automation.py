@@ -108,6 +108,50 @@ def validate_uart_rx_trace(reply: dict, duration_s: float) -> dict:
     return trace
 
 
+def validate_uart_irq_trace(reply: dict, duration_s: float, flash_words: int) -> dict:
+    """Validate RX interrupt dispatch/RETI observations; not ISR buffer writes."""
+    if type(flash_words) is not int or not 0 < flash_words <= 1_048_576:
+        raise SimulIDEError("Неверный размер Flash для проверки векторов UART RX.")
+    trace = reply.get("uart_rx_irq_trace")
+    if not isinstance(trace, dict) or not isinstance(trace.get("events"), list):
+        raise SimulIDEError("Runner не подтвердил прерывания UART RX выбранного MCU.")
+    events = trace["events"]
+    if len(events) > 128 or type(trace.get("truncated")) is not bool:
+        raise SimulIDEError("Неверная история прерываний UART RX.")
+    for key in ("entry_count", "exit_count"):
+        value = trace.get(key)
+        if type(value) not in (int, float) or not math.isfinite(value) or int(value) != value or not 0 <= value < 1e9:
+            raise SimulIDEError("Неверный счётчик прерываний UART RX.")
+    entries, exits = int(trace["entry_count"]), int(trace["exit_count"])
+    if (exits > entries or (trace["truncated"] and (len(events) != 128 or entries + exits <= 128)) or
+            (not trace["truncated"] and entries + exits != len(events))):
+        raise SimulIDEError("Счётчики и история прерываний UART RX противоречат друг другу.")
+    observed_entries = observed_exits = 0
+    previous_time = -1
+    for event in events:
+        if not isinstance(event, dict) or set(event) != {"name", "event", "vector_word", "pc_word", "time_ps"}:
+            raise SimulIDEError("Неверное событие прерывания UART RX.")
+        name, kind, vector, pc, when = (event[k] for k in ("name", "event", "vector_word", "pc_word", "time_ps"))
+        if (not isinstance(name, str) or not 0 < len(name) <= 128 or
+                not (name.endswith("USART0_R") or name.endswith("USART_R")) or
+                kind not in ("entry", "exit") or
+                type(vector) is not int or not 0 < vector < flash_words or
+                type(pc) is not int or not 0 <= pc < flash_words or
+                type(when) not in (int, float) or not math.isfinite(when) or int(when) != when or
+                not previous_time <= when <= math.ceil(duration_s * 1e12) or
+                (kind == "entry" and pc != vector)):
+            raise SimulIDEError("Неверный вектор, PC или время прерывания UART RX.")
+        previous_time = when
+        observed_entries += kind == "entry"
+        observed_exits += kind == "exit"
+        if observed_exits > observed_entries:
+            raise SimulIDEError("Выход из UART RX ISR предшествует входу.")
+    if (observed_entries > entries or observed_exits > exits or
+            (not trace["truncated"] and (observed_entries, observed_exits) != (entries, exits))):
+        raise SimulIDEError("События прерывания UART RX не подтверждают счётчики.")
+    return trace
+
+
 def validate_loaded_flash(reply: dict, firmware: str | Path) -> None:
     """Fail closed when the MCU actually executes different Flash than the HEX.
 
@@ -446,6 +490,10 @@ class SimulIDEAutomation:
                     validate_uart_rx_trace(reply, plan["duration_s"])
                 elif "uart_rx_trace" in reply:
                     raise SimulIDEError("Runner вернул события UART RX без заявленной возможности.")
+                if caps.get("uart_rx_irq_trace") is True:
+                    validate_uart_irq_trace(reply, plan["duration_s"], reply.get("flash_size_words"))
+                elif "uart_rx_irq_trace" in reply:
+                    raise SimulIDEError("Runner вернул события RX-прерываний без заявленной возможности.")
                 if caps.get("serial_timestamps") is True:
                     uart_times.append(decode_uart_times(reply, len(received), plan["duration_s"],
                                                         uart["capture_from_s"]))
@@ -466,6 +514,11 @@ class SimulIDEAutomation:
                 result["uart_rx_reconstructed"] = runs[1]["response"]["uart_rx_trace"]
                 result["uart_rx_note"] = ("Decoded bytes and CPU reads at the selected MCU USART receiver; "
                                           "no attribution to a particular command or Arduino software buffer.")
+            if caps.get("uart_rx_irq_trace") is True:
+                result["uart_rx_irq_original"] = runs[0]["response"]["uart_rx_irq_trace"]
+                result["uart_rx_irq_reconstructed"] = runs[1]["response"]["uart_rx_irq_trace"]
+                result["uart_rx_irq_note"] = ("USART0 RX interrupt dispatch and RETI boundaries; "
+                                              "entry does not prove the ISR read a byte or stored it in SRAM.")
             left = bytes.fromhex(runs[0]["response"]["serial_tx_hex"])
             right = bytes.fromhex(runs[1]["response"]["serial_tx_hex"])
             result["serial_matched"] = left == right

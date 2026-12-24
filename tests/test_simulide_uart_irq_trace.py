@@ -1,0 +1,58 @@
+"""Bounded hardware RX interrupt observations, not a software-buffer proof."""
+
+import copy
+
+import pytest
+
+from core.emulator.simulide_automation import SimulIDEError, validate_uart_irq_trace
+
+
+def trace():
+    return {"uart_rx_irq_trace": {
+        "entry_count": 1, "exit_count": 1, "truncated": False,
+        "events": [
+            {"name": "mega2560-63-USART0_R", "event": "entry", "vector_word": 0x32,
+             "pc_word": 0x32, "time_ps": 250000000000},
+            {"name": "mega2560-63-USART0_R", "event": "exit", "vector_word": 0x32,
+             "pc_word": 0x529, "time_ps": 250000100000},
+        ],
+    }}
+
+
+def test_valid_trace_and_polling_without_rx_interrupts():
+    assert validate_uart_irq_trace(trace(), .9, 262144)["exit_count"] == 1
+    empty = trace()
+    empty["uart_rx_irq_trace"].update(entry_count=0, exit_count=0, events=[])
+    assert validate_uart_irq_trace(empty, .9, 262144)["entry_count"] == 0
+
+
+@pytest.mark.parametrize("key,value", [
+    ("entry_count", 0), ("exit_count", 2), ("truncated", True),
+])
+def test_reject_inconsistent_counts(key, value):
+    reply = trace()
+    reply["uart_rx_irq_trace"][key] = value
+    with pytest.raises(SimulIDEError):
+        validate_uart_irq_trace(reply, .9, 262144)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("vector_word", 262144), ("pc_word", -1), ("name", "TIMER0"),
+    ("time_ps", 900000000001), ("event", "unknown"),
+])
+def test_reject_invalid_irq_event(key, value):
+    reply = trace()
+    reply["uart_rx_irq_trace"]["events"][0][key] = value
+    with pytest.raises(SimulIDEError):
+        validate_uart_irq_trace(reply, .9, 262144)
+
+
+def test_reject_exit_before_entry_and_wrong_vector_pc():
+    reply = trace()
+    reply["uart_rx_irq_trace"]["events"].reverse()
+    with pytest.raises(SimulIDEError):
+        validate_uart_irq_trace(reply, .9, 262144)
+    reply = copy.deepcopy(trace())
+    reply["uart_rx_irq_trace"]["events"][0]["pc_word"] = 0x33
+    with pytest.raises(SimulIDEError):
+        validate_uart_irq_trace(reply, .9, 262144)

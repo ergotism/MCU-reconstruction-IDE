@@ -185,6 +185,33 @@ index b7d4817..4d570cf 100644
  
  QMAKE_EXTRA_TARGETS += runLrelease
  QMAKE_EXTRA_TARGETS += copy2dest
+diff --git a/src/gui/memory/memdata.cpp b/src/gui/memory/memdata.cpp
+index 1f1fdd5..f34ad8f 100644
+--- a/src/gui/memory/memdata.cpp
++++ b/src/gui/memory/memdata.cpp
+@@ -160,7 +160,7 @@ bool MemData::loadHex( QVector<int>* toData, QString file, bool resize, int bits
+ 
+         type = line.mid( 6, 2 ).toInt( &ok, 16 );
+         if     ( type == 1 ) return true; // Reached End Of File
+-        else if( type == 4 );             // Extended Linear Address
++        else if( type == 2 || type == 4 ); // Extended Segment / Linear Address
+         else if( type != 0 )
+         {
+             qDebug() <<"    Warning: Not supported Record type:"<<type<<"at line"<<QString::number(nLine);
+@@ -178,10 +178,10 @@ bool MemData::loadHex( QVector<int>* toData, QString file, bool resize, int bits
+                 data += (hiByte<<8);
+                 checksum += hiByte;
+             }
+-            if( type == 4 )
++            if( type == 2 || type == 4 )
+             {
+-                addrBase = (line.mid( 8, 4 ).toInt( &ok, 16 ))<<16;
+-                qDebug() <<"    Extended Linear Address:"<< "0x"+QString::number( addrBase, 16 ).toUpper();
++                addrBase = (line.mid( 8, 4 ).toInt( &ok, 16 )) << (type == 2 ? 4 : 16);
++                qDebug() <<"    Extended HEX address base:"<< "0x"+QString::number( addrBase, 16 ).toUpper();
+                 continue;
+             }
+             if( resize ){
 diff --git a/src/gui/serial/serialterm.cpp b/src/gui/serial/serialterm.cpp
 index 65bfeac..a9ac3cd 100644
 --- a/src/gui/serial/serialterm.cpp
@@ -226,31 +253,6 @@ index 284fcec..c3cec56 100644
  };
  
  #endif
-diff --git a/src/gui/memory/memdata.cpp b/src/gui/memory/memdata.cpp
---- a/src/gui/memory/memdata.cpp
-+++ b/src/gui/memory/memdata.cpp
-@@ -160,7 +160,7 @@
- 
-         type = line.mid( 6, 2 ).toInt( &ok, 16 );
-         if     ( type == 1 ) return true; // Reached End Of File
--        else if( type == 4 );             // Extended Linear Address
-+        else if( type == 2 || type == 4 ); // Extended Segment / Linear Address
-         else if( type != 0 )
-         {
-             qDebug() <<"    Warning: Not supported Record type:"<<type<<"at line"<<QString::number(nLine);
-@@ -178,9 +178,9 @@
-                 data += (hiByte<<8);
-                 checksum += hiByte;
-             }
--            if( type == 4 )
-+            if( type == 2 || type == 4 )
-             {
--                addrBase = (line.mid( 8, 4 ).toInt( &ok, 16 ))<<16;
-+                addrBase = (line.mid( 8, 4 ).toInt( &ok, 16 )) << (type == 2 ? 4 : 16);
--                qDebug() <<"    Extended Linear Address:"<< "0x"+QString::number( addrBase, 16 ).toUpper();
-+                qDebug() <<"    Extended HEX address base:"<< "0x"+QString::number( addrBase, 16 ).toUpper();
-                 continue;
-             }
 diff --git a/src/main.cpp b/src/main.cpp
 index d7b8571..ee35201 100644
 --- a/src/main.cpp
@@ -272,6 +274,130 @@ index d7b8571..ee35201 100644
 +        return mcuIdeRunner(app, QString::fromLocal8Bit(argv[1]));
  
      QSettings settings( QStandardPaths::standardLocations( QStandardPaths::DataLocation).first()+"/simulide.ini",  QSettings::IniFormat, 0l );
+ 
+diff --git a/src/microsim/e_mcu.cpp b/src/microsim/e_mcu.cpp
+index e0e5ab1..cab2865 100644
+--- a/src/microsim/e_mcu.cpp
++++ b/src/microsim/e_mcu.cpp
+@@ -21,6 +21,11 @@
+ 
+ eMcu* eMcu::m_pSelf = NULL;
+ 
++void eMcu::observeInterrupt( const QString& name, bool entering, uint16_t vector )
++{
++    if( m_interruptObserver ) m_interruptObserver(name, entering, vector, m_cpu->getPC());
++}
++
+ eMcu::eMcu( Mcu* comp, QString id )
+     : DataSpace()
+     , eIou( comp, id )
+@@ -109,7 +114,9 @@ void eMcu::stepCpu()
+     if( !m_flashSize || m_cpu->getPC() < m_flashSize )
+     {
+         if( m_state == mcuRunning ) m_cpu->runStep();
++        const uint32_t pcAfterInstruction = m_cpu->getPC();
+         m_interrupts.runInterrupts();
++        if( m_stepObserver ) m_stepObserver( pcAfterInstruction );
+     }else{
+         m_state = mcuError;
+         m_component->crash( true );
+diff --git a/src/microsim/e_mcu.h b/src/microsim/e_mcu.h
+index 923100d..6087d74 100644
+--- a/src/microsim/e_mcu.h
++++ b/src/microsim/e_mcu.h
+@@ -6,6 +6,7 @@
+ #ifndef EMCU_H
+ #define EMCU_H
+ 
++#include <functional>
+ #include "e_iou.h"
+ #include "mcutimer.h"
+ #include "mcuuart.h"
+@@ -60,6 +61,16 @@ class eMcu : public DataSpace, public eIou
+         inline int sleepMode() { return m_sleepModule->mode(); }
+ 
+         void stepCpu();
++        // Optional managed-runner hook, after each instruction and interrupt.
++        void setStepObserver( std::function<void(uint32_t)> callback ) { m_stepObserver = callback; }
++        // Optional selected-device USART observer; never changes AVR execution.
++        void setUartRxObserver( std::function<void(const QString&,bool,uint8_t,bool,int)> cb ) { m_uartRxObserver = cb; }
++        // Optional interrupt boundary observer for the isolated runner only.
++        void setInterruptObserver( std::function<void(const QString&,bool,uint16_t,uint32_t)> cb ) { m_interruptObserver = cb; }
++        void observeInterrupt( const QString& name, bool entering, uint16_t vector );
++        void observeUartRx( const QString& name, bool decoded, uint8_t byte, bool overrun, int pending ) {
++            if( m_uartRxObserver ) m_uartRxObserver(name, decoded, byte, overrun, pending);
++        }
+ 
+         void setDebugger( BaseDebugger* deb );
+         void setDebugging( bool d );
+@@ -158,6 +169,9 @@ class eMcu : public DataSpace, public eIou
+         // Debugger:
+         BaseDebugger* m_debugger;
+         bool          m_debugging;
++        std::function<void(uint32_t)> m_stepObserver;
++        std::function<void(const QString&,bool,uint8_t,bool,int)> m_uartRxObserver;
++        std::function<void(const QString&,bool,uint16_t,uint32_t)> m_interruptObserver;
+ };
+ 
+ #endif
+diff --git a/src/microsim/mcu.h b/src/microsim/mcu.h
+index 1e79369..45ae822 100644
+--- a/src/microsim/mcu.h
++++ b/src/microsim/mcu.h
+@@ -92,6 +92,8 @@ class Mcu : public Chip, public Linker
+         QString device() { return m_device; }
+         bool isScripted() { return m_scripted; }
+         CpuBase* cpu() { return m_eMcu.cpu(); }
++        // Selected-device access for isolated, opt-in runner observations.
++        eMcu* automationDataSpace() { return &m_eMcu; }
+ 
+         void reset() { m_eMcu.hardReset( true ); }
+         void crash( bool c) { m_crashed = c; update(); }
+diff --git a/src/microsim/mcuinterrupts.cpp b/src/microsim/mcuinterrupts.cpp
+index af5b175..28d7554 100644
+--- a/src/microsim/mcuinterrupts.cpp
++++ b/src/microsim/mcuinterrupts.cpp
+@@ -118,10 +118,12 @@ void Interrupt::execute()
+ {
+     m_interrupts->writeGlobalFlag( 0 ); // Disable Global Interrupts
+     if( m_vector ) m_mcu->cpu()->INTERRUPT( m_vector );
++    m_mcu->observeInterrupt( m_name, true, m_vector );
+ }
+ 
+ void Interrupt::exitInt() // Exit from this interrupt
+ {
++    m_mcu->observeInterrupt( m_name, false, m_vector );
+     if( m_autoClear ) clearFlag();
+     if( !m_exitCallBacks.isEmpty() ) { for( McuModule* mod : m_exitCallBacks ) mod->callBack(); }
+ }
+diff --git a/src/microsim/modules/usart/usartrx.cpp b/src/microsim/modules/usart/usartrx.cpp
+index 53e874c..c1dce9a 100644
+--- a/src/microsim/modules/usart/usartrx.cpp
++++ b/src/microsim/modules/usart/usartrx.cpp
+@@ -4,6 +4,7 @@
+  ***( see copyright.txt file at root folder )*******************************/
+ 
+ #include "usartrx.h"
++#include "e_mcu.h"
+ #include "mcuinterrupts.h"
+ #include "iopin.h"
+ #include "simulator.h"
+@@ -112,6 +113,8 @@ void UartRx::byteReceived( uint16_t frame )
+     if( m_fifoP == 0 ) setRxFlags();                    // First byte received
+ 
+     m_usart->byteReceived( frame & mDATAMASK );
++    if( m_mcu ) m_mcu->observeUartRx( m_name, true, frame & mDATAMASK,
++                                     frame & dataOverrun, m_fifoP+1 );
+ }
+ 
+ uint8_t UartRx::getData()
+@@ -129,6 +132,7 @@ uint8_t UartRx::getData()
+     }
+     else if( m_interrupt ) m_interrupt->clearFlag(); // Fifo empty
+ 
++    if( m_mcu ) m_mcu->observeUartRx( m_name, false, data, false, m_fifoP+1 );
+     return data;
+ }
  
 diff --git a/src/simulator/simulator.cpp b/src/simulator/simulator.cpp
 index b0c6bf8..20a1f77 100644
@@ -331,10 +457,10 @@ index c380e1a..cdbb89b 100644
          void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..ef6e2a9
+index 0000000..d8957ab
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,471 @@
+@@ -0,0 +1,490 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -495,6 +621,7 @@ index 0000000..ef6e2a9
 +        QJsonObject caps{{"protocol", protocol}, {"fresh_instance", true},
 +            {"simulated_time", true}, {"digital_inputs", true}, {"vcd_capture", true},
 +            {"serial_uart", true}, {"serial_timestamps", true}, {"uart_rx_trace", true},
++            {"uart_rx_irq_trace", true},
 +            {"physical_sp_samples", true}, {"flash_identity", true},
 +            {"mcus", QJsonArray{"atmega328p", "atmega2560"}}};
 +        std::printf("%s\n", QJsonDocument(caps).toJson(QJsonDocument::Compact).constData());
@@ -638,6 +765,19 @@ index 0000000..ef6e2a9
 +            {"byte", int(byte)}, {"overrun", overrun}, {"pending", pending},
 +            {"time_ps", double(tick ? tick - 1 : 0)}});
 +    });
++    QJsonArray rxIrqEvents;
++    quint64 rxIrqEntries = 0, rxIrqExits = 0;
++    if (hasUart) selected->setInterruptObserver([&](const QString& name, bool entering,
++                                                    uint16_t vector, uint32_t pc) {
++        // Names originate in the pinned MCU definition; no Arduino symbols needed.
++        if (!name.endsWith("USART0_R") && !name.endsWith("USART_R")) return;
++        if (entering) ++rxIrqEntries; else ++rxIrqExits;
++        if (rxIrqEvents.size() >= 128) return;
++        const quint64 tick = sim->circTime();
++        rxIrqEvents.append(QJsonObject{{"name", name}, {"event", entering ? "entry" : "exit"},
++            {"vector_word", int(vector)}, {"pc_word", int(pc)},
++            {"time_ps", double(tick ? tick - 1 : 0)}});
++    });
 +    const QString flashBeforeSim = hashFlash(selected);
 +    const QJsonObject flashComparison = compareLoadedHex(selected, firmware);
 +    const auto spl = selected->getRegAddress("SPL");
@@ -765,6 +905,7 @@ index 0000000..ef6e2a9
 +    if (terminal) terminal->setCapture({});
 +    selected->setStepObserver({});
 +    selected->setUartRxObserver({});
++    selected->setInterruptObserver({});
 +    sim->stopSim();
 +    QJsonObject reply{{"protocol", protocol}, {"circuit_sha256", hashFile(circuit)},
 +        {"firmware_sha256", hashFile(firmware)}, {"mcu", req.value("mcu")},
@@ -786,6 +927,10 @@ index 0000000..ef6e2a9
 +            {"first_outside_time_ps", outsideCount ? QJsonValue(double(firstOutsideAtPs)) : QJsonValue::Null},
 +            {"scope", "selected AVR SP after step; PC before, after instruction and after interrupts; bounded history, not a call stack; heap and writes not measured"}}}};
 +    if (hasUart) {
++        reply.insert("uart_rx_irq_trace", QJsonObject{{"entry_count", double(rxIrqEntries)},
++            {"exit_count", double(rxIrqExits)},
++            {"truncated", rxIrqEntries + rxIrqExits > 128}, {"events", rxIrqEvents},
++            {"scope", "Selected MCU USART0 RX interrupt dispatch and RETI boundary; not proof of ISR body or software ring-buffer writes"}});
 +        reply.insert("uart_rx_trace", QJsonObject{{"decoded_count", double(uartDecoded)},
 +            {"read_count", double(uartRead)}, {"overrun_count", double(uartOverruns)},
 +            {"truncated", uartDecoded + uartRead > 512}, {"events", uartRxEvents},
@@ -806,92 +951,3 @@ index 0000000..ef6e2a9
 +    profile.remove();
 +    std::_Exit(0);
 +}
-diff --git a/src/microsim/e_mcu.cpp b/src/microsim/e_mcu.cpp
-index e0e5ab1..1cd4e62 100644
---- a/src/microsim/e_mcu.cpp
-+++ b/src/microsim/e_mcu.cpp
-@@ -110,6 +110,8 @@ void eMcu::stepCpu()
-     {
-         if( m_state == mcuRunning ) m_cpu->runStep();
-+        const uint32_t pcAfterInstruction = m_cpu->getPC();
-         m_interrupts.runInterrupts();
-+        if( m_stepObserver ) m_stepObserver( pcAfterInstruction );
-     }else{
-         m_state = mcuError;
-         m_component->crash( true );
-diff --git a/src/microsim/e_mcu.h b/src/microsim/e_mcu.h
-index 923100d..566d1e1 100644
---- a/src/microsim/e_mcu.h
-+++ b/src/microsim/e_mcu.h
-@@ -6,6 +6,7 @@
- #ifndef EMCU_H
- #define EMCU_H
- 
-+#include <functional>
- #include "e_iou.h"
- #include "mcutimer.h"
- #include "mcuuart.h"
-@@ -60,6 +61,13 @@ class eMcu : public DataSpace, public eIou
-         inline int sleepMode() { return m_sleepModule->mode(); }
- 
-         void stepCpu();
-+        // Optional managed-runner hook, after each instruction and interrupt.
-+        void setStepObserver( std::function<void(uint32_t)> callback ) { m_stepObserver = callback; }
-+        // Optional selected-device USART observer; never changes AVR execution.
-+        void setUartRxObserver( std::function<void(const QString&,bool,uint8_t,bool,int)> cb ) { m_uartRxObserver = cb; }
-+        void observeUartRx( const QString& name, bool decoded, uint8_t byte, bool overrun, int pending ) {
-+            if( m_uartRxObserver ) m_uartRxObserver(name, decoded, byte, overrun, pending);
-+        }
- 
-         void setDebugger( BaseDebugger* deb );
-         void setDebugging( bool d );
-@@ -158,6 +166,8 @@ class eMcu : public DataSpace, public eIou
-         // Debugger:
-         BaseDebugger* m_debugger;
-         bool          m_debugging;
-+        std::function<void(uint32_t)> m_stepObserver;
-+        std::function<void(const QString&,bool,uint8_t,bool,int)> m_uartRxObserver;
- };
- 
- #endif
-diff --git a/src/microsim/mcu.h b/src/microsim/mcu.h
-index 1e79369..45ae822 100644
---- a/src/microsim/mcu.h
-+++ b/src/microsim/mcu.h
-@@ -92,6 +92,8 @@ class Mcu : public Chip, public Linker
-         QString device() { return m_device; }
-         bool isScripted() { return m_scripted; }
-         CpuBase* cpu() { return m_eMcu.cpu(); }
-+        // Selected-device access for isolated, opt-in runner observations.
-+        eMcu* automationDataSpace() { return &m_eMcu; }
- 
-         void reset() { m_eMcu.hardReset( true ); }
-         void crash( bool c) { m_crashed = c; update(); }
-diff --git a/src/microsim/modules/usart/usartrx.cpp b/src/microsim/modules/usart/usartrx.cpp
---- a/src/microsim/modules/usart/usartrx.cpp
-+++ b/src/microsim/modules/usart/usartrx.cpp
-@@ -4,6 +4,7 @@
-  ***( see copyright.txt file at root folder )*******************************/
- 
- #include "usartrx.h"
-+#include "e_mcu.h"
- #include "mcuinterrupts.h"
- #include "iopin.h"
- #include "simulator.h"
-@@ -112,6 +113,8 @@
-     if( m_fifoP == 0 ) setRxFlags();                    // First byte received
- 
-     m_usart->byteReceived( frame & mDATAMASK );
-+    if( m_mcu ) m_mcu->observeUartRx( m_name, true, frame & mDATAMASK,
-+                                     frame & dataOverrun, m_fifoP+1 );
- }
- 
- uint8_t UartRx::getData()
-@@ -129,6 +132,7 @@
-     }
-     else if( m_interrupt ) m_interrupt->clearFlag(); // Fifo empty
- 
-+    if( m_mcu ) m_mcu->observeUartRx( m_name, false, data, false, m_fifoP+1 );
-     return data;
- }
- 

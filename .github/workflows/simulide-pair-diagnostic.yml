@@ -782,6 +782,12 @@ jobs:
                                f'last-event={events[-1] if events else None}, '
                                f'truncated={rx.get("truncated")}')
               print(f'::notice title=RX stages {label} {mode}::' + '; '.join(parts)[:1400])
+              for side in ('original', 'reconstructed'):
+                  irq = report.get(f'uart_rx_irq_{side}', {})
+                  events = irq.get('events', [])
+                  print(f'::notice title=RX ISR {label} {mode} {side}::'
+                        f'entries={irq.get("entry_count")}, exits={irq.get("exit_count")}, '
+                        f'first={events[:3]}, last={events[-3:]}, truncated={irq.get("truncated")}')
           paths = {'echo': 'ir-uart/compare', 'data': 'ir-data/compare',
                    'tx-irq': 'ir-irq/compare', 'rx-irq': 'ir-rx-irq/compare',
                    'arduino-string': 'arduino-uart/compare',
