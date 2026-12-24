@@ -555,10 +555,10 @@ index c380e1a..cdbb89b 100644
          void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..ed6e75e
+index 0000000..2219962
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,588 @@
+@@ -0,0 +1,590 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -650,7 +650,8 @@ index 0000000..ed6e75e
 +        QVector<QPair<quint32,quint64>> ranked;
 +        for (auto it=preTxPcCounts.constBegin(); it!=preTxPcCounts.constEnd(); ++it)
 +            ranked.append(qMakePair(it.key(), it.value()));
-+        std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
++        std::sort(ranked.begin(), ranked.end(), [](const QPair<quint32,quint64>& a,
++                                                    const QPair<quint32,quint64>& b) {
 +            return a.second != b.second ? a.second > b.second : a.first < b.first;
 +        });
 +        for (int i=0; i<ranked.size() && i<16; ++i) {
@@ -1085,7 +1086,8 @@ index 0000000..ed6e75e
 +        QVector<QPair<quint32,quint64>> ranked;
 +        for (auto it=preTxPcCounts.constBegin(); it!=preTxPcCounts.constEnd(); ++it)
 +            ranked.append(qMakePair(it.key(), it.value()));
-+        std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
++        std::sort(ranked.begin(), ranked.end(), [](const QPair<quint32,quint64>& a,
++                                                    const QPair<quint32,quint64>& b) {
 +            return a.second != b.second ? a.second > b.second : a.first < b.first;
 +        });
 +        for (int i=0; i<ranked.size() && i<16; ++i) {
