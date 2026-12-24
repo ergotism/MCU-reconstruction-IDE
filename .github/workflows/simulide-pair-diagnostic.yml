@@ -178,12 +178,19 @@ jobs:
           for label in ('pair-result', 'pair-late', 'pair-late-dual'):
               manifest = root / label / 'comparison.json'
               if not manifest.is_file():
+                  if label == 'pair-late-dual':
+                      raise SystemExit('Two late commands not verified: comparison manifest missing')
                   continue
               summary = json.loads(manifest.read_text())
               if not summary.get('report_path'):
+                  print(f"::error title={label} not verified::{summary.get('error')}")
+                  if label == 'pair-late-dual':
+                      raise SystemExit('Two late commands not verified')
                   continue
               comparison = json.loads(Path(summary['report_path']).read_text())
               if 'uart_tx_write_original' not in comparison:
+                  if label == 'pair-late-dual':
+                      raise SystemExit('Two late commands not verified: TX write trace missing')
                   continue
               original = comparison['uart_tx_write_original']
               candidate = comparison['uart_tx_write_reconstructed']
