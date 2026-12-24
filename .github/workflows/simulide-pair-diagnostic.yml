@@ -989,6 +989,9 @@ jobs:
           output = root / 'io-readable-candidate'
           candidate = build(original, root / 'current-candidate/generated.cpp', output,
                             mcu='atmega2560', f_cpu=16_000_000)
+          print(f'::notice title=Structured I/O candidate build::status={candidate["status"]}, '
+                f'loops={candidate.get("structured_loops")}, '
+                f'reason={str(candidate.get("reason"))[:500]}')
           if candidate['status'] != 'candidate_unverified':
               raise SystemExit(f'I/O-readable candidate NOT_VERIFIED: {candidate.get("reason")}')
           if candidate['structured_loops'] < 1:
@@ -1000,6 +1003,8 @@ jobs:
           baseline_scenario = setup / 'late-dual.json'
           baseline = compare(runner, circuit, 'mega2560-63', 'atmega2560', original,
                              firmware, baseline_scenario, output / 'startup-baseline', timeout_s=120)
+          print(f'::notice title=Structured I/O startup baseline::status={baseline["status"]}, '
+                f'error={str(baseline.get("error"))[:500]}')
           if baseline['status'] == 'not_verified':
               raise SystemExit(f'I/O-readable startup baseline NOT_VERIFIED: {baseline.get("error")}')
           product = root / 'current-candidate/candidate.hex'
@@ -1015,6 +1020,7 @@ jobs:
           scenario = output / 'post-startup-scenario.json'
           scenario.write_text(json.dumps(plan, indent=2) + '\n')
           (output / 'post-startup-evidence.json').write_text(json.dumps(evidence, indent=2) + '\n')
+          print(f'::notice title=Structured I/O shared schedule::inputs={plan["serial"]["inputs"]}')
           commands = plan['serial']['inputs']
           first, second = [round(item['time_s'] * 1e12) for item in commands]
           for label, image in (('product', product), ('post-startup', firmware)):
