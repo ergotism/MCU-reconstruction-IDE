@@ -38,6 +38,34 @@ def test_ir_context_is_bounded_and_only_exact_comment_matches():
     assert contexts[2]['contexts'] == []
 
 
+def test_debug_identity_allows_only_exact_ir_line(tmp_path):
+    candidate = tmp_path / 'candidate.hex'
+    candidate.write_text(':0100000000FF\n:00000001FF\n')
+    generated = tmp_path / 'generated.cpp'
+    generated.write_text('int main() {\n  call(); // 0374: elpm r0, Z+\n}\n')
+    import hashlib
+    symbols = tmp_path / 'symbols.json'
+    symbols.write_text(json.dumps({'candidate_sha256': hashlib.sha256(candidate.read_bytes()).hexdigest()}))
+    comparison = tmp_path / 'comparison.json'
+    comparison.write_text(json.dumps({'uart_rx_enable_reconstructed': {
+        'pre_rxen_ranked_pcs': [{'pc_word': 1, 'steps': 2}],
+        'steps_before_first_usart0_enable': 2}}))
+
+    def fake_run(argv, **kwargs):
+        if argv[0] == 'avr-g++':
+            (tmp_path / 'out/debug.elf').write_bytes(b'fake-elf')
+        if argv[0] == 'avr-objcopy':
+            (tmp_path / 'out/debug.hex').write_text(candidate.read_text())
+        return SimpleNamespace(stdout='main\n/tmp/generated.cpp:2\n' if argv[0] == 'avr-addr2line' else '')
+
+    with patch('tools.attribute_avr_startup.subprocess.run', side_effect=fake_run) as run:
+        result = diagnose(candidate, generated, symbols, comparison, tmp_path / 'out')
+    assert result['status'] == 'attributed'
+    assert result['debug_flash_identical'] is True
+    assert result['top_ir_addresses'] == [('0374', 2)]
+    assert run.call_count == 3
+
+
 def test_different_debug_flash_never_invokes_addr2line(tmp_path):
     candidate = tmp_path / 'candidate.hex'
     candidate.write_text(':0100000000FF\n:00000001FF\n')
