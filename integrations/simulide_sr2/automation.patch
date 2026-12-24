@@ -398,7 +398,7 @@ index 5dd675d..5897346 100644
      protected:
          eMcu* m_mcu;
 diff --git a/src/microsim/modules/usart/usartrx.cpp b/src/microsim/modules/usart/usartrx.cpp
-index 53e874c..c1dce9a 100644
+index 53e874c..c2960f9 100644
 --- a/src/microsim/modules/usart/usartrx.cpp
 +++ b/src/microsim/modules/usart/usartrx.cpp
 @@ -4,6 +4,7 @@
@@ -409,16 +409,53 @@ index 53e874c..c1dce9a 100644
  #include "mcuinterrupts.h"
  #include "iopin.h"
  #include "simulator.h"
-@@ -112,6 +113,8 @@ void UartRx::byteReceived( uint16_t frame )
-     if( m_fifoP == 0 ) setRxFlags();                    // First byte received
+@@ -93,11 +94,11 @@ void UartRx::byteReceived( uint16_t frame )
+ {
+     if( mDATABITS == 9 && m_ignoreData && (frame & 1<<8) == 0 ) return; // Multi-proccesor data frame
  
+-    if( m_fifoP == m_fifoSize )                         // Overrun error
+-    {
+-        m_fifoP--;                                      // Overwite FIFO
+-        frame |= dataOverrun;
+-    }
++    // The backing array has exactly two slots. Preserve unread data when
++    // both slots are occupied; the arriving frame is dropped and DOR is
++    // reported with the newest retained frame. Never write m_fifo[2].
++    const bool overrun = m_fifoP >= m_fifoSize - 1;
++    if( overrun ) m_fifo[m_fifoP] |= dataOverrun;
+     if( (frame & 1<<(mDATABITS+mPARITY)) == 0 )         // Check Stop bit
+         frame |= frameError;                            // Frame Error: wrong stop bit
+ 
+@@ -107,11 +108,13 @@ void UartRx::byteReceived( uint16_t frame )
+         bool parityBit = frame & 1<<mDATABITS;
+         if( parity != parityBit ) frame |= parityError; // Parity error
+     }
+-    m_fifoP++;
+-    m_fifo[m_fifoP] = frame;
+-    if( m_fifoP == 0 ) setRxFlags();                    // First byte received
+-
++    if( !overrun ) {
++        m_fifo[++m_fifoP] = frame;
++        if( m_fifoP == 0 ) setRxFlags();                // First byte received
++    }
      m_usart->byteReceived( frame & mDATAMASK );
 +    if( m_mcu ) m_mcu->observeUartRx( m_name, true, frame & mDATAMASK,
-+                                     frame & dataOverrun, m_fifoP+1 );
++                                     overrun, m_fifoP+1 );
  }
  
  uint8_t UartRx::getData()
-@@ -129,6 +132,7 @@ uint8_t UartRx::getData()
+@@ -122,13 +125,16 @@ uint8_t UartRx::getData()
+     uint8_t  data = frame & mDATAMASK;
+ 
+     m_fifoP--;
+-    if( m_fifoSize > 1 && m_fifoP == 0 )             // Advance fifo
+-    {
++    if( m_fifoP >= 0 ) {                              // Another byte is ready
+         m_fifo[0] = m_fifo[1];
++        // An already-raised interrupt cannot be requeued by raise(). Clear
++        // the consumed byte's request before raising for the next byte.
++        if( m_interrupt ) m_interrupt->clearFlag();
+         setRxFlags();
      }
      else if( m_interrupt ) m_interrupt->clearFlag(); // Fifo empty
  
@@ -426,6 +463,19 @@ index 53e874c..c1dce9a 100644
      return data;
  }
  
+diff --git a/src/microsim/modules/usart/usartrx.h b/src/microsim/modules/usart/usartrx.h
+index 9d6c832..b4146c6 100644
+--- a/src/microsim/modules/usart/usartrx.h
++++ b/src/microsim/modules/usart/usartrx.h
+@@ -22,7 +22,7 @@ class UartRx : public UartTR
+         virtual uint8_t getData() override;
+ 
+         void ignoreData( bool i ) {m_ignoreData = i; }
+-        void setFifoSize( uint8_t s ) { m_fifoSize = s; }
++        void setFifoSize( uint8_t s ) { m_fifoSize = s < 1 ? 1 : (s > 2 ? 2 : s); }
+ 
+     protected:
+         void setRxFlags();
 diff --git a/src/simulator/simulator.cpp b/src/simulator/simulator.cpp
 index b0c6bf8..20a1f77 100644
 --- a/src/simulator/simulator.cpp
