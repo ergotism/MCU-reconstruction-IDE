@@ -100,7 +100,8 @@ def test_opt_in_response_window_is_per_command_and_not_a_parser_cost(setup):
 @pytest.mark.parametrize('side,change', [
     ('original', 'missing_marker'), ('reconstructed', 'late_marker'),
     ('original', 'missing_rxen'), ('reconstructed', 'rxen_disabled'),
-    ('original', 'rxen_history_truncated')])
+    ('original', 'rxen_history_truncated'),
+    ('reconstructed', 'rxen_disabled_at_input')])
 def test_final_replay_rechecks_both_startup_boundaries(setup, monkeypatch, side, change):
     original_compare = mod.compare
     def changed(*args):
@@ -118,7 +119,9 @@ def test_final_replay_rechecks_both_startup_boundaries(setup, monkeypatch, side,
                 report[f'uart_rx_enable_{side}']['truncated'] = True
             else:
                 report[f'uart_rx_enable_{side}']['events'].append(
-                    {'module': 'USART0', 'enabled': False, 'time_ps': 200_000_000_000})
+                    {'module': 'USART0', 'enabled': False,
+                     'time_ps': 310_000_000_000 if change == 'rxen_disabled_at_input'
+                                else 200_000_000_000})
             path.write_text(json.dumps(report))
         return result
     monkeypatch.setattr(mod, 'compare', changed)

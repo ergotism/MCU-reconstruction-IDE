@@ -27,7 +27,7 @@ def attest_final_startup(report: dict, marker: bytes, first_input_ps: int) -> di
             rxen_trace = report[f'uart_rx_enable_{side}']
             events = rxen_trace['events']
             if (rxen_trace['truncated'] and
-                    (not events or events[-1]['time_ps'] < first_input_ps)):
+                    (not events or events[-1]['time_ps'] <= first_input_ps)):
                 raise ValueError('RXEN history truncated before first input')
             index = raw.find(marker)
             if (index < 0 or len(times) != len(raw) or
@@ -35,8 +35,9 @@ def attest_final_startup(report: dict, marker: bytes, first_input_ps: int) -> di
                     times[index + len(marker) - 1] >= first_input_ps):
                 raise ValueError('startup marker absent or not wholly before first input')
             changes = [item for item in events if item['module'].endswith('USART0')
-                       and item['time_ps'] < first_input_ps]
-            first_enable = next((item for item in changes if item['enabled']), None)
+                       and item['time_ps'] <= first_input_ps]
+            first_enable = next((item for item in changes
+                                 if item['enabled'] and item['time_ps'] < first_input_ps), None)
             if first_enable is None or not changes[-1]['enabled']:
                 raise ValueError('USART0 RXEN not enabled before first input')
             evidence[side] = {'marker_end_ps': times[index + len(marker) - 1],
