@@ -277,10 +277,10 @@ index d7b8571..ee35201 100644
  
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..a2c76d9
+index 0000000..c4d86cc
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,755 @@
+@@ -0,0 +1,810 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -446,7 +446,7 @@ index 0000000..a2c76d9
 +            {"uart_rx_irq_trace", true}, {"uart_tx_write_trace", true},
 +            {"uart_rx_enable_trace", true}, {"indirect_data_pre_rxen_trace", true},
 +            {"physical_sp_samples", true}, {"flash_identity", true},
-+            {"selected_flash_pc_watch", true},
++            {"selected_flash_pc_watch", true}, {"bounded_pc_time_windows", true},
 +            {"mcus", QJsonArray{"atmega328p", "atmega2560"}}};
 +        std::printf("%s\n", QJsonDocument(caps).toJson(QJsonDocument::Compact).constData());
 +        return 0;
@@ -594,6 +594,25 @@ index 0000000..a2c76d9
 +        watchedWords.insert(quint32(address / 2));
 +    }
 +
++    // Optional sparse PC histograms in explicit simulated-time windows. Caller
++    // must independently attest UART/GPIO anchors from a separate baseline.
++    const QJsonValue windowValue = scenario.value("pc_time_windows");
++    if (!windowValue.isUndefined() && (!windowValue.isArray() || windowValue.toArray().size() > 8))
++        return fail("Invalid PC time windows");
++    const QJsonArray timeWindowRequest = windowValue.toArray();
++    QVector<QPair<quint64,quint64>> timeWindowBounds;
++    for (const auto &item : timeWindowRequest) {
++        if (!item.isObject() || item.toObject().size() != 2) return fail("Invalid PC time window object");
++        const QJsonObject window = item.toObject();
++        const double start = window.value("start_s").toDouble(-1);
++        const double end = window.value("end_s").toDouble(-1);
++        if (!std::isfinite(start) || !std::isfinite(end) || start < 0 || end > duration
++            || start >= end || ps(start) >= ps(end) || ps(end) > durationPs)
++            return fail("Invalid PC time window bounds");
++        timeWindowBounds.append(qMakePair(ps(start), ps(end)));
++    }
++    QVector<QHash<quint32,quint64>> timeWindowPcs(timeWindowBounds.size());
++    QVector<quint64> timeWindowSteps(timeWindowBounds.size(), 0);
 +    quint64 observedCpuSteps = 0;
 +    // Stop at the first selected USART0 RXEN transition; no command timing changes.
 +    QHash<quint32,quint64> preRxenPcCounts;
@@ -719,6 +738,16 @@ index 0000000..a2c76d9
 +    int watchWindow = 0;
 +    selected->setStepObserver([&](uint32_t pcAfterInstruction){
 +        ++observedCpuSteps;
++        if (spSamples && !timeWindowBounds.isEmpty()) {
++            const quint64 tick = sim->circTime();
++            const quint64 at = tick ? tick - 1 : 0;
++            for (int i = 0; i < timeWindowBounds.size(); ++i) {
++                if (at >= timeWindowBounds[i].first && at < timeWindowBounds[i].second) {
++                    ++timeWindowSteps[i];
++                    ++timeWindowPcs[i][previousPcWord];
++                }
++            }
++        }
 +        if (!watchedWords.isEmpty()) {
 +            const quint64 tick = sim->circTime();
 +            while (watchWindow < watchBoundaries.size() && tick >= watchBoundaries[watchWindow])
@@ -972,6 +1001,32 @@ index 0000000..a2c76d9
 +            {"first_outside_pc_word", outsideCount ? QJsonValue(int(firstOutsidePcWord)) : QJsonValue::Null},
 +            {"first_outside_time_ps", outsideCount ? QJsonValue(double(firstOutsideAtPs)) : QJsonValue::Null},
 +            {"scope", "selected AVR SP after step; PC before, after instruction and after interrupts; bounded history, not a call stack; heap and writes not measured"}}}};
++    if (!timeWindowRequest.isEmpty()) {
++        QJsonArray results;
++        for (int i = 0; i < timeWindowBounds.size(); ++i) {
++            QVector<QPair<quint32,quint64>> ranked;
++            for (auto it=timeWindowPcs[i].constBegin(); it!=timeWindowPcs[i].constEnd(); ++it)
++                ranked.append(qMakePair(it.key(), it.value()));
++            std::sort(ranked.begin(), ranked.end(), [](const QPair<quint32,quint64>& a,
++                                                       const QPair<quint32,quint64>& b) {
++                return a.second != b.second ? a.second > b.second : a.first < b.first;
++            });
++            QJsonArray top;
++            quint64 shown = 0;
++            for (int j=0; j<ranked.size() && j<128; ++j) {
++                if (ranked[j].first >= selected->flashSize()) return fail("Window PC outside loaded Flash");
++                top.append(QJsonObject{{"pc_word", int(ranked[j].first)},
++                                       {"steps", double(ranked[j].second)}});
++                shown += ranked[j].second;
++            }
++            results.append(QJsonObject{{"index", i}, {"total_steps", double(timeWindowSteps[i])},
++                {"distinct_pcs", ranked.size()}, {"other_steps", double(timeWindowSteps[i] - shown)},
++                {"top_pcs", top}});
++        }
++        reply.insert("bounded_pc_time_windows", QJsonObject{{"requested", timeWindowRequest},
++            {"windows", results},
++            {"scope", "Selected AVR PC before step, explicit simulated-time windows; top 128 PCs and residual steps. Not full path, call stack, source cost, I/O causality or equivalence"}});
++    }
 +    if (!watchRequested.isEmpty()) {
 +        QJsonArray watches;
 +        for (const auto &entry : watchRequested) {

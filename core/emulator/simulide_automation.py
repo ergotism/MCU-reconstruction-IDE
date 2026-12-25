@@ -65,6 +65,43 @@ def decode_uart_times(reply: dict, byte_count: int, duration_s: float,
     return times
 
 
+def validate_pc_time_windows(reply: dict, requested: list[dict], flash_words: int) -> dict:
+    """Attest complete counters and bounded sparse PCs, not execution causality."""
+    value = reply.get('bounded_pc_time_windows')
+    if (not isinstance(value, dict) or value.get('requested') != requested or
+            not isinstance(value.get('windows'), list) or len(value['windows']) != len(requested) or
+            type(flash_words) is not int or not 0 < flash_words <= 262144):
+        raise SimulIDEError('Runner не подтвердил окна наблюдения PC.')
+    for index, entry in enumerate(value['windows']):
+        if (not isinstance(entry, dict) or entry.get('index') != index or
+                not isinstance(entry.get('top_pcs'), list) or len(entry['top_pcs']) > 128):
+            raise SimulIDEError('Runner вернул неполное окно PC.')
+        total, other, distinct = (entry.get(k) for k in ('total_steps', 'other_steps', 'distinct_pcs'))
+        if any(type(v) not in (int, float) or not math.isfinite(v) or int(v) != v or not 0 <= v < 2**53
+               for v in (total, other, distinct)):
+            raise SimulIDEError('Неверные счётчики окна PC.')
+        if distinct < len(entry['top_pcs']) or (distinct > 128) != (other > 0):
+            raise SimulIDEError('Усечённая гистограмма PC противоречива.')
+        seen = set()
+        counts = []
+        for pc in entry['top_pcs']:
+            if not isinstance(pc, dict) or set(pc) != {'pc_word', 'steps'}:
+                raise SimulIDEError('Неверная запись PC.')
+            word, count = pc['pc_word'], pc['steps']
+            if (type(word) is not int or not 0 <= word < flash_words or word in seen or
+                    type(count) not in (int, float) or not math.isfinite(count) or
+                    int(count) != count or not 0 < count < 2**53):
+                raise SimulIDEError('Неверные адрес или счётчик PC.')
+            seen.add(word)
+            counts.append(int(count))
+        if (int(total) != sum(counts) + int(other) or
+                (distinct <= 128 and distinct != len(counts)) or
+                (distinct > 128 and len(counts) != 128) or
+                any(a < b for a, b in zip(counts, counts[1:]))):
+            raise SimulIDEError('Сумма или порядок PC-шагов неверны.')
+    return value
+
+
 def validate_flash_pc_watch(reply: dict, addresses: list[int], duration_s: float,
                             serial_inputs: list[dict]) -> dict:
     """Attest bounded per-HEX PC samples, not dynamic function-call identity."""
@@ -533,7 +570,7 @@ def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
         raise SimulIDEError("Сценарий должен быть JSON-объектом.")
     # Unknown fields must fail closed: silently ignoring a requested stimulus
     # could report a false PASS for an untested command parser.
-    unsupported = set(scenario) - {"duration_s", "tolerance_s", "inputs", "channels", "serial", "watch_flash_byte_addresses"}
+    unsupported = set(scenario) - {"duration_s", "tolerance_s", "inputs", "channels", "serial", "watch_flash_byte_addresses", "pc_time_windows"}
     if unsupported:
         raise SimulIDEError("Сценарий содержит неподдерживаемые поля: "
                             + ", ".join(sorted(map(str, unsupported)))
@@ -574,6 +611,22 @@ def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
     if circ_id not in {m["CircId"] for m in inventory["mcus"]}:
         raise SimulIDEError("Выбранный MCU отсутствует в схеме.")
     plan = {"duration_s": duration, "tolerance_s": tolerance, "inputs": inputs, "channels": channels}
+    if 'pc_time_windows' in scenario:
+        windows = scenario['pc_time_windows']
+        if not isinstance(windows, list) or not 1 <= len(windows) <= 8:
+            raise SimulIDEError('pc_time_windows: нужны 1..8 ограниченных временных окон.')
+        checked = []
+        for window in windows:
+            if not isinstance(window, dict) or set(window) != {'start_s', 'end_s'}:
+                raise SimulIDEError('pc_time_windows: неверный формат окна.')
+            start, end = window['start_s'], window['end_s']
+            if (type(start) not in (int, float) or type(end) not in (int, float) or
+                    not math.isfinite(start) or not math.isfinite(end) or
+                    not 0 <= start < end <= duration or
+                    round(start * 1e12) >= round(end * 1e12)):
+                raise SimulIDEError('pc_time_windows: окно за пределами симуляции.')
+            checked.append({'start_s': float(start), 'end_s': float(end)})
+        plan['pc_time_windows'] = checked
     if "watch_flash_byte_addresses" in scenario:
         addresses = scenario["watch_flash_byte_addresses"]
         if (not isinstance(addresses, list) or not 1 <= len(addresses) <= 16 or
@@ -699,6 +752,8 @@ class SimulIDEAutomation:
             raise SimulIDEError("Runner не подтверждает доставку UART-входов до приёмника выбранного MCU.")
         if "watch_flash_byte_addresses" in scenario and caps.get("selected_flash_pc_watch") is not True:
             raise SimulIDEError("Runner не поддерживает наблюдение выбранных Flash PC.")
+        if 'pc_time_windows' in scenario and caps.get('bounded_pc_time_windows') is not True:
+            raise SimulIDEError('Runner не поддерживает ограниченные временные окна PC.')
         source = Path(circuit).resolve()
         inventory = inspect_circuit(source)
         plan = validate_scenario(scenario, inventory, circ_id)
@@ -737,6 +792,10 @@ class SimulIDEAutomation:
                 validate_physical_sp(reply, plan["duration_s"])
             elif "physical_sp_samples" in reply:
                 raise SimulIDEError("Runner вернул отсчёты стека без заявленной возможности.")
+            if 'pc_time_windows' in plan:
+                validate_pc_time_windows(reply, plan['pc_time_windows'], reply.get('flash_size_words'))
+            elif 'bounded_pc_time_windows' in reply:
+                raise SimulIDEError('Runner вернул незапрошенные временные окна PC.')
             if "watch_flash_byte_addresses" in plan:
                 validate_flash_pc_watch(reply, plan["watch_flash_byte_addresses"],
                                         plan["duration_s"], plan.get("serial", {}).get("inputs", []))
