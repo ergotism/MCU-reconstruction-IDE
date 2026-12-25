@@ -31,7 +31,8 @@ def identical_flash(left: Path, right: Path) -> bool:
                                   for start, end in seg_a for addr in range(start, end))
 
 
-def attribute_lines(ranked: list[dict], locations: list[str], generated: str) -> dict:
+def attribute_lines(ranked: list[dict], locations: list[str], generated: str,
+                    *, source_filename: str = 'generated.cpp') -> dict:
     """Attribute only exact instruction line comments; never inherit nearby IR."""
     if len(locations) != len(ranked):
         raise AttributionUnavailable("addr2line count does not match observed PCs")
@@ -41,7 +42,7 @@ def attribute_lines(ranked: list[dict], locations: list[str], generated: str) ->
     unknown = 0
     for item, location in zip(ranked, locations):
         match = re.fullmatch(r"(.+):(\d+)(?: \(discriminator \d+\))?", location)
-        if not match or Path(match.group(1)).name != "generated.cpp":
+        if not match or Path(match.group(1)).name != source_filename:
             unknown += item["steps"]
             continue
         line = int(match.group(2))

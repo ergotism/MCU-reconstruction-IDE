@@ -1,0 +1,72 @@
+"""Optionally associate bounded post-UART PC hotspots with exact debug-Flash lines.
+
+A separately compiled -g ELF is used ONLY if its entire Flash matches the
+candidate HEX. DWARF associations are not source-line timing or call stacks;
+the residual beyond 128 PCs in each window remains explicitly unattributed.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+
+from tools.attribute_avr_startup import attribute_lines, identical_flash
+
+
+def attribute_window_lines(candidate: Path, source: Path, windows: dict, output: Path,
+                           *, compiler: str = 'avr-g++', objcopy: str = 'avr-objcopy',
+                           addr2line: str = 'avr-addr2line') -> dict:
+    output.mkdir(parents=True, exist_ok=True)
+    report = {'status': 'unavailable', 'equivalence_proven': False}
+    try:
+        digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+        rows = [r for r in windows['rows'] if r['firmware'] == 'reconstructed']
+        if (windows['status'] != 'diagnostic_only' or
+                windows['candidate_sha256'] != digest or len(rows) < 1 or
+                not source.is_file() or source.name not in ('io_candidate.cpp', 'generated.cpp')):
+            raise ValueError('Candidate HEX, diagnostic windows or saved source unavailable')
+        elf, extracted = output / 'debug.elf', output / 'debug.hex'
+        subprocess.run([compiler, '-mmcu=atmega2560', '-DF_CPU=16000000UL', '-Os', '-Wall',
+                        '-std=c++14', '-g', '-o', str(elf), str(source)],
+                       capture_output=True, text=True, check=True, timeout=180)
+        subprocess.run([objcopy, '-O', 'ihex', '-R', '.eeprom', str(elf), str(extracted)],
+                       capture_output=True, text=True, check=True, timeout=30)
+        if not identical_flash(candidate, extracted):
+            raise ValueError('Separately compiled debug ELF Flash differs from observed HEX')
+        pcs = sorted({entry['pc_word'] for row in rows for entry in row['top_pcs']})
+        if (not pcs or len(pcs) > 1024 or any(type(pc) is not int or pc < 0 for pc in pcs)):
+            raise ValueError('Unbounded or invalid candidate PC list')
+        response = subprocess.run([addr2line, '-f', '-C', '-e', str(elf),
+                                   *(f'0x{pc * 2:x}' for pc in pcs)],
+                                  capture_output=True, text=True, check=True, timeout=120)
+        lines = response.stdout.splitlines()
+        if len(lines) != len(pcs) * 2:
+            raise ValueError('addr2line did not return a function/location for each PC')
+        locations = dict(zip(pcs, lines[1::2]))
+        source_text = source.read_text(encoding='utf-8')
+        selected = []
+        for row in rows:
+            ranked = row['top_pcs']
+            attribution = attribute_lines(ranked, [locations[item['pc_word']] for item in ranked],
+                                          source_text, source_filename=source.name)
+            selected.append({'command_index': row['command_index'],
+                             'total_steps': row['total_steps'],
+                             'other_steps_not_in_top_128': row['other_steps'],
+                             'ranked_pc_steps': attribution['ranked_pc_steps'],
+                             'mapped_cpp_steps': attribution['mapped_cpp_steps'],
+                             'exact_ir_comment_steps': attribution['exact_ir_comment_steps'],
+                             'unmapped_ranked_steps': attribution['unmapped_steps'],
+                             'top_ir_addresses': attribution['top_ir_addresses'][:8],
+                             'top_cpp_lines': attribution['top_cpp_lines'][:8]})
+        report.update(status='diagnostic_only', candidate_sha256=digest,
+                      debug_flash_identical=True, source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+                      windows=selected,
+                      scope='Only top-128 candidate PC steps per selected UART-to-GPIO window, '
+                            'separate -g ELF with identical program Flash, exact DWARF file/line and '
+                            'IR comment on that line. Other steps remain unclassified. '
+                            'No per-line time, call stack, parser cost, hardware identity or equivalence.')
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        report['reason'] = f'{type(exc).__name__}: {exc}'[:500]
+    (output / 'attribution.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
+    return report
