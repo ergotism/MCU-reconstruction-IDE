@@ -40,7 +40,8 @@ def setup(tmp_path, monkeypatch):
         plan = deepcopy(kwargs['base'])
         plan['serial']['inputs'] = [{'time_s': .31, 'text': 'G26 S1 P0\n'}]
         plan['duration_s'] = .66
-        return plan, {'status': 'diagnostic_only', 'equivalence_proven': False}
+        return plan, {'status': 'diagnostic_only', 'equivalence_proven': False,
+                      'first_input_s': .31}
     monkeypatch.setattr(mod, 'attested_plan', fake_attested_plan)
     return (runner, circuit, original, candidate, base, tmp_path / 'output', calls)
 
@@ -64,6 +65,7 @@ def test_automatic_baseline_uses_late_probe_and_final_only_attested_schedule(set
     assert final['serial']['inputs'] == [{'time_s': .31, 'text': 'G26 S1 P0\n'}]
     assert final['serial']['required_outputs'] == ['ACK']
     assert final['serial']['timing_tolerance_s'] == .00002
+    assert final['serial']['timing_diagnostic_from_s'] == .31
     assert final['channels'] == frozen['channels']
     assert result['equivalence_proven'] is False
     assert Path(result['readiness_path']).is_file()

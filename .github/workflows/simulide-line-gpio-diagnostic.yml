@@ -256,6 +256,7 @@ jobs:
                     f'original-sha={measured["original_sha256"]}, candidate-sha={measured["candidate_sha256"]}, '
                     f'UART-bytes-match={report["serial_matched"]}, '
                     f'UART-timing-match={report["serial_timing"]["matched"]}, '
+                    f'post-input-UART={report["serial_post_boundary_timing"]}, '
                     f'VCD-mismatches={measured["vcd_mismatch_count"]}, '
                     f'total-mismatches={report["mismatch_count"]}; '
                     f'selected outputs observed, no whole-firmware PASS')

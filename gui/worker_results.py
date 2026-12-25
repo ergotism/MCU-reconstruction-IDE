@@ -497,6 +497,13 @@ class WorkerResultsMixin:
                                       f"(допуск {timing['tolerance_ps']} пс)"
                                       if timing['matched'] is not None else
                                       "\nUART TX: байты различаются, времена по индексам не сопоставляются")
+            post_input = report.get('serial_post_boundary_timing')
+            if post_input:
+                terminal_evidence += (f"\nПосле первого ввода: {post_input['outside_tolerance_count']} из "
+                                      f"{post_input['compared_bytes']} пар вне допуска "
+                                      f"(доп. диагностика, полный UART уже оценён)"
+                                      if post_input['available'] else
+                                      "\nПосле первого ввода нет сопоставимых UART TX-байтов")
             if report["mismatch_count"]:
                 title = f"SimulIDE I/O: различия ({report['mismatch_count']})"
                 QMessageBox.warning(self, title,

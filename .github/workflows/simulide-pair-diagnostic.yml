@@ -1602,6 +1602,7 @@ jobs:
                      'first_input_s': readiness['first_input_s'],
                      'uart_bytes_match': report['serial_matched'],
                      'uart_timing': report['serial_timing'],
+                     'post_input_uart_timing_diagnostic': report['serial_post_boundary_timing'],
                      'vcd_mismatch_count': measured['vcd_mismatch_count'],
                      'selected_gpio_edge_times_within_tolerance':
                          finding['selected_output_edge_times_within_tolerance'],

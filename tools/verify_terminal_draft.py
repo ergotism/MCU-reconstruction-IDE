@@ -51,6 +51,7 @@ def verify_terminal_draft(*, runner: Path, circuit: Path, circ_id: str, mcu: str
     draft['serial']['inputs'] = [{'time_s': probe_s, 'text': '\n'}]
     draft['serial']['required_outputs'] = []
     draft['serial'].pop('timing_tolerance_s', None)  # baseline only locates startup
+    draft['serial'].pop('timing_diagnostic_from_s', None)
     baseline = validate_scenario(draft, inspect_circuit(circuit), circ_id)
     output.mkdir(parents=True, exist_ok=True)
     probe = output / 'baseline-scenario.json'
@@ -73,6 +74,8 @@ def verify_terminal_draft(*, runner: Path, circuit: Path, circ_id: str, mcu: str
         commands=commands, gap_s=gap_s, tail_s=tail_s)
     # The selected marker must be present before the baseline probe for BOTH
     # images. No assumption about e.g. 25 ms boot or parser readiness is made.
+    # This *additional* post-input summary does not waive full-stream TX timing.
+    plan['serial']['timing_diagnostic_from_s'] = evidence['first_input_s']
     plan = validate_scenario(plan, inspect_circuit(circuit), circ_id)
     scheduled = output / 'scenario.json'
     scheduled.write_text(json.dumps(plan, ensure_ascii=False, indent=2) + '\n')

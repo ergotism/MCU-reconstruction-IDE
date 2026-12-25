@@ -3,7 +3,8 @@ from copy import deepcopy
 
 import pytest
 
-from core.emulator.simulide_automation import compare_uart_byte_times, validate_scenario
+from core.emulator.simulide_automation import (compare_uart_byte_times,
+                                              diagnose_uart_after_boundary, validate_scenario)
 from core.emulator.simulide_controller import SimulIDEError
 
 
@@ -18,6 +19,21 @@ def test_same_index_uart_time_tolerance_is_inclusive_and_bounded():
                                    ([1], [1], -1)):
         with pytest.raises(SimulIDEError):
             compare_uart_byte_times(left, right, tolerance)
+
+
+def test_post_input_diagnostic_never_hides_pre_input_mismatch():
+    original = [100, 200, 1_100, 1_200]
+    reconstructed = [500, 600, 1_115, 1_230]
+    full = compare_uart_byte_times(original, reconstructed, 20e-12)
+    subset = diagnose_uart_after_boundary(original, reconstructed, 20e-12, 1000e-12)
+    assert full['outside_tolerance_count'] == 3
+    assert subset['available'] and subset['compared_bytes'] == 2
+    assert subset['outside_tolerance_count'] == 1
+    assert subset['excluded_before_count'] == 2
+    crossing = diagnose_uart_after_boundary([900, 1100], [1050, 1120], 20e-12, 1000e-12)
+    assert crossing['crossing_pairs'] == 1 and crossing['compared_bytes'] == 1
+    empty = diagnose_uart_after_boundary([10], [11], 0, 1000e-12)
+    assert empty['available'] is False
 
 
 def test_uart_timing_tolerance_is_explicit_and_validated():
@@ -40,3 +56,14 @@ def test_uart_timing_tolerance_is_explicit_and_validated():
         scenario['serial']['timing_tolerance_s'] = value
         with pytest.raises(SimulIDEError, match='timing_tolerance_s'):
             validate_scenario(scenario, inventory, 'mega2560-63')
+    scenario = deepcopy(base)
+    scenario['serial'].update(timing_tolerance_s=.00002, timing_diagnostic_from_s=.2)
+    assert validate_scenario(scenario, inventory, 'mega2560-63')['serial']['timing_diagnostic_from_s'] == .2
+    for bad in (True, -1, 1, float('nan')):
+        scenario['serial']['timing_diagnostic_from_s'] = bad
+        with pytest.raises(SimulIDEError, match='timing_diagnostic_from_s'):
+            validate_scenario(scenario, inventory, 'mega2560-63')
+    del scenario['serial']['timing_tolerance_s']
+    scenario['serial']['timing_diagnostic_from_s'] = .2
+    with pytest.raises(SimulIDEError, match='timing_diagnostic_from_s'):
+        validate_scenario(scenario, inventory, 'mega2560-63')
