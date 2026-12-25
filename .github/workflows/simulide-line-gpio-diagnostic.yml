@@ -11,6 +11,8 @@ on:
       - 'integrations/simulide_sr2/arduino_line_gpio_smoke/**'
       - 'integrations/simulide_sr2/automation.patch'
       - 'tools/probe_arduino_line_gpio.py'
+      - 'tools/segment_terminal_gpio_latency.py'
+      - 'tests/test_segment_terminal_gpio_latency.py'
       - 'tools/assess_terminal_gpio_contract.py'
       - 'tools/diagnose_external_windows.py'
       - 'core/emulator/simulide_*.py'
@@ -35,7 +37,8 @@ jobs:
             libqt5svg5-dev libqt5serialport5-dev qtmultimedia5-dev libgl1-mesa-dev
           python -m pip install -r requirements.txt pytest
           python -m pytest -q tests/test_assess_terminal_gpio_contract.py \
-            tests/test_diagnose_external_windows.py tests/test_probe_avr_post_startup.py
+            tests/test_diagnose_external_windows.py tests/test_probe_avr_post_startup.py \
+            tests/test_segment_terminal_gpio_latency.py
       - name: Build pinned managed SR2 in separate directory
         shell: bash
         run: |

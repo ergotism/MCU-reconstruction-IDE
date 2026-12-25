@@ -15,6 +15,7 @@ from tools.assess_terminal_gpio_contract import write_assessment
 from tools.compare_simulide_pair import compare
 from tools.probe_avr_post_startup import attested_plan
 from tools.summarize_simulide_baseline import summarize_run
+from tools.segment_terminal_gpio_latency import write_segmentation
 
 
 def run(root: Path) -> dict:
@@ -69,6 +70,11 @@ def run(root: Path) -> dict:
         raise ValueError(f'Line/heap assessment NOT_VERIFIED: {finding.get("reason")}')
     if not finding['sides']['original']['observed']:
         raise ValueError('Original Arduino String fixture failed selected terminal/GPIO contract')
+    boundaries = write_segmentation(measured, report, finding, out / 'rx-gpio-boundaries.json')
+    print(f'::notice title=Attested RX-to-GPIO boundaries (NOT parser timing)::'
+          f'status={boundaries["status"]}, '
+          f'deltas={str(boundaries.get("candidate_minus_original"))[:1050]}, '
+          f'reason={boundaries.get("reason")}; no per-source-line or ISR-cost attribution')
     return finding
 
 
