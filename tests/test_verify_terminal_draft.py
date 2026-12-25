@@ -78,6 +78,22 @@ def test_missing_startup_marker_does_not_run_command_replay(setup, monkeypatch):
     assert not (setup[5] / 'scenario.json').exists()
 
 
+def test_incomplete_final_rx_is_not_reported_as_a_result(setup, monkeypatch):
+    original_compare = mod.compare
+    def missing_byte(*args):
+        result = original_compare(*args)
+        if args[-1].name == 'terminal-pair':
+            path = Path(result['report_path'])
+            report = json.loads(path.read_text())
+            report['uart_rx_delivery_reconstructed']['complete'] = False
+            path.write_text(json.dumps(report))
+        return result
+    monkeypatch.setattr(mod, 'compare', missing_byte)
+    with pytest.raises(ValueError, match='RX delivery incomplete'):
+        _run(setup)
+    assert len(setup[-1]) == 2
+
+
 @pytest.mark.parametrize('marker,commands', [('', ['G26\n']), ('R\n', ['G26\n']),
                                             ('READY', []), ('READY', ['G26\n'] * 101)])
 def test_invalid_draft_fails_before_running_baseline(setup, marker, commands):
