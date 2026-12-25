@@ -13,6 +13,7 @@ on:
       - 'tools/verify_terminal_draft.py'
       - 'core/emulator/simulide_automation.py'
       - 'tests/test_simulide_uart_timing.py'
+      - 'tests/test_simulide_uart_timing_runner.py'
       - 'tools/probe_avr_post_startup.py'
       - 'tests/test_verify_terminal_draft.py'
       - 'tests/test_terminal_io_draft_gui.py'
@@ -40,4 +41,4 @@ jobs:
           python -m pytest -q tests/test_terminal_io_draft_gui.py \
             tests/test_terminal_io_main_window.py tests/test_verify_terminal_draft.py tests/test_probe_avr_post_startup.py \
             tests/test_terminal_scenarios.py tests/test_simulide_uart_timing.py \
-            tests/test_simulide_worker.py
+            tests/test_simulide_uart_timing_runner.py tests/test_simulide_worker.py
