@@ -140,6 +140,15 @@ def train_and_check(training: list[dict], holdouts: list[dict], *,
                         for c in checks)
                  and not any(c['symbol'] == name and c['classification'] == 'unattributed_hex_hit'
                              for c in checks)}
+    # The export is deliberately bound to this training set and its holdout;
+    # do not interpret it as a toolchain-independent library database.
+    export = [{'training_elf_symbol': name, 'code_hex': pattern.hex(),
+               'size': len(pattern),
+               'training_hex_sha256': [sample['hex_sha256'] for sample in train],
+               'verified_holdouts': [c['holdout'] for c in checks
+                                     if c['symbol'] == name and
+                                     c['classification'] == 'elf_confirmed_exact']}
+              for name, pattern in catalog if name in validated]
     target_results = []
     if targets is not None:
         if not isinstance(targets, list) or len(targets) > 4:
@@ -168,7 +177,8 @@ def train_and_check(training: list[dict], holdouts: list[dict], *,
                         for s in samples],
             'training_count': len(train), 'holdout_count': len(test),
             'exact_multi_build_patterns': len(catalog), 'heldout_elf_validated_patterns': len(validated),
-            'holdout_checks': checks, 'hex_only_targets': target_results,
+            'validated_fingerprints': export, 'holdout_checks': checks,
+            'hex_only_targets': target_results,
             'scope': 'Exact pinned-build Flash bytes and ELF-grounded names only. '
                      'No address-independent matching, library attribution from HEX alone, '
                      'execution coverage, variable/heap identification or firmware equivalence.'}

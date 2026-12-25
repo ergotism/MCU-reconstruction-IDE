@@ -43,6 +43,8 @@ def test_multi_build_training_and_holdout_elf_ground_truth(tmp_path, monkeypatch
                                 targets=[{'label': 'unknown', 'hex': target['hex']}])
     assert report['status'] == 'diagnostic_only'
     assert report['exact_multi_build_patterns'] == 1
+    assert report['validated_fingerprints'][0]['code_hex'] == pattern.hex()
+    assert report['validated_fingerprints'][0]['verified_holdouts'] == ['three']
     check = report['holdout_checks'][0]
     assert check['matches_at_byte_addresses'] == [24]
     assert check['classification'] == 'elf_confirmed_exact'
@@ -54,6 +56,7 @@ def test_multi_build_training_and_holdout_elf_ground_truth(tmp_path, monkeypatch
     report = fp.train_and_check([left, right], [held], targets=[{'label': 'unknown', 'hex': target['hex']}])
     assert report['holdout_checks'][0]['classification'] == 'unattributed_hex_hit'
     assert report['hex_only_targets'][0]['patterns'] == []  # holdout false positive disables label
+    assert report['validated_fingerprints'] == []
 
 
 def test_nonidentical_bytes_aliases_and_duplicate_builds_refuse_labels(tmp_path, monkeypatch):
