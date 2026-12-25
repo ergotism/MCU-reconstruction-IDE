@@ -2747,6 +2747,7 @@ jobs:
           name: simulide-two-hex-uart-diagnostic
           path: |
             ${{ runner.temp }}/host-tests.log
+            ${{ runner.temp }}/mega-stack-trial.log
             ${{ runner.temp }}/stack-map/diagnostic.json
             ${{ runner.temp }}/stack-map/candidate_symbols.json
             ${{ runner.temp }}/ir-attribution/attribution.json
