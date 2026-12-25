@@ -19,6 +19,8 @@ on:
       - 'tests/test_attribute_pc_latency_windows.py'
       - 'tools/probe_avr_stack_inline.py'
       - 'tests/test_probe_avr_stack_inline.py'
+      - 'tools/probe_gpio_quiet.py'
+      - 'tests/test_probe_gpio_quiet.py'
       - 'tests/test_simulide_pc_time_windows.py'
       - 'integrations/simulide_sr2/convey15_flash_watch.json'
       - 'tools/compare_indirect_startup.py'
@@ -124,6 +126,11 @@ jobs:
           elif test -f evidence/g26-both-axes.log; then
             echo "::error title=Dual-axis G26 NOT_VERIFIED::$(tail -n 12 evidence/g26-both-axes.log | tr '\n' ' ' | cut -c1-3000)"
           fi
+          if test -f evidence/g26-invalid/summary.json; then
+            echo "::notice title=Invalid G26 UART and no-edge contract (NOT equivalence)::$(jq -c 'with_entries(.value |= {status, full_uart_match, vcd_mismatch_count, sides})' evidence/g26-invalid/summary.json | cut -c1-3500)"
+          elif test -f evidence/g26-invalid.log; then
+            echo "::error title=Invalid G26 NOT_VERIFIED::$(tail -n 12 evidence/g26-invalid.log | tr '\n' ' ' | cut -c1-3000)"
+          fi
   linux-pair:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -141,7 +148,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_profile_pc_latency_windows.py tests/test_attribute_pc_latency_windows.py tests/test_probe_avr_stack_inline.py tests/test_simulide_pc_time_windows.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
+          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_profile_pc_latency_windows.py tests/test_attribute_pc_latency_windows.py tests/test_probe_avr_stack_inline.py tests/test_probe_gpio_quiet.py tests/test_simulide_pc_time_windows.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
             tail -n 110 "$RUNNER_TEMP/host-tests.log"
             echo "::error title=Host tests failed::$(tail -n 45 "$RUNNER_TEMP/host-tests.log" | tr '\n' ' ' | cut -c1-3800)"
             exit 1
@@ -1723,6 +1730,93 @@ jobs:
           print('G26 both-axis selected I/O, not all-firmware equivalence:', findings)
           PY
           cat "$RUNNER_TEMP/g26-both-axes.log"
+      - name: Probe invalid G26 after readiness without either driver enable edge
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' > "$RUNNER_TEMP/g26-invalid.log" 2>&1
+          import json, os
+          from pathlib import Path
+          from tools.compare_simulide_pair import compare
+          from tools.diagnose_external_windows import diagnose
+          from tools.probe_gpio_quiet import quiet_window
+          from tools.summarize_simulide_baseline import summarize_run
+          root = Path(os.environ['RUNNER_TEMP'])
+          out = root / 'g26-invalid'
+          out.mkdir(parents=True, exist_ok=True)
+          # Previous two-output scenario attests both exact wired pin IDs.
+          wired = json.loads((root / 'g26-both-axes/summary.json').read_text())
+          if not wired['product']['sides']['original']['both_outputs_and_responses_observed']:
+              raise SystemExit('Reference two-output wiring not attested')
+          circuit = root / 'pair-setup/circuit.sim1'
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          original = root / 'reference/convey15.hex'
+          plan = json.loads((root / 'g26-both-axes/scenario.json').read_text())
+          plan['serial']['inputs'] = [{'time_s': plan['serial']['inputs'][0]['time_s'],
+                                       'text': 'G26 S2 P0\n'}]
+          first_s = plan['serial']['inputs'][0]['time_s']
+          plan['duration_s'] = round(first_s + .25, 6)
+          scenario = out / 'scenario.json'
+          scenario.write_text(json.dumps(plan, indent=2) + '\n')
+          outputs = ('mega2560-63-PORTD7', 'mega2560-63-PORTF2')
+          expected = b'Err: G26 needs S0 or S1'
+          result = {}
+          for label, variant in (('product', root / 'current-candidate/candidate.hex'),
+                                 ('stack-o2', root / 'stack-o2-g26/fastpath.hex')):
+              if not variant.is_file():
+                  result[label] = {'status': 'not_verified', 'reason': 'variant HEX not built'}
+                  continue
+              folder = out / label
+              pair = compare(runner, circuit, 'mega2560-63', 'atmega2560', original,
+                             variant, scenario, folder / 'pair', timeout_s=120)
+              if pair['status'] == 'not_verified':
+                  raise SystemExit(f'Invalid G26 {label} pair NOT_VERIFIED: {pair.get("error")}')
+              measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                                       candidate=variant, scenario=scenario,
+                                       manifest=folder / 'pair/comparison.json')
+              report = json.loads(Path(pair['report_path']).read_text())
+              proof = diagnose(measured, report)
+              if proof['status'] != 'diagnostic_only':
+                  raise SystemExit(f'Invalid G26 {label} attestation NOT_VERIFIED: {proof.get("reason")}')
+              first_ps = round(first_s * 1e12)
+              sides = {}
+              for side in ('original', 'reconstructed'):
+                  raw = bytes.fromhex(report[f'serial_{side}_hex'])
+                  times = report[f'serial_{side}_time_ps']
+                  marker = b'convey15 v2.4.0'
+                  ready = raw.find(marker)
+                  if (ready < 0 or times[ready + len(marker) - 1] >= first_ps or
+                          measured['sides'][side]['rxen0_time_ps'] >= first_ps or
+                          not measured['sides'][side]['input_at_decoder'] or
+                          report[f'physical_sp_{side}']['outside_sram_count']):
+                      raise SystemExit(f'Invalid G26 {label} {side} startup/RX/SP NOT_VERIFIED')
+                  error = raw.find(expected)
+                  responded = (error >= 0 and first_ps < times[error] and
+                               times[error + len(expected) - 1] < round(plan['duration_s'] * 1e12))
+                  quiet = {pin: quiet_window(report[side]['signals'][pin],
+                                             first_s, plan['duration_s'], 0)
+                           for pin in outputs}
+                  sides[side] = {'error_response_observed': responded,
+                                 'both_enable_outputs_quiet_low': all(x['observed'] for x in quiet.values()),
+                                 'outputs': quiet}
+              if not (sides['original']['error_response_observed'] and
+                      sides['original']['both_enable_outputs_quiet_low']):
+                  raise SystemExit('Invalid G26 reference error/no-edge contract NOT_VERIFIED')
+              if report['serial_matched'] != (report['serial_original_hex'] ==
+                                               report['serial_reconstructed_hex']):
+                  raise SystemExit(f'Invalid G26 {label} UART equality inconsistent')
+              result[label] = {'status': 'diagnostic_only',
+                               'original_sha256': measured['original_sha256'],
+                               'candidate_sha256': measured['candidate_sha256'],
+                               'full_uart_match': report['serial_matched'],
+                               'vcd_mismatch_count': report['mismatch_count'],
+                               'sides': sides}
+          (out / 'summary.json').write_text(json.dumps(result, indent=2) + '\n')
+          print('Invalid G26 post-ready error and two quiet outputs, NOT equivalence:', result)
+          PY
+          cat "$RUNNER_TEMP/g26-invalid.log"
       - name: Isolate terminal-to-GPIO contract in independent AVR firmware
         env:
           QT_QPA_PLATFORM: offscreen
@@ -3075,6 +3169,8 @@ jobs:
             ${{ runner.temp }}/g26-axis1/**
             ${{ runner.temp }}/g26-both-axes.log
             ${{ runner.temp }}/g26-both-axes/**
+            ${{ runner.temp }}/g26-invalid.log
+            ${{ runner.temp }}/g26-invalid/**
             ${{ runner.temp }}/stack-map/diagnostic.json
             ${{ runner.temp }}/stack-map/candidate_symbols.json
             ${{ runner.temp }}/ir-attribution/attribution.json
