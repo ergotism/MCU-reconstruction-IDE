@@ -2,7 +2,23 @@
 import pytest
 
 from core.analysis.ir_cpp_runtime import core_runtime
-from tools.probe_avr_stack_inline import inline_virtual_stack_source, optimize_virtual_stack_source
+from tools.probe_avr_stack_inline import (inline_virtual_stack_source, optimize_virtual_stack_source,
+                                          optimize_return_pop_source)
+
+
+def test_return_pop_trial_changes_only_qualifier_and_fails_closed():
+    source = core_runtime('', far_flash=True, wide_pc=True)
+    modified = optimize_return_pop_source(source)
+    qualifier = 'FW_NOINLINE __attribute__((optimize("O2"))) uint32_t pop24('
+    assert modified != source
+    assert modified.replace(qualifier, 'FW_NOINLINE uint32_t pop24(') == source
+    with pytest.raises(ValueError, match='unchanged'):
+        optimize_return_pop_source(modified)
+    with pytest.raises(ValueError, match='24-bit'):
+        optimize_return_pop_source(core_runtime('', far_flash=False, wide_pc=False))
+    with pytest.raises(ValueError, match='exact generated'):
+        optimize_return_pop_source(source.replace('const uint8_t hi = pop8(at);',
+                                                  'const uint8_t hi = 0;'))
 
 
 @pytest.mark.parametrize('far,wide', [(False, False), (True, True)])

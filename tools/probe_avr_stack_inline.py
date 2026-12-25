@@ -9,6 +9,29 @@ from __future__ import annotations
 import re
 
 
+def optimize_return_pop_source(source: str) -> str:
+    """Experiment with O2 on the single out-of-line 24-bit return pop only.
+
+    Refuse non-Mega layouts, unexpected bodies and repeated transformations.
+    Even a measured speed change would include compiler/code-layout effects.
+    """
+    pattern = (r'FW_NOINLINE uint32_t pop24\(uint32_t at\) \{\n'
+               r'(?P<body>.*?)\n\}')
+    matches = list(re.finditer(pattern, source, re.DOTALL))
+    if len(matches) != 1 or 'FW_NOINLINE void push24(uint32_t v, uint32_t at)' not in source:
+        raise ValueError('Expected one unchanged 24-bit return-stack layout')
+    body = matches[0].group('body')
+    expected = ('  const uint8_t top = pop8(at);\n'
+                '  const uint8_t hi = pop8(at);\n'
+                '  const uint8_t lo = pop8(at);\n'
+                '  return ((uint32_t)top << 16) | ((uint16_t)hi << 8) | lo;')
+    if body != expected:
+        raise ValueError('Expected exact generated pop24 body; no experiment built')
+    start = matches[0].start()
+    return (source[:start] + 'FW_NOINLINE __attribute__((optimize("O2")))' +
+            source[start + len('FW_NOINLINE'):])
+
+
 def optimize_virtual_stack_source(source: str) -> str:
     """Try GCC O2 on two out-of-line stack helpers; do not inline call sites.
 
