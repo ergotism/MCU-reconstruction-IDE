@@ -1322,7 +1322,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python - <<'PY'
+          trap 'echo "::error title=Mega virtual-stack trial NOT_VERIFIED::$(tail -n 16 "$RUNNER_TEMP/mega-stack-trial.log" | tr "\n" " " | cut -c1-3500)"' ERR
+          python - <<'PY' > "$RUNNER_TEMP/mega-stack-trial.log" 2>&1
           import json, os
           from pathlib import Path
           from tools.assess_terminal_gpio_contract import write_assessment
@@ -1390,6 +1391,7 @@ jobs:
                 f'selected GPIO-within-tolerance={finding["selected_output_edge_times_within_tolerance"]}; '
                 f'unchanged product, no all-I/O equivalence')
           PY
+          cat "$RUNNER_TEMP/mega-stack-trial.log"
       - name: Isolate terminal-to-GPIO contract in independent AVR firmware
         env:
           QT_QPA_PLATFORM: offscreen
