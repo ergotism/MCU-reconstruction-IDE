@@ -15,6 +15,8 @@ on:
       - 'tests/test_relate_flash_watch_to_io.py'
       - 'tools/profile_pc_latency_windows.py'
       - 'tests/test_profile_pc_latency_windows.py'
+      - 'tools/subdivide_pc_latency_windows.py'
+      - 'tests/test_subdivide_pc_latency_windows.py'
       - 'tools/attribute_pc_latency_windows.py'
       - 'tests/test_attribute_pc_latency_windows.py'
       - 'tools/probe_avr_stack_inline.py'
@@ -120,6 +122,11 @@ jobs:
           else
             echo '::notice title=Mega stack trial not reached::No isolated trial log was uploaded; another step failed.'
           fi
+          if test -f evidence/terminal-gpio-contract/pc-slices/summary.json; then
+            echo "::notice title=G26 candidate four-slice PC residual (NOT costs)::$(jq -c '{candidate_sha256, whole_vs_sliced, source_windows: [.source_windows[] | {command, slice, mapped_cpp_steps, other_steps_not_in_top_128}]}' evidence/terminal-gpio-contract/pc-slices/summary.json | cut -c1-3000)"
+          elif test -f evidence/g26-pc-slices.log; then
+            echo "::error title=G26 PC-slice diagnostic NOT_VERIFIED::$(tail -n 12 evidence/g26-pc-slices.log | tr '\n' ' ' | cut -c1-2800)"
+          fi
           if test -f evidence/stack-o2-g26/pc-window-summary.json; then
             echo "::notice title=O2 G26 UDR-to-GPIO PC steps (NOT costs)::$(tr '\n' ' ' < evidence/stack-o2-g26/pc-window-summary.json | cut -c1-2800)"
           elif test -f evidence/stack-o2-pc.log; then
@@ -160,7 +167,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_profile_pc_latency_windows.py tests/test_attribute_pc_latency_windows.py tests/test_probe_avr_stack_inline.py tests/test_probe_gpio_quiet.py tests/test_measure_uart_response_window.py tests/test_simulide_pc_time_windows.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
+          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_profile_pc_latency_windows.py tests/test_subdivide_pc_latency_windows.py tests/test_attribute_pc_latency_windows.py tests/test_probe_avr_stack_inline.py tests/test_probe_gpio_quiet.py tests/test_measure_uart_response_window.py tests/test_simulide_pc_time_windows.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
             tail -n 110 "$RUNNER_TEMP/host-tests.log"
             echo "::error title=Host tests failed::$(tail -n 45 "$RUNNER_TEMP/host-tests.log" | tr '\n' ' ' | cut -c1-3800)"
             exit 1
@@ -1576,6 +1583,78 @@ jobs:
                     f'other={row["other_steps"]}, top={row["top_pcs"][:12]}; '
                     f'PCs only in own HEX; no CPU-cycle or source-time attribution')
           PY
+      - name: Split attested candidate G26 PC residual into four disjoint time slices
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' > "$RUNNER_TEMP/g26-pc-slices.log" 2>&1
+          import json, os
+          from pathlib import Path
+          from tools.assess_terminal_gpio_contract import write_assessment as assess_gpio
+          from tools.attribute_pc_latency_windows import attribute_window_lines
+          from tools.compare_simulide_pair import compare
+          from tools.segment_terminal_gpio_latency import write_segmentation
+          from tools.subdivide_pc_latency_windows import prepare_slices, write_assessment
+          from tools.summarize_simulide_baseline import summarize_run
+          root = Path(os.environ['RUNNER_TEMP'])
+          base = root / 'terminal-gpio-contract'
+          out = base / 'pc-slices'
+          out.mkdir(parents=True, exist_ok=True)
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          circuit = root / 'pair-setup/circuit.sim1'
+          original = root / 'reference/convey15.hex'
+          candidate = root / 'current-candidate/candidate.hex'
+          scenario = json.loads((base / 'scenario.json').read_text())
+          baseline = json.loads((base / 'rx-gpio-boundaries.json').read_text())
+          whole = json.loads((base / 'pc-window-histograms.json').read_text())
+          plan, labels = prepare_slices(scenario, baseline, whole)
+          target = out / 'scenario.json'
+          target.write_text(json.dumps(plan, indent=2) + '\n')
+          manifest = compare(runner, circuit, 'mega2560-63', 'atmega2560', original,
+                             candidate, target, out / 'pair', timeout_s=120)
+          if manifest['status'] == 'not_verified':
+              raise SystemExit(f'G26 PC-slice replay NOT_VERIFIED: {manifest.get("error")}')
+          measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                                   candidate=candidate, scenario=target,
+                                   manifest=out / 'pair/comparison.json')
+          report = json.loads(Path(manifest['report_path']).read_text())
+          if not report['serial_matched']:
+              raise SystemExit('G26 split-PC full captured UART bytes differ; NOT_VERIFIED')
+          transitions = [
+              {'input_index': 0, 'before': 0, 'after': 1, 'uart_response': 'G26: axis 0 driver=OFF'},
+              {'input_index': 1, 'before': 1, 'after': 0, 'uart_response': 'G26: axis 0 driver=ON'},
+          ]
+          gpio = assess_gpio(measured, report, out / 'gpio.json',
+                             signal='mega2560-63-PORTD7', transitions=transitions,
+                             max_latency_s=.08)
+          if (gpio['status'] != 'diagnostic_only' or
+                  not all(gpio['sides'][s]['observed'] for s in ('original', 'reconstructed')) or
+                  any(report[f'physical_sp_{s}']['outside_sram_count']
+                      for s in ('original', 'reconstructed'))):
+              raise SystemExit('G26 split-PC UART/GPIO or physical SP not observed')
+          replay = write_segmentation(measured, report, gpio, out / 'boundaries.json')
+          sliced = write_assessment(whole, baseline, replay, labels, report,
+                                    out / 'histograms.json')
+          if sliced['status'] != 'diagnostic_only':
+              raise SystemExit(f'G26 split-PC NOT_VERIFIED: {sliced.get("reason")}')
+          mapped = attribute_window_lines(candidate, root / 'current-candidate/generated.cpp',
+                                          sliced, out / 'source')
+          if mapped['status'] != 'diagnostic_only':
+              raise SystemExit(f'G26 split-PC debug Flash NOT_VERIFIED: {mapped.get("reason")}')
+          summary = {'candidate_sha256': sliced['candidate_sha256'],
+                     'whole_vs_sliced': sliced['summaries'],
+                     'source_windows': [
+                         {'command': x['command_index'], 'slice': i % 4,
+                          'mapped_cpp_steps': x['mapped_cpp_steps'],
+                          'other_steps_not_in_top_128': x['other_steps_not_in_top_128'],
+                          'top_cpp_lines': x['top_cpp_lines'][:3]}
+                         for i, x in enumerate(mapped['windows'])]}
+          (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print('G26 candidate-only four-slice PC residual (NOT costs):', summary)
+          PY
+          cat "$RUNNER_TEMP/g26-pc-slices.log"
       - name: Trial out-of-line O2 virtual stack on post-ready Mega G26 without changing product
         env:
           QT_QPA_PLATFORM: offscreen
@@ -3421,6 +3500,7 @@ jobs:
             ${{ runner.temp }}/io-readable-candidate/indirect-startup.json
             ${{ runner.temp }}/io-readable-candidate/external-windows.json
             ${{ runner.temp }}/terminal-gpio-contract/**
+            ${{ runner.temp }}/g26-pc-slices.log
             ${{ runner.temp }}/stack-o2-g26/**
             ${{ runner.temp }}/terminal-gpio-fixture/**
             ${{ runner.temp }}/arduino-line-gpio/**
