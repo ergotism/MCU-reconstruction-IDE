@@ -23,6 +23,9 @@ on:
       - 'tests/test_probe_avr_stack_inline.py'
       - 'tools/probe_gpio_quiet.py'
       - 'tests/test_probe_gpio_quiet.py'
+      - 'tools/verify_terminal_draft.py'
+      - 'tests/test_verify_terminal_draft.py'
+      - 'tests/test_simulide_uart_timing.py'
       - 'tools/measure_uart_response_window.py'
       - 'tests/test_measure_uart_response_window.py'
       - 'tests/test_simulide_pc_time_windows.py'
@@ -131,6 +134,11 @@ jobs:
             echo "::notice title=G26 candidate top-512 PC coverage (NOT costs)::$(jq -c '{candidate_sha256, commands: [.commands[] | {command, total_steps, top128_other_steps, top512_other_steps, top512_distinct_pcs, mapped_cpp_steps, rank_129_512: {ranked_pc_steps: .rank_129_512.ranked_pc_steps, mapped_cpp_steps: .rank_129_512.mapped_cpp_steps, top_cpp_lines: .rank_129_512.top_cpp_lines[:5]}}]}' evidence/terminal-gpio-contract/pc-top512/summary.json | cut -c1-3500)"
           elif test -f evidence/g26-pc-top512.log; then
             echo "::error title=G26 top-512 diagnostic NOT_VERIFIED::$(tail -n 12 evidence/g26-pc-top512.log | tr '\n' ' ' | cut -c1-2800)"
+          fi
+          if test -f evidence/g26-terminal-draft/summary.json; then
+            echo "::notice title=Post-marker G26 typed terminal and UART timing (NOT equivalence)::$(jq -c . evidence/g26-terminal-draft/summary.json | cut -c1-2600)"
+          elif test -f evidence/g26-terminal-draft.log; then
+            echo "::error title=Post-marker G26 typed terminal NOT_VERIFIED::$(tail -n 12 evidence/g26-terminal-draft.log | tr '\n' ' ' | cut -c1-2500)"
           fi
           if test -f evidence/terminal-gpio-contract/pc-top2048/summary.json; then
             echo "::notice title=G26 candidate top-2048 PC coverage (NOT costs)::$(jq -c '{candidate_sha256, commands: [.commands[] | {command, total_steps, top512_other_steps, top2048_other_steps, top2048_distinct_pcs, mapped_cpp_steps, rank_513_2048: {ranked_pc_steps: .rank_513_2048.ranked_pc_steps, mapped_cpp_steps: .rank_513_2048.mapped_cpp_steps, top_cpp_lines: .rank_513_2048.top_cpp_lines[:5]}}]}' evidence/terminal-gpio-contract/pc-top2048/summary.json | cut -c1-3500)"
@@ -1539,6 +1547,69 @@ jobs:
                 f'output-edge-time-within-tolerance={result["selected_output_edge_times_within_tolerance"]}; '
                 f'only one wired GPIO plus requested UART responses, no universal PASS')
           PY
+      - name: Gate user-terminal G26 inputs on reconstructed-HEX startup and compare UART timing
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' > "$RUNNER_TEMP/g26-terminal-draft.log" 2>&1
+          import json, os
+          from pathlib import Path
+          from tools.assess_terminal_gpio_contract import write_assessment
+          from tools.summarize_simulide_baseline import summarize_run
+          from tools.verify_terminal_draft import verify_terminal_draft
+          root = Path(os.environ['RUNNER_TEMP'])
+          out = root / 'g26-terminal-draft'
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          circuit = root / 'pair-setup/circuit.sim1'
+          original = root / 'reference/convey15.hex'
+          candidate = root / 'current-candidate/candidate.hex'
+          prior = json.loads((root / 'terminal-gpio-contract/scenario.json').read_text())
+          prior.pop('watch_flash_byte_addresses', None)  # old original-only Flash addresses
+          prior['duration_s'] = .6  # baseline observation, not assumed boot readiness
+          prior['serial']['required_outputs'] = [
+              'convey15 v2.4.0', 'G26: axis 0 driver=OFF', 'G26: axis 0 driver=ON']
+          result = verify_terminal_draft(
+              runner=runner, circuit=circuit, circ_id='mega2560-63', mcu='atmega2560',
+              original=original, candidate=candidate, base=prior,
+              commands=['G26 S0 P0\n', 'G26 S1 P0\n'], marker='convey15 v2.4.0',
+              output=out)
+          report = result['report']
+          if (not report['serial_matched'] or report['serial_timing']['matched'] is not False):
+              raise SystemExit('G26 captured UART or TX timing did not match expected negative control')
+          measured = summarize_run(
+              runner=runner, circuit=circuit, original=original, candidate=candidate,
+              scenario=Path(result['scenario_path']), manifest=out / 'terminal-pair/comparison.json')
+          expected = [
+              {'input_index': 0, 'before': 0, 'after': 1,
+               'uart_response': 'G26: axis 0 driver=OFF'},
+              {'input_index': 1, 'before': 1, 'after': 0,
+               'uart_response': 'G26: axis 0 driver=ON'}]
+          finding = write_assessment(measured, report, out / 'assessment.json',
+                                     signal='mega2560-63-PORTD7', transitions=expected,
+                                     max_latency_s=.08)
+          if (finding['status'] != 'diagnostic_only' or
+                  not all(finding['sides'][side]['observed'] for side in ('original', 'reconstructed'))):
+              raise SystemExit('G26 selected UART/GPIO after measured startup not observed')
+          readiness = json.loads(Path(result['readiness_path']).read_text())
+          final = json.loads(Path(result['scenario_path']).read_text())
+          if (not round(final['serial']['inputs'][0]['time_s'] * 1e12) > readiness['threshold_ps'] or
+                  finding['selected_output_edge_times_within_tolerance']):
+              raise SystemExit('G26 readiness or expected negative timing control changed')
+          summary = {'status': 'diagnostic_only', 'equivalence_proven': False,
+                     'candidate_sha256': measured['candidate_sha256'],
+                     'first_input_s': readiness['first_input_s'],
+                     'uart_bytes_match': report['serial_matched'],
+                     'uart_timing': report['serial_timing'],
+                     'vcd_mismatch_count': measured['vcd_mismatch_count'],
+                     'selected_gpio_edge_times_within_tolerance':
+                         finding['selected_output_edge_times_within_tolerance'],
+                     'scope': 'Selected reconstructed-HEX post-marker G26, not full firmware equivalence'}
+          (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print('G26 terminal draft on reconstructed HEX, NOT equivalence:', summary)
+          PY
+          cat "$RUNNER_TEMP/g26-terminal-draft.log"
       - name: Replay attested G26 UART-to-GPIO windows with per-image bounded PC histograms
         env:
           QT_QPA_PLATFORM: offscreen
@@ -3891,6 +3962,8 @@ jobs:
             ${{ runner.temp }}/g26-pc-slices.log
             ${{ runner.temp }}/g26-pc-top512.log
             ${{ runner.temp }}/g26-pc-top2048.log
+            ${{ runner.temp }}/g26-terminal-draft.log
+            ${{ runner.temp }}/g26-terminal-draft/**
             ${{ runner.temp }}/return-pop-o2-g26/**
             ${{ runner.temp }}/mega-return-pop-trial.log
             ${{ runner.temp }}/return-pop-uart.log
