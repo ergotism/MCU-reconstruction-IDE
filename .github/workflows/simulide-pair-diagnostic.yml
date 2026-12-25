@@ -87,6 +87,25 @@ permissions:
   actions: read
 
 jobs:
+  mega-stack-trial-evidence:
+    # Separate check: GitHub retains only 50 annotations per check-run, and the
+    # large diagnostic job may exhaust them before the late G26 experiment.
+    needs: linux-pair
+    if: ${{ always() && needs.linux-pair.result == 'failure' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: simulide-two-hex-uart-diagnostic
+          path: evidence
+      - name: Show isolated G26 trial failure if present
+        shell: bash
+        run: |
+          if test -f evidence/mega-stack-trial.log; then
+            echo "::error title=Isolated Mega G26 trial failure::$(tail -n 20 evidence/mega-stack-trial.log | tr '\n' ' ' | cut -c1-3500)"
+          else
+            echo '::notice title=Mega stack trial not reached::No isolated trial log was uploaded; another step failed.'
+          fi
   linux-pair:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
