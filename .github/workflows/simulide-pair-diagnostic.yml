@@ -110,6 +110,11 @@ jobs:
           elif test -f evidence/uart-command-latency.log; then
             echo "::error title=I6/G5 UART boundaries NOT_VERIFIED::$(tail -n 12 evidence/uart-command-latency.log | tr '\n' ' ' | cut -c1-2800)"
           fi
+          if test -f evidence/uart-command-pc/summary.json; then
+            echo "::notice title=I6/G5 own-HEX UDR-to-TX PC windows (NOT costs)::$(jq -c '{windows, candidate_source: [.candidate_source[] | {command_index, mapped_cpp_steps, other_steps_not_in_top_128, top_cpp_lines: .top_cpp_lines[:5]}]}' evidence/uart-command-pc/summary.json | cut -c1-3300)"
+          elif test -f evidence/uart-command-pc.log; then
+            echo "::error title=I6/G5 PC windows NOT_VERIFIED::$(tail -n 12 evidence/uart-command-pc.log | tr '\n' ' ' | cut -c1-2800)"
+          fi
           if test -f evidence/mega-stack-trial.log; then
             echo "::notice title=Isolated Mega G26 trial status (NOT equivalence)::$(tail -n 20 evidence/mega-stack-trial.log | tr '\n' ' ' | cut -c1-3500)"
           else
@@ -1296,6 +1301,116 @@ jobs:
           print('Attested I6/G5 UART TX boundaries (NOT parser costs):', observed)
           PY
           cat "$RUNNER_TEMP/uart-command-latency.log"
+      - name: Profile own-HEX PCs from UDR to post-ready I6 and G5 UART response
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' > "$RUNNER_TEMP/uart-command-pc.log" 2>&1
+          import json, os
+          from pathlib import Path
+          from core.emulator.simulide_automation import validate_pc_time_windows, validate_uart_rx_trace
+          from tools.attribute_pc_latency_windows import attribute_window_lines
+          from tools.compare_simulide_pair import compare
+          from tools.measure_uart_response_window import response_window
+          from tools.summarize_simulide_baseline import summarize_run
+          root = Path(os.environ['RUNNER_TEMP'])
+          out = root / 'uart-command-pc'
+          out.mkdir(parents=True, exist_ok=True)
+          base = root / 'io-readable-candidate'
+          initial = json.loads((root / 'uart-command-latency/summary.json').read_text())['product']
+          plan = json.loads((base / 'post-startup-scenario.json').read_text())
+          original = root / 'reference/convey15.hex'
+          candidate = root / 'current-candidate/candidate.hex'
+          circuit = root / 'pair-setup/circuit.sim1'
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          labels = ('I6', 'G5 S1000')
+          schedule = plan['serial']['inputs']
+          windows = []
+          identity = []
+          for side in ('original', 'reconstructed'):
+              for index, label in enumerate(labels):
+                  row = initial['sides'][side][label]
+                  start_ps, end_ps = row['last_hardware_udr_read_ps'], row['start_ps']
+                  next_ps = round((schedule[index + 1]['time_s'] if index + 1 < len(labels)
+                                   else plan['duration_s']) * 1e12)
+                  if not round(schedule[index]['time_s'] * 1e12) < start_ps < end_ps < next_ps:
+                      raise SystemExit(f'{side} {label}: UDR-to-TX window not inside command')
+                  windows.append({'start_s': round(start_ps * 1e-12, 12),
+                                  'end_s': round(end_ps * 1e-12, 12)})
+                  identity.append((side, label, start_ps, end_ps))
+          plan['pc_time_windows'] = windows
+          scenario = out / 'scenario.json'
+          scenario.write_text(json.dumps(plan, indent=2) + '\n')
+          pair = compare(runner, circuit, 'mega2560-63', 'atmega2560', original,
+                         candidate, scenario, out / 'pair', timeout_s=120)
+          if pair['status'] == 'not_verified':
+              raise SystemExit(f'I6/G5 PC replay NOT_VERIFIED: {pair.get("error")}')
+          measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                                   candidate=candidate, scenario=scenario,
+                                   manifest=out / 'pair/comparison.json')
+          report = json.loads(Path(pair['report_path']).read_text())
+          if (measured['original_sha256'] != initial['original_sha256'] or
+                  measured['candidate_sha256'] != initial['candidate_sha256'] or
+                  report['scenario']['pc_time_windows'] != windows or
+                  not report['serial_matched']):
+              raise SystemExit('I6/G5 replay identity, PC window or full UART changed')
+          fragments = (b'convey15 v2.4.0', b'G5: speed=1000')
+          rows = []
+          for run_index, side in enumerate(('original', 'reconstructed')):
+              response = report['runs'][run_index]['response']
+              samples = validate_pc_time_windows(response, windows,
+                                                 response['flash_size_words'])['windows']
+              trace = validate_uart_rx_trace(response, plan['duration_s'])
+              if trace != report[f'uart_rx_{side}'] or trace['truncated'] or trace['overrun_count']:
+                  raise SystemExit(f'{side}: replayed UART RX not attested')
+              reads = [x for x in trace['events'] if x['module'].endswith('USART0Rx')
+                       and x['event'] == 'read']
+              if bytes(x['byte'] for x in reads) != b''.join(
+                      command['text'].encode('ascii') for command in schedule):
+                  raise SystemExit(f'{side}: ordered input bytes changed in PC replay')
+              offset = 0
+              raw = bytes.fromhex(report[f'serial_{side}_hex'])
+              for index, label in enumerate(labels):
+                  offset += len(schedule[index]['text'].encode('ascii'))
+                  prior_side, prior_label, start_ps, end_ps = identity[run_index * 2 + index]
+                  if ((prior_side, prior_label) != (side, label) or len(reads) < offset or
+                          reads[offset - 1]['time_ps'] != start_ps):
+                      raise SystemExit(f'{side} {label}: UDR anchor moved in PC replay')
+                  tx = response_window(raw, report[f'serial_{side}_time_ps'], fragments[index],
+                                       round(schedule[index]['time_s'] * 1e12),
+                                       round((schedule[index + 1]['time_s'] if index + 1 < len(labels)
+                                              else plan['duration_s']) * 1e12))
+                  if abs(tx['start_ps'] - end_ps) > 125000:
+                      raise SystemExit(f'{side} {label}: TX anchor moved in PC replay')
+                  sample = samples[run_index * 2 + index]
+                  rows.append({'firmware': side, 'command_index': index, 'command': label,
+                               'start_s': windows[run_index * 2 + index]['start_s'],
+                               'end_s': windows[run_index * 2 + index]['end_s'],
+                               'total_steps': sample['total_steps'],
+                               'distinct_pcs': sample['distinct_pcs'],
+                               'other_steps': sample['other_steps'],
+                               'top_pcs': sample['top_pcs']})
+          evidence = {'status': 'diagnostic_only', 'equivalence_proven': False,
+                      'original_sha256': measured['original_sha256'],
+                      'candidate_sha256': measured['candidate_sha256'], 'rows': rows,
+                      'scope': 'Own-HEX PC steps from last hardware UDR read to first selected UART TX; '
+                               'top 128 plus residual, not parser or line costs.'}
+          (out / 'pc-windows.json').write_text(json.dumps(evidence, indent=2) + '\n')
+          source = attribute_window_lines(candidate, root / 'current-candidate/generated.cpp',
+                                          evidence, out / 'source')
+          if source['status'] != 'diagnostic_only':
+              raise SystemExit(f'I6/G5 debug-Flash mapping NOT_VERIFIED: {source.get("reason")}')
+          summary = {'windows': [{k: x[k] for k in ('firmware', 'command', 'total_steps',
+                                                  'other_steps', 'distinct_pcs')} for x in rows],
+                     'candidate_source': [{k: x[k] for k in ('command_index', 'mapped_cpp_steps',
+                                                            'other_steps_not_in_top_128', 'top_cpp_lines')}
+                                          for x in source['windows']]}
+          (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print('I6/G5 own-HEX UDR-to-TX PC histograms (NOT costs):', summary)
+          PY
+          cat "$RUNNER_TEMP/uart-command-pc.log"
       - name: Probe terminal command and selected connected GPIO output
         env:
           QT_QPA_PLATFORM: offscreen
@@ -3272,6 +3387,8 @@ jobs:
             ${{ runner.temp }}/host-tests.log
             ${{ runner.temp }}/uart-command-latency.log
             ${{ runner.temp }}/uart-command-latency/**
+            ${{ runner.temp }}/uart-command-pc.log
+            ${{ runner.temp }}/uart-command-pc/**
             ${{ runner.temp }}/mega-stack-trial.log
             ${{ runner.temp }}/stack-o2-pc.log
             ${{ runner.temp }}/g26-axis1.log
