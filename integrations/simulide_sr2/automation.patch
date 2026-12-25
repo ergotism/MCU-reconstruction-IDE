@@ -277,10 +277,10 @@ index d7b8571..ee35201 100644
  
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..7606429
+index 0000000..a2c76d9
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,701 @@
+@@ -0,0 +1,755 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -446,6 +446,7 @@ index 0000000..7606429
 +            {"uart_rx_irq_trace", true}, {"uart_tx_write_trace", true},
 +            {"uart_rx_enable_trace", true}, {"indirect_data_pre_rxen_trace", true},
 +            {"physical_sp_samples", true}, {"flash_identity", true},
++            {"selected_flash_pc_watch", true},
 +            {"mcus", QJsonArray{"atmega328p", "atmega2560"}}};
 +        std::printf("%s\n", QJsonDocument(caps).toJson(QJsonDocument::Compact).constData());
 +        return 0;
@@ -576,6 +577,23 @@ index 0000000..7606429
 +    }
 +    auto* sim = Simulator::self();
 +    auto* selected = mcu->automationDataSpace();
++    // Optional, bounded Flash word-PC watch. These byte addresses are scoped to
++    // THIS firmware image; sharing them with another HEX does not equate code.
++    const QJsonValue watchValue = scenario.value("watch_flash_byte_addresses");
++    if (!watchValue.isUndefined() && (!watchValue.isArray() || watchValue.toArray().size() > 16))
++        return fail("Invalid Flash watch address list");
++    const QJsonArray watchRequested = watchValue.toArray();
++    QSet<quint32> watchedWords;
++    for (const auto &entry : watchRequested) {
++        if (!entry.isDouble()) return fail("Flash watch addresses must be integers");
++        const double address = entry.toDouble();
++        if (!std::isfinite(address) || address < 0 || address != std::floor(address)
++            || quint64(address) % 2 || address / 2 >= 262144
++            || address / 2 >= selected->flashSize() || watchedWords.contains(quint32(address / 2)))
++            return fail("Invalid or duplicate Flash watch address");
++        watchedWords.insert(quint32(address / 2));
++    }
++
 +    quint64 observedCpuSteps = 0;
 +    // Stop at the first selected USART0 RXEN transition; no command timing changes.
 +    QHash<quint32,quint64> preRxenPcCounts;
@@ -690,8 +708,28 @@ index 0000000..7606429
 +    quint64 irqTransitionCount = 0;
 +    bool prevSregI = false, prevControllerEnabled = false;
 +    const quint32 stackStep = qMax(quint32(1), (ramSize - sramStart) / 8);
++    // Window 0 is startup; window i>0 begins at the i-th terminal input.
++    QVector<quint64> watchBoundaries;
++    for (const auto &entry : serialInputs) watchBoundaries.append(ps(entry.toObject().value("time_s").toDouble()));
++    QHash<quint32, QVector<quint64>> watchCounts, watchFirstPs;
++    for (quint32 pc : watchedWords) {
++        watchCounts.insert(pc, QVector<quint64>(watchBoundaries.size() + 1, 0));
++        watchFirstPs.insert(pc, QVector<quint64>(watchBoundaries.size() + 1, 0));
++    }
++    int watchWindow = 0;
 +    selected->setStepObserver([&](uint32_t pcAfterInstruction){
 +        ++observedCpuSteps;
++        if (!watchedWords.isEmpty()) {
++            const quint64 tick = sim->circTime();
++            while (watchWindow < watchBoundaries.size() && tick >= watchBoundaries[watchWindow])
++                ++watchWindow;
++            if (spSamples && watchedWords.contains(previousPcWord)) {
++                auto &counts = watchCounts[previousPcWord];
++                auto &first = watchFirstPs[previousPcWord];
++                if (!counts[watchWindow]) first[watchWindow] = tick ? tick - 1 : 0;
++                ++counts[watchWindow];
++            }
++        }
 +        if (hasUart && !firstRxenSeen) {
 +            ++preRxenPcCounts[previousPcWord];
 +            ++preRxenPageCounts[previousPcWord >> 8];
@@ -934,6 +972,22 @@ index 0000000..7606429
 +            {"first_outside_pc_word", outsideCount ? QJsonValue(int(firstOutsidePcWord)) : QJsonValue::Null},
 +            {"first_outside_time_ps", outsideCount ? QJsonValue(double(firstOutsideAtPs)) : QJsonValue::Null},
 +            {"scope", "selected AVR SP after step; PC before, after instruction and after interrupts; bounded history, not a call stack; heap and writes not measured"}}}};
++    if (!watchRequested.isEmpty()) {
++        QJsonArray watches;
++        for (const auto &entry : watchRequested) {
++            const quint32 pc = quint32(entry.toInt() / 2);
++            QJsonArray windows;
++            const auto &counts = watchCounts[pc];
++            const auto &first = watchFirstPs[pc];
++            for (int i = 0; i < counts.size(); ++i)
++                windows.append(QJsonObject{{"window", i}, {"steps", double(counts[i])},
++                    {"first_time_ps", counts[i] ? QJsonValue(double(first[i])) : QJsonValue::Null}});
++            watches.append(QJsonObject{{"byte_address", int(pc * 2)}, {"windows", windows}});
++        }
++        reply.insert("selected_flash_pc_watch", QJsonObject{{"addresses", watchRequested},
++            {"windows", watches},
++            {"scope", "Selected AVR PC before completed step, grouped by terminal input time; image-specific Flash byte addresses, not a call stack, source attribution or equivalence proof"}});
++    }
 +    if (hasUart) {
 +        reply.insert("indirect_data_pre_rxen_trace", QJsonObject{
 +            {"count", double(indirectCount)}, {"reads", double(indirectReads)},

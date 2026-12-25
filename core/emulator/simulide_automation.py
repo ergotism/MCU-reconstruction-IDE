@@ -65,6 +65,37 @@ def decode_uart_times(reply: dict, byte_count: int, duration_s: float,
     return times
 
 
+def validate_flash_pc_watch(reply: dict, addresses: list[int], duration_s: float,
+                            serial_inputs: list[dict]) -> dict:
+    """Attest bounded per-HEX PC samples, not dynamic function-call identity."""
+    watch = reply.get('selected_flash_pc_watch')
+    if not isinstance(watch, dict) or watch.get('addresses') != addresses or not isinstance(watch.get('windows'), list):
+        raise SimulIDEError('Runner не подтвердил адреса наблюдения Flash PC.')
+    if len(watch['windows']) != len(addresses):
+        raise SimulIDEError('Runner вернул неполный список Flash PC.')
+    bounds = [0, *(item['time_s'] for item in serial_inputs), duration_s]
+    for address, item in zip(addresses, watch['windows']):
+        if not isinstance(item, dict) or item.get('byte_address') != address or not isinstance(item.get('windows'), list):
+            raise SimulIDEError('Runner вернул неверный адрес Flash PC.')
+        if len(item['windows']) != len(bounds) - 1:
+            raise SimulIDEError('Runner вернул неверное число окон Flash PC.')
+        for index, window in enumerate(item['windows']):
+            if not isinstance(window, dict) or window.get('window') != index:
+                raise SimulIDEError('Runner вернул неверное окно Flash PC.')
+            steps, first = window.get('steps'), window.get('first_time_ps')
+            if (type(steps) not in (int, float) or not math.isfinite(steps) or
+                    int(steps) != steps or not 0 <= steps < 2**53):
+                raise SimulIDEError('Runner вернул неверный счётчик Flash PC.')
+            if steps == 0 and first is not None:
+                raise SimulIDEError('Runner вернул время без посещения Flash PC.')
+            if steps and (type(first) not in (int, float) or not math.isfinite(first) or
+                          int(first) != first or not
+                          max(0, math.ceil(bounds[index] * 1e12) - 1) <= first <=
+                          math.ceil(bounds[index + 1] * 1e12)):
+                raise SimulIDEError('Runner вернул время Flash PC вне окна.')
+    return watch
+
+
 def summarize_uart_rx_delivery(trace: dict, inputs: list[dict]) -> dict:
     """Ordered UART0 decoder bytes for one run, not a software-buffer or causality proof.
 
@@ -502,7 +533,7 @@ def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
         raise SimulIDEError("Сценарий должен быть JSON-объектом.")
     # Unknown fields must fail closed: silently ignoring a requested stimulus
     # could report a false PASS for an untested command parser.
-    unsupported = set(scenario) - {"duration_s", "tolerance_s", "inputs", "channels", "serial"}
+    unsupported = set(scenario) - {"duration_s", "tolerance_s", "inputs", "channels", "serial", "watch_flash_byte_addresses"}
     if unsupported:
         raise SimulIDEError("Сценарий содержит неподдерживаемые поля: "
                             + ", ".join(sorted(map(str, unsupported)))
@@ -543,6 +574,13 @@ def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
     if circ_id not in {m["CircId"] for m in inventory["mcus"]}:
         raise SimulIDEError("Выбранный MCU отсутствует в схеме.")
     plan = {"duration_s": duration, "tolerance_s": tolerance, "inputs": inputs, "channels": channels}
+    if "watch_flash_byte_addresses" in scenario:
+        addresses = scenario["watch_flash_byte_addresses"]
+        if (not isinstance(addresses, list) or not 1 <= len(addresses) <= 16 or
+                any(type(a) is not int or a < 0 or a >= 524288 or a % 2 for a in addresses) or
+                len(set(addresses)) != len(addresses)):
+            raise SimulIDEError("watch_flash_byte_addresses: нужны 1..16 различных чётных байтовых адресов Flash.")
+        plan["watch_flash_byte_addresses"] = addresses[:]
     if "serial" in scenario:
         serial = scenario["serial"]
         if not isinstance(serial, dict) or set(serial) - {"terminal_id", "baudrate", "inputs", "capture_from_s", "required_outputs"}:
@@ -659,6 +697,8 @@ class SimulIDEAutomation:
             raise SimulIDEError("Runner не подтвердил UART-подачу и захват байтов.")
         if "serial" in scenario and caps.get("uart_rx_trace") is not True:
             raise SimulIDEError("Runner не подтверждает доставку UART-входов до приёмника выбранного MCU.")
+        if "watch_flash_byte_addresses" in scenario and caps.get("selected_flash_pc_watch") is not True:
+            raise SimulIDEError("Runner не поддерживает наблюдение выбранных Flash PC.")
         source = Path(circuit).resolve()
         inventory = inspect_circuit(source)
         plan = validate_scenario(scenario, inventory, circ_id)
@@ -697,6 +737,11 @@ class SimulIDEAutomation:
                 validate_physical_sp(reply, plan["duration_s"])
             elif "physical_sp_samples" in reply:
                 raise SimulIDEError("Runner вернул отсчёты стека без заявленной возможности.")
+            if "watch_flash_byte_addresses" in plan:
+                validate_flash_pc_watch(reply, plan["watch_flash_byte_addresses"],
+                                        plan["duration_s"], plan.get("serial", {}).get("inputs", []))
+            elif "selected_flash_pc_watch" in reply:
+                raise SimulIDEError("Runner вернул незапрошенное наблюдение Flash PC.")
             if "serial" in plan:
                 uart = plan["serial"]
                 if (reply.get("applied_serial") != uart["inputs"] or
