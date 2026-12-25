@@ -76,3 +76,16 @@ def test_missing_byte_truncated_trace_or_stale_identity_never_yields_segmentatio
         measured, report, windows = _pair()
         edit(measured, report, windows)
         assert segment_uart_path(measured, report, windows)['status'] == 'not_verified'
+
+
+def test_attested_but_reversed_boundary_order_is_not_a_latency(tmp_path):
+    measured, report, windows = _pair()
+    tx = report['uart_tx_write_reconstructed']
+    tx['events'][0]['time_ps'] = report['serial_reconstructed_time_ps'][0] + 1
+    report['runs'][1]['response']['uart_tx_write_trace'] = deepcopy(tx)
+    assert segment_uart_path(measured, report, windows)['status'] == 'not_verified'
+    measured, report, windows = _pair()
+    rx = report['uart_rx_original']
+    rx['events'][3]['time_ps'] = 250_000_000_000  # final read after first response
+    report['runs'][0]['response']['uart_rx_trace'] = deepcopy(rx)
+    assert segment_uart_path(measured, report, windows)['status'] == 'not_verified'
