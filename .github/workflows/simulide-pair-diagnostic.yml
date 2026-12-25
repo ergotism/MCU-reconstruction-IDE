@@ -1344,6 +1344,7 @@ jobs:
           trap 'echo "::error title=Mega virtual-stack trial NOT_VERIFIED::$(tail -n 16 "$RUNNER_TEMP/mega-stack-trial.log" | tr "\n" " " | cut -c1-3500)"' ERR
           python - <<'PY' > "$RUNNER_TEMP/mega-stack-trial.log" 2>&1
           import json, os
+          from functools import partial
           from pathlib import Path
           from tools.assess_terminal_gpio_contract import write_assessment
           from tools.compare_simulide_pair import compare
@@ -1360,14 +1361,30 @@ jobs:
                                 output, transform=inline_virtual_stack_source,
                                 change='Inline virtual push8/pop8 only; not a product change',
                                 retain_source=True)
+          variant_name = 'push8+pop8'
           if trial['status'] != 'built_unverified':
               reason = trial.get('reason', 'unknown build failure')
-              if 'section `.text\' will not fit in region `text\'' in reason:
+              if 'section `.text\' will not fit in region `text\'' not in reason:
+                  raise SystemExit(f'Mega inline stack NOT_VERIFIED: {reason}')
+              print('Combined push8/pop8 inlining exceeds Mega Flash; probing one helper at a time.')
+              for name in ('pop8', 'push8'):
+                  bounded = output / name
+                  candidate_trial = build_variant(
+                      root / 'current-candidate/generated.cpp', product, readable,
+                      bounded, transform=partial(inline_virtual_stack_source, names=(name,)),
+                      change=f'Inline only virtual {name}; not a product change',
+                      retain_source=True)
+                  if candidate_trial['status'] == 'built_unverified':
+                      trial, output, variant_name = candidate_trial, bounded, name
+                      break
+                  error = candidate_trial.get('reason', 'unknown build failure')
+                  if 'section `.text\' will not fit in region `text\'' not in error:
+                      raise SystemExit(f'Mega {name} trial NOT_VERIFIED: {error}')
+              else:
                   print('::warning title=Mega virtual-stack inline size limit (NOT_VERIFIED)::'
-                        'Always-inline push8/pop8 exceeds AVR program Flash; no variant HEX '
-                        'exists, so no timing or I/O result. Product is unchanged.')
+                        'Combined and single-helper inlining exceed AVR Flash; no variant HEX, '
+                        'so no timing/I/O result. Product unchanged.')
                   raise SystemExit(0)  # guarded negative build result; not a PASS
-              raise SystemExit(f'Mega inline stack NOT_VERIFIED: {reason}')
           runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
           circuit = root / 'pair-setup/circuit.sim1'
           plan = json.loads((root / 'terminal-gpio-contract/scenario.json').read_text())
@@ -1411,7 +1428,7 @@ jobs:
           variant_edges = [r['first_edge_s'] for r in finding['sides']['reconstructed']['transitions']]
           product_edges = [r['first_edge_s'] for r in product_report['sides']['reconstructed']['transitions']]
           print(f'::notice title=Mega virtual stack inline trial (NOT product timing PASS)::'
-                f'variant-vs-reference={boundaries["candidate_minus_original"]}, '
+                f'variant={variant_name}, variant-vs-reference={boundaries["candidate_minus_original"]}, '
                 f'variant-minus-current-edge-s={[a-b for a,b in zip(variant_edges, product_edges)]}, '
                 f'selected GPIO-within-tolerance={finding["selected_output_edge_times_within_tolerance"]}; '
                 f'unchanged product, no all-I/O equivalence')

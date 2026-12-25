@@ -9,10 +9,14 @@ from __future__ import annotations
 import re
 
 
-def inline_virtual_stack_source(source: str) -> str:
+def inline_virtual_stack_source(source: str, *, names: tuple[str, ...] = ('push8', 'pop8')) -> str:
+    if not names or len(set(names)) != len(names) or set(names) - {'push8', 'pop8'}:
+        raise ValueError('Select one or both known virtual stack helpers')
     modified = source
     for name, signature in (('push8', 'void push8(uint8_t v, uint'),
                             ('pop8', 'uint8_t pop8(uint')):
+        if name not in names:
+            continue
         matches = list(re.finditer(r'FW_NOINLINE ' + re.escape(signature) +
                                    r'(?:16|32)_t at\) \{\n(?P<body>.*?)\n\}', modified, re.DOTALL))
         if len(matches) != 1:
