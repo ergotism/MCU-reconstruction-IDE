@@ -111,10 +111,18 @@ jobs:
           elif test -f evidence/stack-o2-pc.log; then
             echo "::error title=O2 PC replay NOT_VERIFIED::$(tail -n 12 evidence/stack-o2-pc.log | tr '\n' ' ' | cut -c1-2800)"
           fi
+          if test -f evidence/stack-o2-g26/pc-window-source-summary.json; then
+            echo "::notice title=O2 G26 debug-Flash PC line associations (NOT costs)::$(tr '\n' ' ' < evidence/stack-o2-g26/pc-window-source-summary.json | cut -c1-3000)"
+          fi
           if test -f evidence/g26-axis1/summary.json; then
             echo "::notice title=Second G26 axis on its wired output (NOT equivalence)::$(tr '\n' ' ' < evidence/g26-axis1/summary.json | cut -c1-3500)"
           elif test -f evidence/g26-axis1.log; then
             echo "::error title=Second G26 axis NOT_VERIFIED::$(tail -n 12 evidence/g26-axis1.log | tr '\n' ' ' | cut -c1-3000)"
+          fi
+          if test -f evidence/g26-both-axes/summary.json; then
+            echo "::notice title=G26 both axes on two wired outputs (NOT equivalence)::$(tr '\n' ' ' < evidence/g26-both-axes/summary.json | cut -c1-3500)"
+          elif test -f evidence/g26-both-axes.log; then
+            echo "::error title=Dual-axis G26 NOT_VERIFIED::$(tail -n 12 evidence/g26-both-axes.log | tr '\n' ' ' | cut -c1-3000)"
           fi
   linux-pair:
     runs-on: ubuntu-24.04
@@ -1496,7 +1504,18 @@ jobs:
                       'distinct_pcs': r['distinct_pcs']}
                      for r in evidence['rows']]
           (out / 'pc-window-summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          source_summary = [
+              {'command': x['command_index'], 'ranked_pc_steps': x['ranked_pc_steps'],
+               'mapped_cpp_steps': x['mapped_cpp_steps'],
+               'unmapped_ranked_steps': x['unmapped_ranked_steps'],
+               'other_steps_not_in_top_128': x['other_steps_not_in_top_128'],
+               'top_cpp_lines': x['top_cpp_lines'][:6]}
+              for x in source['windows']
+          ]
+          (out / 'pc-window-source-summary.json').write_text(
+              json.dumps(source_summary, indent=2) + '\n')
           print('O2 G26 own-HEX UDR-to-GPIO PC windows (NOT source costs):', summary)
+          print('O2 G26 exact-debug-Flash line associations (NOT line costs):', source_summary)
           PY
           cat "$RUNNER_TEMP/stack-o2-pc.log"
       - name: Extend post-ready G26 to axis one and its independently wired enable output
@@ -1598,6 +1617,100 @@ jobs:
           print('Axis-1 G26 selected-output diagnostic (NOT equivalence):', outcomes)
           PY
           cat "$RUNNER_TEMP/g26-axis1.log"
+      - name: Probe G26 without axis selector on both independently wired outputs
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' > "$RUNNER_TEMP/g26-both-axes.log" 2>&1
+          import json, os
+          from pathlib import Path
+          from tools.assess_terminal_gpio_contract import write_assessment
+          from tools.compare_simulide_pair import compare
+          from tools.summarize_simulide_baseline import summarize_run
+          root = Path(os.environ['RUNNER_TEMP'])
+          out = root / 'g26-both-axes'
+          out.mkdir(parents=True, exist_ok=True)
+          # The preceding axis-1 check attested D56/A2->PORTF2; the pinned
+          # original G26 scenario separately attested D38->PORTD7.
+          wiring = json.loads((root / 'g26-axis1/summary.json').read_text())
+          if not wiring['product']['reference_observed']:
+              raise SystemExit('Second output wiring/reference not attested')
+          circuit = root / 'pair-setup/circuit.sim1'
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          original = root / 'reference/convey15.hex'
+          plan = json.loads((root / 'g26-axis1/scenario.json').read_text())
+          for index, row in enumerate(plan['serial']['inputs']):
+              row['text'] = f'G26 S{index}\n'
+          scenario = out / 'scenario.json'
+          scenario.write_text(json.dumps(plan, indent=2) + '\n')
+          outputs = {'axis0': ('mega2560-63-PORTD7', 'G26: axis 0 driver='),
+                     'axis1': ('mega2560-63-PORTF2', 'G26: axis 1 driver=')}
+          findings = {}
+          for label, variant in (('product', root / 'current-candidate/candidate.hex'),
+                                 ('stack-o2', root / 'stack-o2-g26/fastpath.hex')):
+              if not variant.is_file():
+                  findings[label] = {'status': 'not_verified', 'reason': 'variant HEX not built'}
+                  continue
+              folder = out / label
+              manifest = compare(runner, circuit, 'mega2560-63', 'atmega2560', original,
+                                 variant, scenario, folder / 'pair', timeout_s=120)
+              if manifest['status'] == 'not_verified':
+                  raise SystemExit(f'Dual-axis {label} pair NOT_VERIFIED: {manifest.get("error")}')
+              measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                                       candidate=variant, scenario=scenario,
+                                       manifest=folder / 'pair/comparison.json')
+              report = json.loads(Path(manifest['report_path']).read_text())
+              first_ps = round(plan['serial']['inputs'][0]['time_s'] * 1e12)
+              marker = b'convey15 v2.4.0'
+              for side in ('original', 'reconstructed'):
+                  raw = bytes.fromhex(report[f'serial_{side}_hex'])
+                  start = raw.find(marker)
+                  if (start < 0 or
+                          report[f'serial_{side}_time_ps'][start + len(marker) - 1] >= first_ps or
+                          measured['sides'][side]['rxen0_time_ps'] >= first_ps or
+                          not measured['sides'][side]['input_at_decoder'] or
+                          report[f'physical_sp_{side}']['outside_sram_count']):
+                      raise SystemExit(f'Dual-axis {label} {side} startup/RX/SP NOT_VERIFIED')
+              selected = {}
+              for axis, (pin, prefix) in outputs.items():
+                  transitions = [
+                      {'input_index': index, 'before': index, 'after': 1 - index,
+                       'uart_response': prefix + ('OFF' if index == 0 else 'ON')}
+                      for index in range(2)
+                  ]
+                  found = write_assessment(measured, report, folder / f'{axis}-assessment.json',
+                                           signal=pin, transitions=transitions, max_latency_s=.08)
+                  if found['status'] != 'diagnostic_only' or not found['sides']['original']['observed']:
+                      raise SystemExit(f'Dual-axis {label} {axis} reference NOT_VERIFIED: {found.get("reason")}')
+                  selected[axis] = found
+              summary = {}
+              for side in ('original', 'reconstructed'):
+                  a = selected['axis0']['sides'][side]
+                  b = selected['axis1']['sides'][side]
+                  ordered = all(x['response_end_s'] is not None and y['response_end_s'] is not None
+                                and x['response_end_s'] < y['response_end_s']
+                                for x, y in zip(a['transitions'], b['transitions']))
+                  summary[side] = {
+                      'both_outputs_and_responses_observed': a['observed'] and b['observed'],
+                      'axis0_response_before_axis1': ordered,
+                      'axis0_edges_s': [x['first_edge_s'] for x in a['transitions']],
+                      'axis1_edges_s': [x['first_edge_s'] for x in b['transitions']],
+                  }
+              if not summary['original']['axis0_response_before_axis1']:
+                  raise SystemExit('Reference did not show expected ordered dual-axis replies')
+              findings[label] = {
+                  'status': 'diagnostic_only', 'original_sha256': measured['original_sha256'],
+                  'candidate_sha256': measured['candidate_sha256'],
+                  'axis0_within_tolerance': selected['axis0']['selected_output_edge_times_within_tolerance'],
+                  'axis1_within_tolerance': selected['axis1']['selected_output_edge_times_within_tolerance'],
+                  'sides': summary,
+              }
+          (out / 'summary.json').write_text(json.dumps(findings, indent=2) + '\n')
+          print('G26 both-axis selected I/O, not all-firmware equivalence:', findings)
+          PY
+          cat "$RUNNER_TEMP/g26-both-axes.log"
       - name: Isolate terminal-to-GPIO contract in independent AVR firmware
         env:
           QT_QPA_PLATFORM: offscreen
@@ -2948,6 +3061,8 @@ jobs:
             ${{ runner.temp }}/stack-o2-pc.log
             ${{ runner.temp }}/g26-axis1.log
             ${{ runner.temp }}/g26-axis1/**
+            ${{ runner.temp }}/g26-both-axes.log
+            ${{ runner.temp }}/g26-both-axes/**
             ${{ runner.temp }}/stack-map/diagnostic.json
             ${{ runner.temp }}/stack-map/candidate_symbols.json
             ${{ runner.temp }}/ir-attribution/attribution.json
