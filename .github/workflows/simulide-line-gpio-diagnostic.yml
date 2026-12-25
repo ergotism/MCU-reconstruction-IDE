@@ -12,6 +12,7 @@ on:
       - 'integrations/simulide_sr2/arduino_line_gpio_static_smoke/**'
       - 'integrations/simulide_sr2/arduino_signature_empty/**'
       - 'integrations/simulide_sr2/arduino_signature_read/**'
+      - 'integrations/simulide_sr2/arduino_signature_begin/**'
       - 'integrations/simulide_sr2/arduino_signature_print/**'
       - 'integrations/simulide_sr2/arduino_poll_smoke/**'
       - 'tools/avr_library_fingerprints.py'
@@ -113,7 +114,7 @@ jobs:
         run: |
           set -euo pipefail
           export ARDUINO_DIRECTORIES_DATA="$RUNNER_TEMP/arduino-uart/data"
-          for sketch in arduino_poll_smoke arduino_signature_empty arduino_signature_read arduino_signature_print; do
+          for sketch in arduino_poll_smoke arduino_signature_empty arduino_signature_begin arduino_signature_read arduino_signature_print; do
             output="$RUNNER_TEMP/signatures/$sketch"
             mkdir -p "$output"
             timeout 360s "$RUNNER_TEMP/arduino-uart/bin/arduino-cli" compile \
@@ -142,6 +143,7 @@ jobs:
                   specimen('empty-sketch', 'signatures/arduino_signature_empty', 'arduino_signature_empty'),
               ],
               'controls': [
+                  specimen('Serial-begin-only', 'signatures/arduino_signature_begin', 'arduino_signature_begin'),
                   specimen('Serial-read-only', 'signatures/arduino_signature_read', 'arduino_signature_read'),
                   specimen('Print-only', 'signatures/arduino_signature_print', 'arduino_signature_print'),
               ],
