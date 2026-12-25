@@ -101,6 +101,16 @@ def test_elf_hex_flash_identity_is_required_before_any_name(tmp_path, monkeypatc
         fp.train_and_check([one, two], [held])
 
 
+def test_known_elf_disassembly_marks_instruction_boundaries_only():
+    text = ('Disassembly of section .text:\n'
+            '  67e:\tcall\t0x2fc\n'
+            '  682:\trcall\t.+4\n'
+            '  686:\t.word 0x940e\n'
+            'Disassembly of section .data:\n'
+            '  688:\t. word call\n')
+    assert fp.parse_elf_disassembled_calls(text) == {0x67e, 0x682}
+
+
 def test_hex_only_possible_direct_calls_are_encodings_not_execution():
     # RCALL at byte 0 -> word 4 (+3); CALL at byte 16 -> word 4.
     # A word-aligned CALL with a missing second word must not count.

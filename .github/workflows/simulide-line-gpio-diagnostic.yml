@@ -163,7 +163,8 @@ jobs:
           candidates = [(x['training_elf_symbol'], x['size'], x['matches_at_byte_addresses'],
                          x['possible_direct_calls'])
                         for x in target if x['classification'] == 'exact_byte_candidate_not_proof']
-          control_calls = [(c['sample'], c['symbol'], c['possible_direct_calls'])
+          control_calls = [(c['sample'], c['symbol'], c['possible_direct_calls'],
+                            c['known_elf_disassembled_call_byte_addresses'])
                            for c in result['control_checks'] if c['matches_at_byte_addresses']]
           print(f'::notice title=Exact ELF-trained AVR Flash spans (NOT library proof)::'
                 f'patterns={result["exact_multi_build_patterns"]}, '

@@ -57,6 +57,7 @@ def run(root: Path, fixture: str = 'string') -> dict:
         comparisons=[(candidate, baseline, out / 'baseline/comparison.json')],
         base=base, marker=b'READY', margin_s=.02,
         commands=['G26 S0 P0\n', 'G26 S1 P0\n'], gap_s=.2, tail_s=.35)
+    watch_labels = {}
     if fixture == 'string' and (root / 'signatures/report.json').is_file():
         signatures = json.loads((root / 'signatures/report.json').read_text())
         digest = hashlib.sha256(original.read_bytes()).hexdigest()
@@ -73,6 +74,11 @@ def run(root: Path, fixture: str = 'string') -> dict:
                              *c['possible_direct_calls']['possible_direct_call_byte_addresses']]})
         if not addresses or len(addresses) > 16:
             raise ValueError('Expected 1..16 holdout Flash entries/direct-call encodings')
+        for check in checks:
+            for address in check['matches_at_byte_addresses']:
+                watch_labels[address] = f'{check["symbol"]}:entry'
+            for address in check['possible_direct_calls']['possible_direct_call_byte_addresses']:
+                watch_labels[address] = f'{check["symbol"]}:possible-direct-call'
         plan['watch_flash_byte_addresses'] = addresses
     scenario = out / 'scenario.json'
     scenario.write_text(json.dumps(plan, indent=2) + '\n')
@@ -88,7 +94,7 @@ def run(root: Path, fixture: str = 'string') -> dict:
     if 'watch_flash_byte_addresses' in plan:
         watches = report['runs'][0]['response']['selected_flash_pc_watch']['windows']
         print(f'::notice title=String-fixture selected original-HEX PC observations (NOT calls)::'
-              f'{[(w["byte_address"], [x["steps"] for x in w["windows"]]) for w in watches]}; '
+              f'{[(w["byte_address"], watch_labels[w["byte_address"]], [x["steps"] for x in w["windows"]]) for w in watches]}; '
               f'window 0 before first command; subsequent windows start at terminal input times; '
               f'candidate HEX at same offsets has no shared symbol identity')
     expected = [

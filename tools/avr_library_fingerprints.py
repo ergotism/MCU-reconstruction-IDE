@@ -18,6 +18,7 @@ from pathlib import Path
 from core.hex_utils import load_firmware_image
 
 _NM = re.compile(r'^([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([tTwW])\s+(.+)$')
+_DISASM_CALL = re.compile(r'^\s*([0-9a-fA-F]+):\s+(call|rcall)\b', re.I)
 _MAX_FLASH = 256 * 1024
 
 
@@ -38,6 +39,12 @@ def parse_text_symbols(output: str) -> dict[str, tuple[int, int]]:
     for name in duplicates:
         symbols.pop(name, None)
     return symbols
+
+
+def parse_elf_disassembled_calls(output: str) -> set[int]:
+    """AVR objdump -d --no-show-raw-insn: known ELF section call boundaries only."""
+    return {int(match[1], 16) for line in output.splitlines()
+            if (match := _DISASM_CALL.match(line))}
 
 
 def _bytes(image, start: int, size: int) -> bytes | None:
@@ -124,7 +131,12 @@ def _sample(spec: dict) -> dict:
                             capture_output=True, text=True, check=True, timeout=20)
     if len(output.stdout) > 2_000_000:
         raise ValueError('Unbounded AVR ELF symbol table')
+    disassembly = subprocess.run(['avr-objdump', '-d', '--no-show-raw-insn', str(elf)],
+                                 capture_output=True, text=True, check=True, timeout=20)
+    if len(disassembly.stdout) > 8_000_000:
+        raise ValueError('Unbounded AVR ELF disassembly')
     return {'label': label, 'image': image, 'symbols': parse_text_symbols(output.stdout),
+            'elf_disassembled_calls': parse_elf_disassembled_calls(disassembly.stdout),
             'hex_sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
             'elf_sha256': hashlib.sha256(elf.read_bytes()).hexdigest()}
 
@@ -168,11 +180,16 @@ def train_and_check(training: list[dict], holdouts: list[dict], *,
         known = sample['symbols'].get(name)
         exact_known = (known is not None and
                        _bytes(sample['image'], *known) == pattern and found == [known[0]])
+        direct = (possible_direct_call_sites(sample['image'], found[0])
+                  if len(found) == 1 else None)
+        elf_confirmed_sites = ([pc for pc in direct['possible_direct_call_byte_addresses']
+                                if pc in sample['elf_disassembled_calls']]
+                               if direct is not None else [])
         return {'symbol': name, 'training_bytes_sha256': hashlib.sha256(pattern).hexdigest(),
                 'size': len(pattern), 'sample': sample['label'],
                 'matches_at_byte_addresses': found,
-                'possible_direct_calls': (possible_direct_call_sites(sample['image'], found[0])
-                                          if len(found) == 1 else None),
+                'possible_direct_calls': direct,
+                'known_elf_disassembled_call_byte_addresses': elf_confirmed_sites,
                 'elf_exact_symbol_agrees': exact_known,
                 'classification': ('elf_confirmed_exact' if exact_known else
                                    'unattributed_hex_hit' if found else 'not_found'),
