@@ -142,6 +142,11 @@ jobs:
           elif test -f evidence/mega-return-pop-trial.log; then
             echo "::error title=Mega pop24-only O2 trial NOT_VERIFIED::$(tail -n 10 evidence/mega-return-pop-trial.log | tr '\n' ' ' | cut -c1-2500)"
           fi
+          if test -f evidence/return-pop-o2-g26/post-ready-uart/summary.json; then
+            echo "::notice title=Return-pop I6/G5 cross-command UART check (NOT cause)::$(jq -c . evidence/return-pop-o2-g26/post-ready-uart/summary.json | cut -c1-2400)"
+          elif test -f evidence/return-pop-uart.log; then
+            echo "::error title=Return-pop I6/G5 NOT_VERIFIED::$(tail -n 10 evidence/return-pop-uart.log | tr '\n' ' ' | cut -c1-2000)"
+          fi
           if test -f evidence/stack-o2-g26/pc-window-summary.json; then
             echo "::notice title=O2 G26 UDR-to-GPIO PC steps (NOT costs)::$(tr '\n' ' ' < evidence/stack-o2-g26/pc-window-summary.json | cut -c1-2800)"
           elif test -f evidence/stack-o2-pc.log; then
@@ -2028,6 +2033,107 @@ jobs:
           }, indent=2) + '\n')
           PY
           cat "$RUNNER_TEMP/mega-return-pop-trial.log"
+      - name: Cross-check pop24-only trial on post-ready I6 and G5 UART responses
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'echo "::error title=Return-pop I6/G5 NOT_VERIFIED::$(tail -n 14 "$RUNNER_TEMP/return-pop-uart.log" | tr "\n" " " | cut -c1-2800)"' ERR
+          python - <<'PY' > "$RUNNER_TEMP/return-pop-uart.log" 2>&1
+          import json, os
+          from pathlib import Path
+          from core.emulator.simulide_automation import validate_uart_rx_trace
+          from tools.compare_simulide_pair import compare
+          from tools.measure_uart_response_window import response_window
+          from tools.summarize_simulide_baseline import summarize_run
+          root = Path(os.environ['RUNNER_TEMP'])
+          out = root / 'return-pop-o2-g26' / 'post-ready-uart'
+          out.mkdir(parents=True, exist_ok=True)
+          scenario = root / 'io-readable-candidate/post-startup-scenario.json'
+          plan = json.loads(scenario.read_text())
+          inputs = plan['serial']['inputs']
+          if [x['text'] for x in inputs] != ['I6\n', 'G5 S1000\n']:
+              raise SystemExit('Selected terminal workload changed')
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          circuit = root / 'pair-setup/circuit.sim1'
+          original = root / 'reference/convey15.hex'
+          variant = root / 'return-pop-o2-g26/fastpath.hex'
+          product = root / 'current-candidate/candidate.hex'
+          prior = json.loads((root / 'uart-command-latency/summary.json').read_text())['product']
+          trial = json.loads((root / 'return-pop-o2-g26/experiment.json').read_text())
+          if trial['status'] != 'built_unverified' or not variant.is_file():
+              raise SystemExit('No separately compiled pop24-only HEX')
+          run = compare(runner, circuit, 'mega2560-63', 'atmega2560', original,
+                        variant, scenario, out / 'pair', timeout_s=120)
+          if run['status'] == 'not_verified':
+              raise SystemExit(f'Pop24 I6/G5 pair NOT_VERIFIED: {run.get("error")}')
+          measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                                   candidate=variant, scenario=scenario,
+                                   manifest=out / 'pair/comparison.json')
+          report = json.loads(Path(run['report_path']).read_text())
+          if (measured['original_sha256'] != prior['original_sha256'] or
+                  measured['candidate_sha256'] != trial['variant_sha256'] or
+                  prior['candidate_sha256'] != trial['baseline_sha256'] or
+                  not report['serial_matched'] or
+                  any(report[f'physical_sp_{side}']['outside_sram_count']
+                      for side in ('original', 'reconstructed'))):
+              raise SystemExit('I6/G5 HEX/UART/SP attestation failed')
+          starts = [round(x['time_s'] * 1e12) for x in inputs]
+          ends = starts[1:] + [round(plan['duration_s'] * 1e12)]
+          fragments = (('I6', b'convey15 v2.4.0'), ('G5 S1000', b'G5: speed=1000'))
+          rows = {}
+          for index, side in enumerate(('original', 'reconstructed')):
+              raw = bytes.fromhex(report[f'serial_{side}_hex'])
+              times = report[f'serial_{side}_time_ps']
+              marker = raw.find(b'convey15 v2.4.0')
+              observed = measured['sides'][side]
+              if (marker < 0 or times[marker + len(b'convey15 v2.4.0') - 1] >= starts[0] or
+                      observed['rxen0_time_ps'] >= starts[0] or not observed['input_at_decoder']):
+                  raise SystemExit(f'Pop24 I6/G5 {side}: startup marker/RX not observed before commands')
+              trace = validate_uart_rx_trace(report['runs'][index]['response'], plan['duration_s'])
+              if trace != report[f'uart_rx_{side}'] or trace['truncated'] or trace['overrun_count']:
+                  raise SystemExit(f'Pop24 I6/G5 {side}: RX trace incomplete')
+              expected = b''.join(x['text'].encode('ascii') for x in inputs)
+              decoded = [x for x in trace['events'] if x['module'].endswith('USART0Rx') and x['event'] == 'decoded']
+              reads = [x for x in trace['events'] if x['module'].endswith('USART0Rx') and x['event'] == 'read']
+              if bytes(x['byte'] for x in decoded) != expected or bytes(x['byte'] for x in reads) != expected:
+                  raise SystemExit(f'Pop24 I6/G5 {side}: terminal RX bytes differ')
+              rows[side] = {}
+              offset = 0
+              for command, (label, fragment) in enumerate(fragments):
+                  offset += len(inputs[command]['text'].encode('ascii'))
+                  tx = response_window(raw, times, fragment, starts[command], ends[command])
+                  last_decoded = decoded[offset - 1]['time_ps']
+                  last_read = reads[offset - 1]['time_ps']
+                  if not starts[command] <= last_decoded <= last_read < tx['start_ps']:
+                      raise SystemExit(f'Pop24 I6/G5 {side}: RX-to-TX order changed')
+                  rows[side][label] = {**tx, 'last_decoded_ps': last_decoded,
+                                       'last_hardware_udr_read_ps': last_read}
+          for label, _ in fragments:
+              if rows['original'][label] != {k: prior['sides']['original'][label][k]
+                                              for k in rows['original'][label]}:
+                  raise SystemExit('Reference I6/G5 UART/RX anchors moved between runs')
+          summary = {'status': 'diagnostic_only', 'equivalence_proven': False,
+                     'variant_sha256': trial['variant_sha256'],
+                     'full_uart_match': report['serial_matched'],
+                     'vcd_mismatch_count': report['mismatch_count'],
+                     'commands': {label: {
+                         'response_start_minus_product_s':
+                             (rows['reconstructed'][label]['start_ps'] -
+                              prior['sides']['reconstructed'][label]['start_ps']) * 1e-12,
+                         'response_start_minus_reference_s':
+                             (rows['reconstructed'][label]['start_ps'] -
+                              rows['original'][label]['start_ps']) * 1e-12,
+                         'last_udr_read_minus_product_s':
+                             (rows['reconstructed'][label]['last_hardware_udr_read_ps'] -
+                              prior['sides']['reconstructed'][label]['last_hardware_udr_read_ps']) * 1e-12}
+                         for label, _ in fragments},
+                     'scope': 'Selected UART boundaries after observed marker; no parser-line cost or equivalence'}
+          (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print('Pop24-only I6/G5 observation (NOT source cost or equivalence):', summary)
+          PY
+          cat "$RUNNER_TEMP/return-pop-uart.log"
       - name: Attribute residual O2 G26 latency by separately attested PC windows
         env:
           QT_QPA_PLATFORM: offscreen
@@ -3787,6 +3893,7 @@ jobs:
             ${{ runner.temp }}/g26-pc-top2048.log
             ${{ runner.temp }}/return-pop-o2-g26/**
             ${{ runner.temp }}/mega-return-pop-trial.log
+            ${{ runner.temp }}/return-pop-uart.log
             ${{ runner.temp }}/stack-o2-g26/**
             ${{ runner.temp }}/terminal-gpio-fixture/**
             ${{ runner.temp }}/arduino-line-gpio/**
