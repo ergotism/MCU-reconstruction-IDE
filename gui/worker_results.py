@@ -490,6 +490,13 @@ class WorkerResultsMixin:
             terminal_evidence = (f"\nРасписание после наблюдаемого маркера: {res['scenario_path']}"
                                  f"\nBaseline и граница готовности: {res['readiness_path']}"
                                  if res.get('terminal_draft') else '')
+            if report.get('serial_timing'):
+                timing = report['serial_timing']
+                terminal_evidence += (f"\nUART TX: {timing['outside_tolerance_count']} байт вне допуска; "
+                                      f"максимальная разница {timing['max_delta_ps']} пс "
+                                      f"(допуск {timing['tolerance_ps']} пс)"
+                                      if timing['matched'] is not None else
+                                      "\nUART TX: байты различаются, времена по индексам не сопоставляются")
             if report["mismatch_count"]:
                 title = f"SimulIDE I/O: различия ({report['mismatch_count']})"
                 QMessageBox.warning(self, title,

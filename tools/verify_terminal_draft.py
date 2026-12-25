@@ -50,6 +50,7 @@ def verify_terminal_draft(*, runner: Path, circuit: Path, circ_id: str, mcu: str
     draft['serial']['capture_from_s'] = 0  # include early TX marker
     draft['serial']['inputs'] = [{'time_s': probe_s, 'text': '\n'}]
     draft['serial']['required_outputs'] = []
+    draft['serial'].pop('timing_tolerance_s', None)  # baseline only locates startup
     baseline = validate_scenario(draft, inspect_circuit(circuit), circ_id)
     output.mkdir(parents=True, exist_ok=True)
     probe = output / 'baseline-scenario.json'
@@ -63,6 +64,8 @@ def verify_terminal_draft(*, runner: Path, circuit: Path, circ_id: str, mcu: str
     configured = deepcopy(baseline)
     configured['serial']['capture_from_s'] = base['serial'].get('capture_from_s', 0)
     configured['serial']['required_outputs'] = base['serial'].get('required_outputs', [])
+    configured['serial']['timing_tolerance_s'] = base['serial'].get('timing_tolerance_s',
+                                                                   base['tolerance_s'])
     plan, evidence = attested_plan(
         runner=runner, circuit=circuit, original=original,
         comparisons=[(candidate, probe, output / 'baseline/comparison.json')],

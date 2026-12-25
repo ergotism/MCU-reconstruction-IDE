@@ -11,6 +11,8 @@ on:
       - 'gui/pipeline_worker.py'
       - 'gui/worker_results.py'
       - 'tools/verify_terminal_draft.py'
+      - 'core/emulator/simulide_automation.py'
+      - 'tests/test_simulide_uart_timing.py'
       - 'tools/probe_avr_post_startup.py'
       - 'tests/test_verify_terminal_draft.py'
       - 'tests/test_terminal_io_draft_gui.py'
@@ -37,4 +39,5 @@ jobs:
         run: |
           python -m pytest -q tests/test_terminal_io_draft_gui.py \
             tests/test_terminal_io_main_window.py tests/test_verify_terminal_draft.py tests/test_probe_avr_post_startup.py \
-            tests/test_terminal_scenarios.py tests/test_simulide_worker.py
+            tests/test_terminal_scenarios.py tests/test_simulide_uart_timing.py \
+            tests/test_simulide_worker.py

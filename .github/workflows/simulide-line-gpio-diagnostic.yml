@@ -230,6 +230,8 @@ jobs:
                   base=base, commands=['G26 S0 P0\n', 'G26 S1 P0\n'],
                   marker='READY', output=out)
               report = result['report']
+              if report['serial_timing']['matched'] is not False:
+                  raise SystemExit(f'{label}: UART time regression did not fail selected 20 us tolerance')
               from tools.summarize_simulide_baseline import summarize_run
               measured = summarize_run(
                   runner=runner, circuit=circuit, original=root / folder / 'output' / filename,
@@ -252,7 +254,10 @@ jobs:
               print(f'::notice title={label} terminal-draft startup gated AVR pair (not equivalence)::'
                     f'first-input={evidence["first_input_s"]}, '
                     f'original-sha={measured["original_sha256"]}, candidate-sha={measured["candidate_sha256"]}, '
-                    f'UART-match={report["serial_matched"]}, VCD-mismatches={report["mismatch_count"]}; '
+                    f'UART-bytes-match={report["serial_matched"]}, '
+                    f'UART-timing-match={report["serial_timing"]["matched"]}, '
+                    f'VCD-mismatches={measured["vcd_mismatch_count"]}, '
+                    f'total-mismatches={report["mismatch_count"]}; '
                     f'selected outputs observed, no whole-firmware PASS')
           from tools.summarize_simulide_baseline import BaselineError
           negative = root / 'arduino-line-gpio-static/terminal-draft-missing-marker'
