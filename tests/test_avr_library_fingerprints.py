@@ -1,0 +1,97 @@
+"""ELF-grounded exact bytes never become a HEX-only ownership claim."""
+import json
+import shutil
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from intelhex import IntelHex
+
+from tools import avr_library_fingerprints as fp
+
+
+def _sample(tmp_path, label, offset, pattern, symbol='HardwareSerial::begin(unsigned long)'):
+    firmware = tmp_path / f'{label}.hex'
+    image = IntelHex()
+    for addr in range(100):
+        image[addr] = 0xFE
+    for index, value in enumerate(pattern):
+        image[offset + index] = value
+    image.write_hex_file(str(firmware))
+    elf = tmp_path / f'{label}.elf'
+    elf.write_bytes(label.encode())
+    return {'label': label, 'elf': str(elf), 'hex': str(firmware)}, symbol
+
+
+def test_multi_build_training_and_holdout_elf_ground_truth(tmp_path, monkeypatch):
+    pattern = bytes(range(32))
+    left, name = _sample(tmp_path, 'one', 8, pattern)
+    right, _ = _sample(tmp_path, 'two', 16, pattern)
+    held, _ = _sample(tmp_path, 'three', 24, pattern)
+    target, _ = _sample(tmp_path, 'unknown', 40, pattern)
+    addresses = {'one': 8, 'two': 16, 'three': 24}
+
+    def nm(args, **kwargs):
+        if args[0] == 'avr-objcopy':
+            shutil.copyfile(Path(args[-2]).with_suffix('.hex'), args[-1])
+            return SimpleNamespace(stdout='')
+        label = args[-1].split('/')[-1].split('.')[0]
+        return SimpleNamespace(stdout=f'{addresses[label]:08x} 00000020 T {name}\n')
+
+    monkeypatch.setattr(fp.subprocess, 'run', nm)
+    report = fp.train_and_check([left, right], [held], prefixes=['HardwareSerial::'],
+                                targets=[{'label': 'unknown', 'hex': target['hex']}])
+    assert report['status'] == 'diagnostic_only'
+    assert report['exact_multi_build_patterns'] == 1
+    check = report['holdout_checks'][0]
+    assert check['matches_at_byte_addresses'] == [24]
+    assert check['classification'] == 'elf_confirmed_exact'
+    assert report['hex_only_targets'][0]['patterns'][0]['matches_at_byte_addresses'] == [40]
+    assert report['hex_only_targets'][0]['patterns'][0]['classification'] == 'exact_byte_candidate_not_proof'
+    assert not report['equivalence_proven']
+    # A byte hit without an ELF symbol at its position is not called library ownership.
+    addresses['three'] = 50
+    report = fp.train_and_check([left, right], [held], targets=[{'label': 'unknown', 'hex': target['hex']}])
+    assert report['holdout_checks'][0]['classification'] == 'unattributed_hex_hit'
+    assert report['hex_only_targets'][0]['patterns'] == []  # holdout false positive disables label
+
+
+def test_nonidentical_bytes_aliases_and_duplicate_builds_refuse_labels(tmp_path, monkeypatch):
+    pattern = bytes(range(32))
+    left, _ = _sample(tmp_path, 'one', 8, pattern)
+    other, _ = _sample(tmp_path, 'two', 16, pattern)
+    held, _ = _sample(tmp_path, 'three', 24, bytes(reversed(pattern)))
+    def nm(args, **kwargs):
+        if args[0] == 'avr-objcopy':
+            shutil.copyfile(Path(args[-2]).with_suffix('.hex'), args[-1])
+            return SimpleNamespace(stdout='')
+        return SimpleNamespace(stdout='00000008 00000020 T HardwareSerial::begin(unsigned long)\n')
+    monkeypatch.setattr(fp.subprocess, 'run', nm)
+    report = fp.train_and_check([left, other], [held])
+    assert report['exact_multi_build_patterns'] == 0  # second ELF address is wrong
+    with pytest.raises(ValueError, match='distinct'):
+        fp.train_and_check([left, left], [held])
+    assert fp.parse_text_symbols('00000008 00000020 T A\n00000010 00000020 T A\n') == {}
+    assert fp.parse_text_symbols('00000009 00000020 T odd\n00000008 00000010 T too_short\n') == {}
+
+
+def test_elf_hex_flash_identity_is_required_before_any_name(tmp_path, monkeypatch):
+    pattern = bytes(range(32))
+    one, _ = _sample(tmp_path, 'one', 8, pattern)
+    two, _ = _sample(tmp_path, 'two', 16, pattern)
+    held, _ = _sample(tmp_path, 'three', 24, pattern)
+    def wrong_flash(args, **kwargs):
+        if args[0] == 'avr-objcopy':
+            shutil.copyfile(held['hex'], args[-1])
+        return SimpleNamespace(stdout='00000008 00000020 T Symbol\n')
+    monkeypatch.setattr(fp.subprocess, 'run', wrong_flash)
+    with pytest.raises(ValueError, match='ELF program Flash differs'):
+        fp.train_and_check([one, two], [held])
+
+
+def test_missing_or_untrusted_manifest_fails_closed(tmp_path):
+    manifest = tmp_path / 'training.json'
+    manifest.write_text(json.dumps({'training': [], 'holdouts': []}))
+    result = fp.write_report(manifest, tmp_path / 'report.json')
+    assert result['status'] == 'not_verified'
+    assert 'Two training builds' in result['reason']

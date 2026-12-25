@@ -10,6 +10,10 @@ on:
       - '.github/workflows/simulide-line-gpio-diagnostic.yml'
       - 'integrations/simulide_sr2/arduino_line_gpio_smoke/**'
       - 'integrations/simulide_sr2/arduino_line_gpio_static_smoke/**'
+      - 'integrations/simulide_sr2/arduino_signature_empty/**'
+      - 'integrations/simulide_sr2/arduino_poll_smoke/**'
+      - 'tools/avr_library_fingerprints.py'
+      - 'tests/test_avr_library_fingerprints.py'
       - 'integrations/simulide_sr2/automation.patch'
       - 'tools/probe_arduino_line_gpio.py'
       - 'tests/test_probe_arduino_line_gpio.py'
@@ -22,6 +26,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   line-gpio:
@@ -40,7 +45,8 @@ jobs:
           python -m pip install -r requirements.txt pytest
           python -m pytest -q tests/test_assess_terminal_gpio_contract.py \
             tests/test_diagnose_external_windows.py tests/test_probe_avr_post_startup.py \
-            tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py
+            tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py \
+            tests/test_avr_library_fingerprints.py
       - name: Build pinned managed SR2 in separate directory
         shell: bash
         run: |
@@ -92,6 +98,66 @@ jobs:
           python tools/profile_avr_reconstruction.py --firmware "$static" \
             --mcu atmega2560 --f-cpu 16000000 \
             --output "$RUNNER_TEMP/arduino-line-gpio-static/reconstruction"
+      - name: Fetch experimental sketch-built HEX for HEX-only query
+        uses: actions/download-artifact@v4
+        with:
+          name: convey15-mega2560-reference-experimental
+          run-id: 51313623532
+          repository: ${{ github.repository }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}/reference
+      - name: Train ELF-grounded exact Flash patterns and test unseen HEX
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ARDUINO_DIRECTORIES_DATA="$RUNNER_TEMP/arduino-uart/data"
+          for sketch in arduino_poll_smoke arduino_signature_empty; do
+            output="$RUNNER_TEMP/signatures/$sketch"
+            mkdir -p "$output"
+            timeout 360s "$RUNNER_TEMP/arduino-uart/bin/arduino-cli" compile \
+              --fqbn arduino:avr:mega:cpu=atmega2560 \
+              --build-path "$output/build" --output-dir "$output/output" \
+              "integrations/simulide_sr2/$sketch"
+            test -s "$output/output/$sketch.ino.hex"
+            test -s "$output/output/$sketch.ino.elf"
+          done
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from tools.avr_library_fingerprints import write_report
+          root = Path(os.environ['RUNNER_TEMP'])
+          def specimen(label, folder, stem):
+              files = root / folder / 'output'
+              return {'label': label, 'elf': str(files / (stem + '.ino.elf')),
+                      'hex': str(files / (stem + '.ino.hex'))}
+          payload = {
+              'training': [
+                  specimen('arduino-poll', 'signatures/arduino_poll_smoke', 'arduino_poll_smoke'),
+                  specimen('static-line-gpio', 'arduino-line-gpio-static', 'arduino_line_gpio_static_smoke'),
+              ],
+              'holdouts': [
+                  specimen('String-line-gpio', 'arduino-line-gpio', 'arduino_line_gpio_smoke'),
+                  specimen('empty-sketch', 'signatures/arduino_signature_empty', 'arduino_signature_empty'),
+              ],
+              'symbol_prefixes': ['HardwareSerial::', 'Print::', '__vector_',
+                                  '__do_copy_data', '__do_clear_bss'],
+              'hex_only_targets': [{'label': 'experimental-convey15-reference',
+                                    'hex': str(root / 'reference/convey15.hex')}],
+          }
+          path = root / 'signatures/training.json'
+          path.write_text(json.dumps(payload, indent=2) + '\n')
+          result = write_report(path, root / 'signatures/report.json')
+          if result['status'] != 'diagnostic_only':
+              raise SystemExit(f'ELF/HEX library fingerprint pilot NOT_VERIFIED: {result.get("reason")}')
+          grouped = {label: [v for v in result['holdout_checks'] if v['holdout'] == label]
+                     for label in ('String-line-gpio', 'empty-sketch')}
+          print(f'::notice title=Exact ELF-trained AVR Flash spans (NOT library proof)::'
+                f'patterns={result["exact_multi_build_patterns"]}, '
+                f'heldout-validated={result["heldout_elf_validated_patterns"]}, '
+                f'target-exact-candidates={sum(x["classification"] == "exact_byte_candidate_not_proof" for x in result["hex_only_targets"][0]["patterns"])}, '
+                f'holdouts={[(label, {kind: sum(c["classification"] == kind for c in checks) for kind in ("elf_confirmed_exact", "unattributed_hex_hit", "not_found")}) for label, checks in grouped.items()]}; '
+                f'only pinned-build exact bytes, no ownership or behavioral claims')
+          PY
       - name: Classify selected output after observed readiness
         shell: bash
         run: |
@@ -113,5 +179,7 @@ jobs:
           path: |
             ${{ runner.temp }}/arduino-line-gpio/**
             ${{ runner.temp }}/arduino-line-gpio-static/**
+            ${{ runner.temp }}/signatures/report.json
+            ${{ runner.temp }}/signatures/training.json
             ${{ runner.temp }}/pair-setup/circuit.sim1
           retention-days: 14
