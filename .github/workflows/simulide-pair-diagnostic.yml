@@ -17,6 +17,8 @@ on:
       - 'tests/test_profile_pc_latency_windows.py'
       - 'tools/attribute_pc_latency_windows.py'
       - 'tests/test_attribute_pc_latency_windows.py'
+      - 'tools/probe_avr_stack_inline.py'
+      - 'tests/test_probe_avr_stack_inline.py'
       - 'tests/test_simulide_pc_time_windows.py'
       - 'integrations/simulide_sr2/convey15_flash_watch.json'
       - 'tools/compare_indirect_startup.py'
@@ -102,7 +104,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_profile_pc_latency_windows.py tests/test_attribute_pc_latency_windows.py tests/test_simulide_pc_time_windows.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
+          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_profile_pc_latency_windows.py tests/test_attribute_pc_latency_windows.py tests/test_probe_avr_stack_inline.py tests/test_simulide_pc_time_windows.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
             tail -n 110 "$RUNNER_TEMP/host-tests.log"
             echo "::error title=Host tests failed::$(tail -n 45 "$RUNNER_TEMP/host-tests.log" | tr '\n' ' ' | cut -c1-3800)"
             exit 1
@@ -1313,6 +1315,80 @@ jobs:
                     f'steps={row["total_steps"]}, distinct={row["distinct_pcs"]}, '
                     f'other={row["other_steps"]}, top={row["top_pcs"][:12]}; '
                     f'PCs only in own HEX; no CPU-cycle or source-time attribution')
+          PY
+      - name: Trial inlined virtual stack on post-ready Mega G26 without changing product
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from tools.assess_terminal_gpio_contract import write_assessment
+          from tools.compare_simulide_pair import compare
+          from tools.probe_avr_memory_fastpath import build as build_variant
+          from tools.probe_avr_stack_inline import inline_virtual_stack_source
+          from tools.segment_terminal_gpio_latency import write_segmentation
+          from tools.summarize_simulide_baseline import summarize_run
+          root = Path(os.environ['RUNNER_TEMP'])
+          original = root / 'reference/convey15.hex'
+          product = root / 'current-candidate/candidate.hex'
+          readable = root / 'io-readable-candidate/io_candidate.hex'
+          output = root / 'stack-inline-g26'
+          trial = build_variant(root / 'current-candidate/generated.cpp', product, readable,
+                                output, transform=inline_virtual_stack_source,
+                                change='Inline virtual push8/pop8 only; not a product change',
+                                retain_source=True)
+          if trial['status'] != 'built_unverified':
+              raise SystemExit(f'Mega inline stack NOT_VERIFIED: {trial.get("reason")}')
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          circuit = root / 'pair-setup/circuit.sim1'
+          plan = json.loads((root / 'terminal-gpio-contract/scenario.json').read_text())
+          plan.pop('watch_flash_byte_addresses', None)  # reference-only byte positions
+          (output / 'scenario.json').write_text(json.dumps(plan, indent=2) + '\n')
+          variant = Path(trial['variant_hex'])
+          manifest = compare(runner, circuit, 'mega2560-63', 'atmega2560', original,
+                             variant, output / 'scenario.json', output / 'pair', timeout_s=120)
+          if manifest['status'] == 'not_verified':
+              raise SystemExit(f'Mega inline stack pair NOT_VERIFIED: {manifest.get("error")}')
+          measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                                   candidate=variant, scenario=output / 'scenario.json',
+                                   manifest=output / 'pair/comparison.json')
+          report = json.loads(Path(manifest['report_path']).read_text())
+          marker = b'convey15 v2.4.0'  # workload-specific readiness, not a general API
+          tx = bytes.fromhex(report['serial_reconstructed_hex'])
+          ready = tx.find(marker)
+          first_input = round(plan['serial']['inputs'][0]['time_s'] * 1e12)
+          if (ready < 0 or report['serial_reconstructed_time_ps'][ready + len(marker) - 1] >= first_input or
+                  measured['sides']['reconstructed']['rxen0_time_ps'] >= first_input or
+                  not measured['sides']['reconstructed']['input_at_decoder']):
+              raise SystemExit('Mega inline stack not observably ready before G26: NOT_VERIFIED')
+          transitions = [
+              {'input_index': 0, 'before': 0, 'after': 1,
+               'uart_response': 'G26: axis 0 driver=OFF'},
+              {'input_index': 1, 'before': 1, 'after': 0,
+               'uart_response': 'G26: axis 0 driver=ON'},
+          ]
+          finding = write_assessment(measured, report, output / 'assessment.json',
+                                     signal='mega2560-63-PORTD7', transitions=transitions,
+                                     max_latency_s=.08)
+          boundaries = write_segmentation(measured, report, finding,
+                                          output / 'rx-gpio-boundaries.json')
+          if boundaries['status'] != 'diagnostic_only':
+              raise SystemExit(f'Mega inline stack boundaries NOT_VERIFIED: {boundaries.get("reason")}')
+          if not all(finding['sides'][side]['observed'] for side in ('original', 'reconstructed')):
+              raise SystemExit('Mega inline stack selected UART/GPIO contract not observed')
+          if any(report[f'physical_sp_{side}']['outside_sram_count'] for side in ('original', 'reconstructed')):
+              raise SystemExit('Mega inline stack physical SP left SRAM')
+          product_report = json.loads((root / 'terminal-gpio-contract/assessment.json').read_text())
+          variant_edges = [r['first_edge_s'] for r in finding['sides']['reconstructed']['transitions']]
+          product_edges = [r['first_edge_s'] for r in product_report['sides']['reconstructed']['transitions']]
+          print(f'::notice title=Mega virtual stack inline trial (NOT product timing PASS)::'
+                f'variant-vs-reference={boundaries["candidate_minus_original"]}, '
+                f'variant-minus-current-edge-s={[a-b for a,b in zip(variant_edges, product_edges)]}, '
+                f'selected GPIO-within-tolerance={finding["selected_output_edge_times_within_tolerance"]}; '
+                f'unchanged product, no all-I/O equivalence')
           PY
       - name: Isolate terminal-to-GPIO contract in independent AVR firmware
         env:
@@ -2684,6 +2760,7 @@ jobs:
             ${{ runner.temp }}/io-readable-candidate/indirect-startup.json
             ${{ runner.temp }}/io-readable-candidate/external-windows.json
             ${{ runner.temp }}/terminal-gpio-contract/**
+            ${{ runner.temp }}/stack-inline-g26/**
             ${{ runner.temp }}/terminal-gpio-fixture/**
             ${{ runner.temp }}/arduino-line-gpio/**
             ${{ runner.temp }}/flash-scale/32/indirect-startup.json
