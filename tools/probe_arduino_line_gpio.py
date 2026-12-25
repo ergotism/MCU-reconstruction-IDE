@@ -17,7 +17,7 @@ from tools.compare_simulide_pair import compare
 from tools.probe_avr_post_startup import attested_plan
 from tools.profile_pc_latency_windows import prepare_windows, write_assessment as assess_pc_windows
 from tools.probe_avr_memory_fastpath import build as build_variant
-from tools.probe_avr_stack_inline import inline_virtual_stack_source
+from tools.probe_avr_stack_inline import inline_virtual_stack_source, optimize_virtual_stack_source
 from tools.summarize_simulide_baseline import summarize_run
 from tools.segment_terminal_gpio_latency import write_segmentation
 
@@ -143,46 +143,48 @@ def run(root: Path, fixture: str = 'string') -> dict:
                 r['distinct_pcs'], r['top_pcs'][:5]) for r in pc_finding['rows']]
     print(f'::notice title=Arduino {fixture} UDR-to-GPIO PC windows (NOT costs)::'
           f'{summary}; own-image PCs only, no source attribution')
-    experiment = out / 'stack-inline'
-    variant = build_variant(out / 'reconstruction/generated.cpp', candidate, candidate, experiment,
-                            transform=inline_virtual_stack_source,
-                            change='Inline only virtual push8/pop8, no product emitter change')
-    if variant['status'] != 'built_unverified':
-        raise ValueError(f'Virtual stack inline fixture NOT_VERIFIED: {variant.get("reason")}')
-    alternative = Path(variant['variant_hex'])
-    trial = compare(runner, circuit, mcu, 'atmega2560', original, alternative,
-                    scenario, experiment / 'pair', timeout_s=120)
-    if trial['status'] == 'not_verified':
-        raise ValueError(f'Virtual stack inline pair NOT_VERIFIED: {trial.get("error")}')
-    trial_measured = summarize_run(runner=runner, circuit=circuit, original=original,
-                                   candidate=alternative, scenario=scenario,
-                                   manifest=experiment / 'pair/comparison.json')
-    trial_report = json.loads(Path(trial['report_path']).read_text())
-    trial_tx = bytes.fromhex(trial_report['serial_reconstructed_hex'])
-    ready = trial_tx.find(b'READY')
-    input_ps = round(plan['serial']['inputs'][0]['time_s'] * 1e12)
-    if (ready < 0 or trial_report['serial_reconstructed_time_ps'][ready + 4] >= input_ps or
-            trial_measured['sides']['reconstructed']['rxen0_time_ps'] >= input_ps or
-            not trial_measured['sides']['reconstructed']['input_at_decoder']):
-        raise ValueError('Virtual stack inline fixture not observably ready before commands')
-    trial_assessment = write_assessment(trial_measured, trial_report,
-                                        experiment / 'assessment.json', signal=pin,
-                                        transitions=expected, max_latency_s=.12)
-    trial_boundaries = write_segmentation(trial_measured, trial_report, trial_assessment,
-                                          experiment / 'rx-gpio-boundaries.json')
-    if trial_boundaries['status'] != 'diagnostic_only':
-        raise ValueError(f'Virtual stack inline RX-to-GPIO NOT_VERIFIED: {trial_boundaries.get("reason")}')
-    for side in ('original', 'reconstructed'):
-        if trial_report[f'physical_sp_{side}']['outside_sram_count']:
-            raise ValueError(f'Virtual stack inline {side} physical stack left SRAM')
-    if not trial_assessment['sides']['reconstructed']['observed']:
-        raise ValueError('Virtual stack inline fixture did not exhibit selected UART/GPIO contract')
-    edges = [item['first_edge_s'] for item in trial_assessment['sides']['reconstructed']['transitions']]
-    previous = [item['first_edge_s'] for item in finding['sides']['reconstructed']['transitions']]
-    print(f'::notice title=Arduino {fixture} virtual stack inline trial (NOT product timing PASS)::'
-          f'variant-vs-original={trial_boundaries["candidate_minus_original"]}, '
-          f'variant-minus-current-edge-s={[a-b for a, b in zip(edges, previous)]}; '
-          f'physical SP in SRAM, selected responses/transitions observed; no universal equivalence')
+    for trial_name, transform in (('stack-inline', inline_virtual_stack_source),
+                                  ('stack-o2', optimize_virtual_stack_source)):
+        experiment = out / trial_name
+        variant = build_variant(out / 'reconstruction/generated.cpp', candidate, candidate, experiment,
+                                transform=transform,
+                                change=f'{trial_name}: virtual push8/pop8 only, no product emitter change')
+        if variant['status'] != 'built_unverified':
+            raise ValueError(f'{trial_name} fixture NOT_VERIFIED: {variant.get("reason")}')
+        alternative = Path(variant['variant_hex'])
+        trial = compare(runner, circuit, mcu, 'atmega2560', original, alternative,
+                        scenario, experiment / 'pair', timeout_s=120)
+        if trial['status'] == 'not_verified':
+            raise ValueError(f'Virtual stack trial pair NOT_VERIFIED: {trial.get("error")}')
+        trial_measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                                       candidate=alternative, scenario=scenario,
+                                       manifest=experiment / 'pair/comparison.json')
+        trial_report = json.loads(Path(trial['report_path']).read_text())
+        trial_tx = bytes.fromhex(trial_report['serial_reconstructed_hex'])
+        ready = trial_tx.find(b'READY')
+        input_ps = round(plan['serial']['inputs'][0]['time_s'] * 1e12)
+        if (ready < 0 or trial_report['serial_reconstructed_time_ps'][ready + 4] >= input_ps or
+                trial_measured['sides']['reconstructed']['rxen0_time_ps'] >= input_ps or
+                not trial_measured['sides']['reconstructed']['input_at_decoder']):
+            raise ValueError('Virtual stack trial fixture not observably ready before commands')
+        trial_assessment = write_assessment(trial_measured, trial_report,
+                                            experiment / 'assessment.json', signal=pin,
+                                            transitions=expected, max_latency_s=.12)
+        trial_boundaries = write_segmentation(trial_measured, trial_report, trial_assessment,
+                                              experiment / 'rx-gpio-boundaries.json')
+        if trial_boundaries['status'] != 'diagnostic_only':
+            raise ValueError(f'Virtual stack trial RX-to-GPIO NOT_VERIFIED: {trial_boundaries.get("reason")}')
+        for side in ('original', 'reconstructed'):
+            if trial_report[f'physical_sp_{side}']['outside_sram_count']:
+                raise ValueError(f'Virtual stack trial {side} physical stack left SRAM')
+        if not trial_assessment['sides']['reconstructed']['observed']:
+            raise ValueError('Virtual stack trial fixture did not exhibit selected UART/GPIO contract')
+        edges = [item['first_edge_s'] for item in trial_assessment['sides']['reconstructed']['transitions']]
+        previous = [item['first_edge_s'] for item in finding['sides']['reconstructed']['transitions']]
+        print(f'::notice title=Arduino {fixture} virtual stack trial (NOT product timing PASS)::'
+              f'variant={trial_name}, variant-vs-original={trial_boundaries["candidate_minus_original"]}, '
+              f'variant-minus-current-edge-s={[a-b for a, b in zip(edges, previous)]}; '
+              f'physical SP in SRAM, selected responses/transitions observed; no universal equivalence')
     return finding
 
 
