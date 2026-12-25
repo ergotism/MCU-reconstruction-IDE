@@ -21,6 +21,8 @@ on:
       - 'tests/test_probe_avr_stack_inline.py'
       - 'tools/probe_gpio_quiet.py'
       - 'tests/test_probe_gpio_quiet.py'
+      - 'tools/measure_uart_response_window.py'
+      - 'tests/test_measure_uart_response_window.py'
       - 'tests/test_simulide_pc_time_windows.py'
       - 'integrations/simulide_sr2/convey15_flash_watch.json'
       - 'tools/compare_indirect_startup.py'
@@ -103,6 +105,11 @@ jobs:
       - name: Show isolated G26 trial failure if present
         shell: bash
         run: |
+          if test -f evidence/uart-command-latency/summary.json; then
+            echo "::notice title=Attested I6 and G5 UART boundaries (NOT parser costs)::$(jq -c 'with_entries(.value |= {original_sha256, candidate_sha256, full_uart_match, vcd_mismatch_count, candidate_minus_reference_s})' evidence/uart-command-latency/summary.json | cut -c1-3200)"
+          elif test -f evidence/uart-command-latency.log; then
+            echo "::error title=I6/G5 UART boundaries NOT_VERIFIED::$(tail -n 12 evidence/uart-command-latency.log | tr '\n' ' ' | cut -c1-2800)"
+          fi
           if test -f evidence/mega-stack-trial.log; then
             echo "::notice title=Isolated Mega G26 trial status (NOT equivalence)::$(tail -n 20 evidence/mega-stack-trial.log | tr '\n' ' ' | cut -c1-3500)"
           else
@@ -148,7 +155,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_profile_pc_latency_windows.py tests/test_attribute_pc_latency_windows.py tests/test_probe_avr_stack_inline.py tests/test_probe_gpio_quiet.py tests/test_simulide_pc_time_windows.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
+          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_profile_pc_latency_windows.py tests/test_attribute_pc_latency_windows.py tests/test_probe_avr_stack_inline.py tests/test_probe_gpio_quiet.py tests/test_measure_uart_response_window.py tests/test_simulide_pc_time_windows.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
             tail -n 110 "$RUNNER_TEMP/host-tests.log"
             echo "::error title=Host tests failed::$(tail -n 45 "$RUNNER_TEMP/host-tests.log" | tr '\n' ' ' | cut -c1-3800)"
             exit 1
@@ -1195,6 +1202,73 @@ jobs:
                 f'RX-decoded={measured["sides"]["reconstructed"]["input_at_decoder"]}, '
                 f'VCD-mismatches={measured["vcd_mismatch_count"]}; no PASS')
           PY
+      - name: Time post-ready info and configuration UART response boundaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' > "$RUNNER_TEMP/uart-command-latency.log" 2>&1
+          import json, os
+          from pathlib import Path
+          from tools.measure_uart_response_window import response_window
+          from tools.summarize_simulide_baseline import summarize_run
+          root = Path(os.environ['RUNNER_TEMP'])
+          out = root / 'uart-command-latency'
+          out.mkdir(parents=True, exist_ok=True)
+          base = root / 'io-readable-candidate'
+          scenario = base / 'post-startup-scenario.json'
+          plan = json.loads(scenario.read_text())
+          inputs = plan['serial']['inputs']
+          if [x['text'] for x in inputs] != ['I6\n', 'G5 S1000\n']:
+              raise SystemExit('Post-ready terminal schedule changed: NOT_VERIFIED')
+          bounds = [round(x['time_s'] * 1e12) for x in inputs]
+          bounds.append(round(plan['duration_s'] * 1e12))
+          if bounds != sorted(bounds) or len(set(bounds)) != len(bounds):
+              raise SystemExit('Invalid terminal response windows')
+          labels = [('I6', b'convey15 v2.4.0'), ('G5 S1000', b'G5: speed=1000')]
+          observed = {}
+          reference_sha = None
+          for variant, image in (('product', root / 'current-candidate/candidate.hex'),
+                                 ('io-readable', base / 'io_candidate.hex')):
+              manifest = base / ('product' if variant == 'product' else 'post-startup') / 'comparison.json'
+              runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+              circuit = root / 'pair-setup/circuit.sim1'
+              original = root / 'reference/convey15.hex'
+              measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                                       candidate=image, scenario=scenario, manifest=manifest)
+              if reference_sha is not None and measured['original_sha256'] != reference_sha:
+                  raise SystemExit('Info/config reference HEX changed between runs')
+              reference_sha = measured['original_sha256']
+              pair = json.loads(manifest.read_text())
+              report = json.loads(Path(pair['report_path']).read_text())
+              if not report['serial_matched']:
+                  raise SystemExit(f'{variant}: complete UART bytes differ; no timing PASS')
+              rows = {}
+              for side in ('original', 'reconstructed'):
+                  raw = bytes.fromhex(report[f'serial_{side}_hex'])
+                  times = report[f'serial_{side}_time_ps']
+                  ready = raw.find(b'convey15 v2.4.0')
+                  if (ready < 0 or times[ready + len(b'convey15 v2.4.0') - 1] >= bounds[0] or
+                          measured['sides'][side]['rxen0_time_ps'] >= bounds[0] or
+                          not measured['sides'][side]['input_at_decoder']):
+                      raise SystemExit(f'{variant} {side}: not observably ready before commands')
+                  rows[side] = {label: response_window(raw, times, fragment, bounds[i], bounds[i+1])
+                                for i, (label, fragment) in enumerate(labels)}
+              observed[variant] = {
+                  'original_sha256': measured['original_sha256'],
+                  'candidate_sha256': measured['candidate_sha256'],
+                  'full_uart_match': report['serial_matched'],
+                  'vcd_mismatch_count': report['mismatch_count'],
+                  'candidate_minus_reference_s': {
+                      label: {boundary: (rows['reconstructed'][label][boundary] -
+                                         rows['original'][label][boundary]) * 1e-12
+                              for boundary in ('start_ps', 'end_ps')}
+                      for label, _ in labels},
+                  'sides': rows,
+              }
+          (out / 'summary.json').write_text(json.dumps(observed, indent=2) + '\n')
+          print('Attested I6/G5 UART TX boundaries (NOT parser costs):', observed)
+          PY
+          cat "$RUNNER_TEMP/uart-command-latency.log"
       - name: Probe terminal command and selected connected GPIO output
         env:
           QT_QPA_PLATFORM: offscreen
@@ -3169,6 +3243,8 @@ jobs:
           name: simulide-two-hex-uart-diagnostic
           path: |
             ${{ runner.temp }}/host-tests.log
+            ${{ runner.temp }}/uart-command-latency.log
+            ${{ runner.temp }}/uart-command-latency/**
             ${{ runner.temp }}/mega-stack-trial.log
             ${{ runner.temp }}/stack-o2-pc.log
             ${{ runner.temp }}/g26-axis1.log
