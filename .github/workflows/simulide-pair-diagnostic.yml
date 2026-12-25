@@ -1190,7 +1190,7 @@ jobs:
           if witness['reference_run_id'] != 51313623532:
               raise SystemExit('Reference run ID differs from pinned workflow artifact')
           selection = select_flash_watch(original, root / 'reference/SHA256SUMS.txt',
-                                         witness['candidates'])
+                                         witness['candidates'], witness['reference_hex_sha256'])
           plan['watch_flash_byte_addresses'] = selection['watch_flash_byte_addresses']
           (output / 'reference-flash-watch-selection.json').write_text(
               json.dumps(selection, indent=2) + '\n')
