@@ -17,7 +17,8 @@ from tools.compare_simulide_pair import compare
 from tools.probe_avr_post_startup import attested_plan
 from tools.profile_pc_latency_windows import prepare_windows, write_assessment as assess_pc_windows
 from tools.probe_avr_memory_fastpath import build as build_variant
-from tools.probe_avr_stack_inline import inline_virtual_stack_source, optimize_virtual_stack_source
+from tools.probe_avr_stack_inline import (inline_virtual_stack_source, optimize_virtual_stack_source,
+                                          optimize_return_pop_source)
 from tools.summarize_simulide_baseline import summarize_run
 from tools.segment_terminal_gpio_latency import write_segmentation
 
@@ -144,7 +145,8 @@ def run(root: Path, fixture: str = 'string') -> dict:
     print(f'::notice title=Arduino {fixture} UDR-to-GPIO PC windows (NOT costs)::'
           f'{summary}; own-image PCs only, no source attribution')
     for trial_name, transform in (('stack-inline', inline_virtual_stack_source),
-                                  ('stack-o2', optimize_virtual_stack_source)):
+                                  ('stack-o2', optimize_virtual_stack_source),
+                                  ('return-pop-o2', optimize_return_pop_source)):
         experiment = out / trial_name
         variant = build_variant(out / 'reconstruction/generated.cpp', candidate, candidate, experiment,
                                 transform=transform,
@@ -160,6 +162,8 @@ def run(root: Path, fixture: str = 'string') -> dict:
                                        candidate=alternative, scenario=scenario,
                                        manifest=experiment / 'pair/comparison.json')
         trial_report = json.loads(Path(trial['report_path']).read_text())
+        if trial_name == 'return-pop-o2' and not trial_report['serial_matched']:
+            raise ValueError('Return-pop trial full captured UART differs from original fixture')
         trial_tx = bytes.fromhex(trial_report['serial_reconstructed_hex'])
         ready = trial_tx.find(b'READY')
         input_ps = round(plan['serial']['inputs'][0]['time_s'] * 1e12)

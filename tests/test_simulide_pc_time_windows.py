@@ -31,12 +31,66 @@ def test_sparse_pc_histogram_contract():
             validate_pc_time_windows(value, req, 1024)
 
 
+def test_explicit_top512_requires_complete_and_self_declared_runner_histogram():
+    req = [{'start_s': .1, 'end_s': .2}]
+    entry = {'index': 0, 'total_steps': 512, 'distinct_pcs': 512,
+             'other_steps': 0,
+             'top_pcs': [{'pc_word': i, 'steps': 1} for i in range(512)]}
+    reply = {'bounded_pc_time_windows': {'requested': req, 'top_limit': 512,
+                                        'windows': [entry]}}
+    assert len(validate_pc_time_windows(reply, req, 1024, top_limit=512)['windows'][0]['top_pcs']) == 512
+    with pytest.raises(SimulIDEError):
+        validate_pc_time_windows(reply, req, 1024)  # no silent change to old top-128 mode
+    for mutation in (
+        lambda x: x['bounded_pc_time_windows'].pop('top_limit'),
+        lambda x: x['bounded_pc_time_windows']['windows'][0].update(other_steps=1),
+        lambda x: x['bounded_pc_time_windows']['windows'][0]['top_pcs'].pop(),
+    ):
+        changed = deepcopy(reply)
+        mutation(changed)
+        with pytest.raises(SimulIDEError):
+            validate_pc_time_windows(changed, req, 1024, top_limit=512)
+
+
+
+def test_explicit_top2048_is_attested_and_cannot_be_confused_with_top512():
+    req = [{'start_s': .1, 'end_s': .2}]
+    row = {'index': 0, 'total_steps': 2049, 'distinct_pcs': 2049,
+           'other_steps': 1,
+           'top_pcs': [{'pc_word': i, 'steps': 1} for i in range(2048)]}
+    reply = {'bounded_pc_time_windows': {'requested': req, 'top_limit': 2048,
+                                        'windows': [row]}}
+    assert validate_pc_time_windows(reply, req, 4096, top_limit=2048)['windows'][0]['other_steps'] == 1
+    with pytest.raises(SimulIDEError):
+        validate_pc_time_windows(reply, req, 4096, top_limit=512)
+    for mutate in (
+        lambda x: x['bounded_pc_time_windows'].pop('top_limit'),
+        lambda x: x['bounded_pc_time_windows']['windows'][0].update(other_steps=0),
+        lambda x: x['bounded_pc_time_windows']['windows'][0]['top_pcs'].pop(),
+    ):
+        changed = deepcopy(reply)
+        mutate(changed)
+        with pytest.raises(SimulIDEError):
+            validate_pc_time_windows(changed, req, 4096, top_limit=2048)
+
+
 def test_scenario_windows_are_optional_and_fail_closed():
     base = {'duration_s': .4, 'channels': {'pin': 'pin'}, 'inputs': []}
     inventory = {'mcus': [{'CircId': 'mcu'}], 'nets': []}
     good = validate_scenario({**base, 'pc_time_windows': [{'start_s': .1, 'end_s': .2}]},
                              inventory, 'mcu')
     assert good['pc_time_windows'] == [{'start_s': .1, 'end_s': .2}]
+    extended = validate_scenario({**base, 'pc_time_windows': [{'start_s': .1, 'end_s': .2}],
+                                  'pc_time_top_limit': 512}, inventory, 'mcu')
+    assert extended['pc_time_top_limit'] == 512
+    assert validate_scenario({**base, 'pc_time_windows': [{'start_s': .1, 'end_s': .2}],
+                              'pc_time_top_limit': 2048}, inventory, 'mcu')['pc_time_top_limit'] == 2048
+    for top in (128, 0, True, '512', 513):
+        with pytest.raises(SimulIDEError, match='pc_time_top_limit'):
+            validate_scenario({**base, 'pc_time_windows': [{'start_s': .1, 'end_s': .2}],
+                               'pc_time_top_limit': top}, inventory, 'mcu')
+    with pytest.raises(SimulIDEError, match='pc_time_top_limit'):
+        validate_scenario({**base, 'pc_time_top_limit': 512}, inventory, 'mcu')
     for windows in ([], [{}], [{'start_s': .2, 'end_s': .1}],
                     [{'start_s': .1, 'end_s': .5}],
                     [{'start_s': True, 'end_s': .2}],
