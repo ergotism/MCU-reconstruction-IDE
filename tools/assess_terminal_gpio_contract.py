@@ -61,6 +61,8 @@ def assess(measured: dict, report: dict, *, signal: str, transitions: list[dict]
                   'reconstructed': proven['channels'][signal]['reconstructed_signal']}
         sides = {}
         for side in ('original', 'reconstructed'):
+            if measured['sides'][side]['input_at_decoder'] is not True:
+                raise ValueError(f'{side}: terminal bytes not confirmed at MCU decoder')
             capture = report[side]['signals'][chosen[side]]
             data = bytes.fromhex(report[f'serial_{side}_hex'])
             timestamps = report[f'serial_{side}_time_ps']

@@ -34,3 +34,7 @@ def test_attested_selected_output_and_uart_timing(tmp_path):
                   max_latency_s=.02)['status'] == 'not_verified'
     assert assess(measured, report, signal='unmapped', transitions=expected,
                   max_latency_s=.02)['status'] == 'not_verified'
+    lost_rx = deepcopy(measured)
+    lost_rx['sides']['reconstructed']['input_at_decoder'] = False
+    assert assess(lost_rx, report, signal='logic.wire', transitions=expected,
+                  max_latency_s=.02)['status'] == 'not_verified'
