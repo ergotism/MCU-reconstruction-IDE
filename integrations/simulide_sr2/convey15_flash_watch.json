@@ -1,0 +1,26 @@
+{
+  "scope": "Experimental sketch-built reference HEX only; ELF-derived names are labels from separate known builds, not proof of target ownership or runtime calls",
+  "reference_run_id": 51313623532,
+  "reference_hex_sha256": "876fc8122b3e1d92593385953e300786cff6d8021d372c0691c74f728542aeb4",
+  "candidate_evidence_run_id": 51735502763,
+  "candidates": [
+    {
+      "label": "HardwareSerial::_tx_udr_empty_irq() [known-build name only]",
+      "entry_byte": 1642,
+      "size": 68,
+      "possible_direct_call_byte_addresses": [1828, 1916, 16806]
+    },
+    {
+      "label": "HardwareSerial::read() [known-build name only]",
+      "entry_byte": 1530,
+      "size": 40,
+      "possible_direct_call_byte_addresses": [19870]
+    },
+    {
+      "label": "Print::write(unsigned char const*, unsigned int) [known-build name only]",
+      "entry_byte": 1410,
+      "size": 90,
+      "possible_direct_call_byte_addresses": [3702]
+    }
+  ]
+}

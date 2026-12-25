@@ -185,6 +185,33 @@ index b7d4817..4d570cf 100644
  
  QMAKE_EXTRA_TARGETS += runLrelease
  QMAKE_EXTRA_TARGETS += copy2dest
+diff --git a/src/gui/memory/memdata.cpp b/src/gui/memory/memdata.cpp
+index 1f1fdd5..f34ad8f 100644
+--- a/src/gui/memory/memdata.cpp
++++ b/src/gui/memory/memdata.cpp
+@@ -160,7 +160,7 @@ bool MemData::loadHex( QVector<int>* toData, QString file, bool resize, int bits
+ 
+         type = line.mid( 6, 2 ).toInt( &ok, 16 );
+         if     ( type == 1 ) return true; // Reached End Of File
+-        else if( type == 4 );             // Extended Linear Address
++        else if( type == 2 || type == 4 ); // Extended Segment / Linear Address
+         else if( type != 0 )
+         {
+             qDebug() <<"    Warning: Not supported Record type:"<<type<<"at line"<<QString::number(nLine);
+@@ -178,10 +178,10 @@ bool MemData::loadHex( QVector<int>* toData, QString file, bool resize, int bits
+                 data += (hiByte<<8);
+                 checksum += hiByte;
+             }
+-            if( type == 4 )
++            if( type == 2 || type == 4 )
+             {
+-                addrBase = (line.mid( 8, 4 ).toInt( &ok, 16 ))<<16;
+-                qDebug() <<"    Extended Linear Address:"<< "0x"+QString::number( addrBase, 16 ).toUpper();
++                addrBase = (line.mid( 8, 4 ).toInt( &ok, 16 )) << (type == 2 ? 4 : 16);
++                qDebug() <<"    Extended HEX address base:"<< "0x"+QString::number( addrBase, 16 ).toUpper();
+                 continue;
+             }
+             if( resize ){
 diff --git a/src/gui/serial/serialterm.cpp b/src/gui/serial/serialterm.cpp
 index 65bfeac..a9ac3cd 100644
 --- a/src/gui/serial/serialterm.cpp
@@ -248,68 +275,12 @@ index d7b8571..ee35201 100644
  
      QSettings settings( QStandardPaths::standardLocations( QStandardPaths::DataLocation).first()+"/simulide.ini",  QSettings::IniFormat, 0l );
  
-diff --git a/src/simulator/simulator.cpp b/src/simulator/simulator.cpp
-index b0c6bf8..20a1f77 100644
---- a/src/simulator/simulator.cpp
-+++ b/src/simulator/simulator.cpp
-@@ -272,7 +272,7 @@ void Simulator::createNodes()
-     /// qDebug() <<"  Created      "<< i << "\teNodes"<<pinList.size()<<"Pins";
- }
- 
--void Simulator::startSim( bool paused )
-+void Simulator::startSim( bool paused, bool controlled )
- {
-     resetSim();
-     setPsPerSec( m_psPerSec );
-@@ -331,7 +331,7 @@ void Simulator::startSim( bool paused )
-     m_loopTime = m_refTime;
-     m_timerTime = m_loopTime;
-     m_realFPS = m_fps;
--    m_timerId = this->startTimer( m_timerTick_ms, Qt::PreciseTimer ); // Init Timer
-+    if( !controlled ) m_timerId = this->startTimer( m_timerTick_ms, Qt::PreciseTimer ); // Init Timer
- }
- 
- void Simulator::stopSim()
-@@ -492,3 +492,18 @@ void Simulator::remFromSocketList( Socket* el )
- { m_socketList.removeOne(el); }
- 
- #include "moc_simulator.cpp"
-+
-+// Never run the solver concurrently with an injected stimulus or VCD observer.
-+bool Simulator::advanceControlled( uint64_t targetPs )
-+{
-+    if( m_timerId || m_state != SIM_RUNNING || m_error || m_warning > 0
-+        || targetPs < m_circTime ) return false;
-+    while( m_circTime < targetPs && m_state == SIM_RUNNING && !m_error && m_warning <= 0 )
-+    {
-+        // Bounded chunks prevent pathological solver calls on long quiet intervals.
-+        m_psPF = qMin( targetPs-m_circTime, uint64_t(1000000000) );
-+        runCircuit();
-+    }
-+    return m_state == SIM_RUNNING && !m_error && m_warning <= 0
-+        && m_circTime == targetPs;
-+}
-diff --git a/src/simulator/simulator.h b/src/simulator/simulator.h
-index c380e1a..cdbb89b 100644
---- a/src/simulator/simulator.h
-+++ b/src/simulator/simulator.h
-@@ -43,7 +43,9 @@ class Simulator : public QObject
-          void addEvent( uint64_t time, eElement* el );
-          void cancelEvents( eElement* el );
- 
--        void startSim( bool paused=false );
-+        void startSim( bool paused=false, bool controlled=false );
-+        // Synchronous, exact simulated-time advance for the external test runner.
-+        bool advanceControlled( uint64_t targetPs );
-         void pauseSim();
-         void resumeSim();
-         void stopSim();
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..ef6e2a9
+index 0000000..c4d86cc
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,380 @@
+@@ -0,0 +1,810 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -321,9 +292,11 @@ index 0000000..ef6e2a9
 +#include <QJsonObject>
 +#include <QMap>
 +#include <QSet>
++#include <QHash>
 +#include <QRegExp>
 +#include <QTextStream>
 +#include <QTemporaryDir>
++#include <algorithm>
 +#include <cmath>
 +#include <cstdio>
 +#include <cstdlib>
@@ -345,6 +318,53 @@ index 0000000..ef6e2a9
 +    QCryptographicHash hash(QCryptographicHash::Sha256);
 +    while (!file.atEnd()) hash.addData(file.read(65536));
 +    return QString::fromLatin1(hash.result().toHex());
++}
++QString hashFlash(eMcu* selected) {
++    QCryptographicHash hash(QCryptographicHash::Sha256);
++    for (uint32_t pc = 0; pc < selected->flashSize(); ++pc) {
++        const uint16_t word = selected->getFlashValue(pc);
++        const char bytes[2] = {char(word & 0xFF), char(word >> 8)};
++        hash.addData(bytes, 2);
++    }
++    return QString::fromLatin1(hash.result().toHex());
++}
++QJsonObject compareLoadedHex(eMcu* selected, const QString& path) {
++    QFile file(path);
++    QJsonArray first;
++    int mismatch = 0, checked = 0;
++    uint32_t base = 0;
++    if (!file.open(QIODevice::ReadOnly)) return {{"error", "cannot read firmware"}};
++    while (!file.atEnd()) {
++        const QByteArray line = file.readLine().trimmed();
++        if (line.isEmpty()) continue;
++        if (!line.startsWith(':')) return {{"error", "not Intel HEX"}};
++        const QByteArray record = QByteArray::fromHex(line.mid(1));
++        if (record.size() < 5 || record.size() != int(uint8_t(record[0])) + 5)
++            return {{"error", "bad Intel HEX record"}};
++        const int size = uint8_t(record[0]);
++        const uint32_t offset = (uint32_t(uint8_t(record[1])) << 8) | uint8_t(record[2]);
++        const int type = uint8_t(record[3]);
++        if (type == 1) break;
++        if ((type == 2 || type == 4) && size == 2) {
++            base = ((uint32_t(uint8_t(record[4])) << 8) | uint8_t(record[5]))
++                   << (type == 2 ? 4 : 16);
++            continue;
++        }
++        if (type != 0) continue;
++        for (int i = 0; i < size; ++i) {
++            const uint32_t address = base + offset + i;
++            if (address / 2 >= selected->flashSize()) continue;
++            const int actual = (selected->getFlashValue(address / 2) >> ((address & 1) * 8)) & 255;
++            const int expected = uint8_t(record[4 + i]);
++            ++checked;
++            if (actual != expected) {
++                ++mismatch;
++                if (first.size() < 12) first.append(QJsonObject{{"address", int(address)},
++                    {"expected", expected}, {"loaded", actual}});
++            }
++        }
++    }
++    return {{"checked", checked}, {"mismatched", mismatch}, {"first", first}};
 +}
 +int fail(const QString &reason) {
 +    QJsonObject reply{{"protocol", protocol}, {"error", reason}};
@@ -422,8 +442,11 @@ index 0000000..ef6e2a9
 +    if (mode == "--mcu-ide-capabilities") {
 +        QJsonObject caps{{"protocol", protocol}, {"fresh_instance", true},
 +            {"simulated_time", true}, {"digital_inputs", true}, {"vcd_capture", true},
-+            {"serial_uart", true}, {"serial_timestamps", true},
-+            {"physical_sp_samples", true},
++            {"serial_uart", true}, {"serial_timestamps", true}, {"uart_rx_trace", true},
++            {"uart_rx_irq_trace", true}, {"uart_tx_write_trace", true},
++            {"uart_rx_enable_trace", true}, {"indirect_data_pre_rxen_trace", true},
++            {"physical_sp_samples", true}, {"flash_identity", true},
++            {"selected_flash_pc_watch", true}, {"bounded_pc_time_windows", true},
 +            {"mcus", QJsonArray{"atmega328p", "atmega2560"}}};
 +        std::printf("%s\n", QJsonDocument(caps).toJson(QJsonDocument::Compact).constData());
 +        return 0;
@@ -554,6 +577,111 @@ index 0000000..ef6e2a9
 +    }
 +    auto* sim = Simulator::self();
 +    auto* selected = mcu->automationDataSpace();
++    // Optional, bounded Flash word-PC watch. These byte addresses are scoped to
++    // THIS firmware image; sharing them with another HEX does not equate code.
++    const QJsonValue watchValue = scenario.value("watch_flash_byte_addresses");
++    if (!watchValue.isUndefined() && (!watchValue.isArray() || watchValue.toArray().size() > 16))
++        return fail("Invalid Flash watch address list");
++    const QJsonArray watchRequested = watchValue.toArray();
++    QSet<quint32> watchedWords;
++    for (const auto &entry : watchRequested) {
++        if (!entry.isDouble()) return fail("Flash watch addresses must be integers");
++        const double address = entry.toDouble();
++        if (!std::isfinite(address) || address < 0 || address != std::floor(address)
++            || quint64(address) % 2 || address / 2 >= 262144
++            || address / 2 >= selected->flashSize() || watchedWords.contains(quint32(address / 2)))
++            return fail("Invalid or duplicate Flash watch address");
++        watchedWords.insert(quint32(address / 2));
++    }
++
++    // Optional sparse PC histograms in explicit simulated-time windows. Caller
++    // must independently attest UART/GPIO anchors from a separate baseline.
++    const QJsonValue windowValue = scenario.value("pc_time_windows");
++    if (!windowValue.isUndefined() && (!windowValue.isArray() || windowValue.toArray().size() > 8))
++        return fail("Invalid PC time windows");
++    const QJsonArray timeWindowRequest = windowValue.toArray();
++    QVector<QPair<quint64,quint64>> timeWindowBounds;
++    for (const auto &item : timeWindowRequest) {
++        if (!item.isObject() || item.toObject().size() != 2) return fail("Invalid PC time window object");
++        const QJsonObject window = item.toObject();
++        const double start = window.value("start_s").toDouble(-1);
++        const double end = window.value("end_s").toDouble(-1);
++        if (!std::isfinite(start) || !std::isfinite(end) || start < 0 || end > duration
++            || start >= end || ps(start) >= ps(end) || ps(end) > durationPs)
++            return fail("Invalid PC time window bounds");
++        timeWindowBounds.append(qMakePair(ps(start), ps(end)));
++    }
++    QVector<QHash<quint32,quint64>> timeWindowPcs(timeWindowBounds.size());
++    QVector<quint64> timeWindowSteps(timeWindowBounds.size(), 0);
++    quint64 observedCpuSteps = 0;
++    // Stop at the first selected USART0 RXEN transition; no command timing changes.
++    QHash<quint32,quint64> preRxenPcCounts;
++    QHash<quint32,quint64> preRxenPageCounts;
++    bool firstRxenSeen = false;
++    quint64 stepsBeforeRxen = 0;
++    quint32 previousPcWord = 0;
++    QJsonArray uartTxWriteEvents;
++    quint64 uartTxWriteCount = 0;
++    if (hasUart) selected->setUartTxWriteObserver([&](const QString& name, uint8_t byte, uint32_t pc) {
++        // Only the selected MCU; preserve writes before capture_from_s, too.
++        ++uartTxWriteCount;
++        if (uartTxWriteEvents.size() >= 256) return;
++        const quint64 tick = sim->circTime();
++        uartTxWriteEvents.append(QJsonObject{{"module", name}, {"byte", int(byte)},
++            {"pc_word", int(pc)},
++            {"opcode_word", int(pc < selected->flashSize() ? selected->getFlashValue(pc) : 0xFFFF)},
++            {"cpu_steps_before_write", double(observedCpuSteps)},
++            {"time_ps", double(tick ? tick - 1 : 0)}});
++    });
++    QJsonArray uartRxEnableEvents;
++    quint64 uartRxEnableCount = 0;
++    if (hasUart) selected->setUartRxEnableObserver([&](const QString& name, bool enabled,
++                                                       uint8_t control, uint32_t pc) {
++        ++uartRxEnableCount;
++        if (name.endsWith("USART0") && enabled && !firstRxenSeen) {
++            firstRxenSeen = true;
++            stepsBeforeRxen = observedCpuSteps;
++        }
++        if (uartRxEnableEvents.size() >= 64) return;
++        const quint64 tick = sim->circTime();
++        uartRxEnableEvents.append(QJsonObject{{"module", name}, {"enabled", enabled},
++            {"control", int(control)}, {"pc_word", int(pc)},
++            {"time_ps", double(tick ? tick - 1 : 0)}});
++    });
++    QJsonArray uartRxEvents;
++    quint64 uartDecoded = 0, uartRead = 0, uartOverruns = 0;
++    if (hasUart) selected->setUartRxObserver([&](const QString& name, bool decoded,
++                                                 uint8_t byte, bool overrun, int pending) {
++        if (decoded) { ++uartDecoded; if (overrun) ++uartOverruns; }
++        else ++uartRead;
++        if (uartRxEvents.size() >= 512) return; // counts remain complete
++        const quint64 tick = sim->circTime();
++        uartRxEvents.append(QJsonObject{{"module", name}, {"event", decoded ? "decoded" : "read"},
++            {"byte", int(byte)}, {"overrun", overrun}, {"pending", pending},
++            {"time_ps", double(tick ? tick - 1 : 0)}});
++    });
++    // Raw register bytes: no readReg() callbacks or accidental UDR consumption.
++    const auto sregAddr = selected->getRegAddress("SREG");
++    const auto ucsr0aAddr = selected->getRegAddress("UCSR0A");
++    const auto ucsr0bAddr = selected->getRegAddress("UCSR0B");
++    if (hasUart && (sregAddr >= selected->ramSize() ||
++                    ucsr0aAddr >= selected->ramSize() || ucsr0bAddr >= selected->ramSize()))
++        return fail("Selected AVR has no readable UART0 interrupt registers");
++    QJsonArray rxIrqEvents;
++    quint64 rxIrqEntries = 0, rxIrqExits = 0;
++    if (hasUart) selected->setInterruptObserver([&](const QString& name, bool entering,
++                                                    uint16_t vector, uint32_t pc) {
++        // Names originate in the pinned MCU definition; no Arduino symbols needed.
++        if (!name.endsWith("USART0_R") && !name.endsWith("USART_R")) return;
++        if (entering) ++rxIrqEntries; else ++rxIrqExits;
++        if (rxIrqEvents.size() >= 128) return;
++        const quint64 tick = sim->circTime();
++        rxIrqEvents.append(QJsonObject{{"name", name}, {"event", entering ? "entry" : "exit"},
++            {"vector_word", int(vector)}, {"pc_word", int(pc)},
++            {"time_ps", double(tick ? tick - 1 : 0)}});
++    });
++    const QString flashBeforeSim = hashFlash(selected);
++    const QJsonObject flashComparison = compareLoadedHex(selected, firmware);
 +    const auto spl = selected->getRegAddress("SPL");
 +    const auto sph = selected->getRegAddress("SPH");
 +    const auto ramSize = selected->ramSize();
@@ -561,15 +689,118 @@ index 0000000..ef6e2a9
 +        return fail("Selected AVR has no readable stack pointer or RAM bounds");
 +    quint64 spSamples = 0, minSpAtPs = 0, outsideCount = 0, firstOutsideAtPs = 0;
 +    const quint16 sramStart = requestedMcu == "atmega2560" ? 0x200 : 0x100;
++    // Selected AVR only: address passed to GET_RAM/SET_RAM for indirect LD/ST.
++    // No additional data read or write; not an instruction-cycle timestamp.
++    quint64 indirectCount = 0, indirectReads = 0, indirectWrites = 0;
++    QJsonArray indirectFirst;
++    QHash<quint32,quint64> indirectPcs;
++    QHash<quint32,quint16> indirectMin, indirectMax;
++    QHash<QString,quint64> indirectRegions;
++    if (hasUart) selected->setIndirectDataObserver([&](uint32_t pc, uint16_t address, char ptr, bool write) {
++        if (firstRxenSeen) return;
++        ++indirectCount;
++        if (write) ++indirectWrites; else ++indirectReads;
++        ++indirectPcs[pc];
++        if (!indirectMin.contains(pc) || address < indirectMin[pc]) indirectMin[pc] = address;
++        if (!indirectMax.contains(pc) || address > indirectMax[pc]) indirectMax[pc] = address;
++        const QString region = address < sramStart ? "register-or-io" :
++            address < ramSize ? "sram" : "outside-data-space";
++        ++indirectRegions[region];
++        if (indirectFirst.size() < 96) {
++            const quint64 tick = sim->circTime();
++            indirectFirst.append(QJsonObject{{"pc_word", int(pc)},
++                {"opcode_word", int(pc < selected->flashSize() ? selected->getFlashValue(pc) : 0xFFFF)},
++                {"address", int(address)},
++                {"pointer", QString(QChar(ushort(uint8_t(ptr))))}, {"access", write ? "write" : "read"},
++                {"cpu_steps_before_access", double(observedCpuSteps)},
++                {"time_ps", double(tick ? tick - 1 : 0)}});
++        }
++    });
 +    quint16 firstSp = 0, lastSp = 0, minSp = 0xFFFF, firstOutsideSp = 0;
 +    quint32 firstOutsidePcWord = 0;
++    QHash<quint32,quint64> preTxPcCounts;
++    QHash<quint32,quint64> preTxPageCounts;
++    quint64 preTxSteps = 0;
 +    QJsonArray stackCheckpoints;
++    QJsonArray recentSpChanges, firstOutsideSpChanges;
++    QJsonArray irqTransitions;
++    quint64 irqTransitionCount = 0;
++    bool prevSregI = false, prevControllerEnabled = false;
 +    const quint32 stackStep = qMax(quint32(1), (ramSize - sramStart) / 8);
-+    selected->setStepObserver([&](){
++    // Window 0 is startup; window i>0 begins at the i-th terminal input.
++    QVector<quint64> watchBoundaries;
++    for (const auto &entry : serialInputs) watchBoundaries.append(ps(entry.toObject().value("time_s").toDouble()));
++    QHash<quint32, QVector<quint64>> watchCounts, watchFirstPs;
++    for (quint32 pc : watchedWords) {
++        watchCounts.insert(pc, QVector<quint64>(watchBoundaries.size() + 1, 0));
++        watchFirstPs.insert(pc, QVector<quint64>(watchBoundaries.size() + 1, 0));
++    }
++    int watchWindow = 0;
++    selected->setStepObserver([&](uint32_t pcAfterInstruction){
++        ++observedCpuSteps;
++        if (spSamples && !timeWindowBounds.isEmpty()) {
++            const quint64 tick = sim->circTime();
++            const quint64 at = tick ? tick - 1 : 0;
++            for (int i = 0; i < timeWindowBounds.size(); ++i) {
++                if (at >= timeWindowBounds[i].first && at < timeWindowBounds[i].second) {
++                    ++timeWindowSteps[i];
++                    ++timeWindowPcs[i][previousPcWord];
++                }
++            }
++        }
++        if (!watchedWords.isEmpty()) {
++            const quint64 tick = sim->circTime();
++            while (watchWindow < watchBoundaries.size() && tick >= watchBoundaries[watchWindow])
++                ++watchWindow;
++            if (spSamples && watchedWords.contains(previousPcWord)) {
++                auto &counts = watchCounts[previousPcWord];
++                auto &first = watchFirstPs[previousPcWord];
++                if (!counts[watchWindow]) first[watchWindow] = tick ? tick - 1 : 0;
++                ++counts[watchWindow];
++            }
++        }
++        if (hasUart && !firstRxenSeen) {
++            ++preRxenPcCounts[previousPcWord];
++            ++preRxenPageCounts[previousPcWord >> 8];
++        }
++        if (hasUart && !uartTxWriteCount) {
++            ++preTxPcCounts[previousPcWord];
++            ++preTxPageCounts[previousPcWord >> 8]; // 256-word / 512-byte Flash bins
++            ++preTxSteps;
++        }
 +        const uint8_t* ram = selected->getRam();
 +        const quint16 sp = quint16(ram[spl]) | (quint16(ram[sph]) << 8);
 +        if (!spSamples) firstSp = sp;
++        // Bounded history of observed SP changes. The previous observation
++        // supplies PC before this step; interrupts may also run in this step.
++        // Neither PC is a call-stack frame.
++        if (spSamples && sp != lastSp) {
++            const quint64 tick = sim->circTime();
++            recentSpChanges.append(QJsonObject{{"before", int(lastSp)}, {"after", int(sp)},
++                {"pc_word_before", int(previousPcWord)},
++                {"opcode_word_before", int(selected->getFlashValue(previousPcWord))},
++                {"pc_word_after_instruction", int(pcAfterInstruction)},
++                {"pc_word_after", int(mcu->cpu()->getPC())},
++                {"time_ps", double(tick ? tick - 1 : 0)}});
++            if (recentSpChanges.size() > 32) recentSpChanges.removeAt(0);
++        }
++        if (hasUart) {
++            const bool sregI = bool(ram[sregAddr] & 0x80);
++            const bool controllerEnabled = bool(selected->m_interrupts.enabled());
++            if (spSamples && (sregI != prevSregI || controllerEnabled != prevControllerEnabled)) {
++                ++irqTransitionCount;
++                const quint64 tick = sim->circTime();
++                irqTransitions.append(QJsonObject{{"pc_word_before", int(previousPcWord)},
++                    {"pc_word_after", int(mcu->cpu()->getPC())},
++                    {"sreg_i", sregI}, {"controller_enabled", controllerEnabled},
++                    {"time_ps", double(tick ? tick - 1 : 0)}});
++                if (irqTransitions.size() > 64) irqTransitions.removeAt(0);
++            }
++            prevSregI = sregI;
++            prevControllerEnabled = controllerEnabled;
++        }
 +        lastSp = sp;
++        previousPcWord = mcu->cpu()->getPC();
 +        ++spSamples;
 +        if (sp < sramStart || sp >= ramSize) {
 +            if (!outsideCount) {
@@ -577,6 +808,7 @@ index 0000000..ef6e2a9
 +                firstOutsidePcWord = mcu->cpu()->getPC();
 +                const quint64 tick = sim->circTime();
 +                firstOutsideAtPs = tick ? tick - 1 : 0;
++                firstOutsideSpChanges = recentSpChanges;
 +            }
 +            ++outsideCount;
 +        }
@@ -588,7 +820,8 @@ index 0000000..ef6e2a9
 +            while (stackCheckpoints.size() < 8 &&
 +                   sp <= ramSize - 1 - stackStep * (stackCheckpoints.size() + 1)) {
 +                QJsonObject point{{"sp", int(sp)},
-+                    {"pc_word", int(mcu->cpu()->getPC())}, {"time_ps", double(minSpAtPs)}};
++                    {"pc_word", int(mcu->cpu()->getPC())}, {"time_ps", double(minSpAtPs)},
++                    {"recent_sp_changes", recentSpChanges}};
 +                // AVR Mega has a 3-byte return address. Only when stopped at
 +                // a CALL target can these raw stack bytes be a return PC;
 +                // otherwise this is just uninterpreted data, never proof.
@@ -602,6 +835,7 @@ index 0000000..ef6e2a9
 +        }
 +    });
 +    sim->startSim(false, true);
++    const QString flashAfterStart = hashFlash(selected);
 +    for (VoltSource* source : sources) source->updateStep();
 +    for (auto it=samples.begin(); it!=samples.end(); ++it) {
 +        if (!it.value()->pin->getEnode()) return fail("Disconnected capture node");
@@ -651,6 +885,17 @@ index 0000000..ef6e2a9
 +        it.value()->record();
 +        if (it.value()->edges.size() > 200000) return fail("Capture overflow");
 +    }
++    const QString flashAfterRun = hashFlash(selected);
++    QJsonObject finalRxIrqState;
++    if (hasUart) {
++        const auto ram = selected->getRam();
++        finalRxIrqState = QJsonObject{{"pc_word", int(mcu->cpu()->getPC())},
++            {"sreg", int(ram[sregAddr])}, {"ucsr0a", int(ram[ucsr0aAddr])},
++            {"ucsr0b", int(ram[ucsr0bAddr])},
++            {"irq_controller_enabled", bool(selected->m_interrupts.enabled())},
++            {"rx_irq_pending", selected->m_interrupts.isPending(
++                requestedMcu == "atmega2560" ? "USART0_R" : "USART_R")}};
++    }
 +    if (!spSamples) return fail("No selected AVR instruction was observed");
 +    if (serialOverflow) return fail("UART capture exceeded 64 KiB");
 +    if (hasUart && serialTx.isEmpty()) return fail("No UART response was received");
@@ -659,21 +904,177 @@ index 0000000..ef6e2a9
 +        it.value()->pin->getEnode()->remFromChangedCallback(it.value().get());
 +    if (terminal) terminal->setCapture({});
 +    selected->setStepObserver({});
++    selected->setIndirectDataObserver({});
++    selected->setUartRxObserver({});
++    selected->setUartTxWriteObserver({});
++    selected->setUartRxEnableObserver({});
++    selected->setInterruptObserver({});
 +    sim->stopSim();
++    QJsonArray preRxenRanked, preRxenPages;
++    if (hasUart && firstRxenSeen) {
++        QVector<QPair<quint32,quint64>> ranked;
++        for (auto it=preRxenPcCounts.constBegin(); it!=preRxenPcCounts.constEnd(); ++it)
++            ranked.append(qMakePair(it.key(), it.value()));
++        std::sort(ranked.begin(), ranked.end(), [](const QPair<quint32,quint64>& a,
++                                                    const QPair<quint32,quint64>& b) {
++            return a.second != b.second ? a.second > b.second : a.first < b.first;
++        });
++        for (int i=0; i<ranked.size() && i<4096; ++i) {
++            if (ranked[i].first >= selected->flashSize()) return fail("Pre-RXEN PC outside loaded Flash");
++            preRxenRanked.append(QJsonObject{{"pc_word", int(ranked[i].first)},
++                {"steps", double(ranked[i].second)}});
++        }
++        QVector<QPair<quint32,quint64>> pages;
++        for (auto it=preRxenPageCounts.constBegin(); it!=preRxenPageCounts.constEnd(); ++it)
++            pages.append(qMakePair(it.key(), it.value()));
++        std::sort(pages.begin(), pages.end(), [](const QPair<quint32,quint64>& a,
++                                                  const QPair<quint32,quint64>& b) {
++            return a.second != b.second ? a.second > b.second : a.first < b.first;
++        });
++        for (int i=0; i<pages.size() && i<16; ++i)
++            preRxenPages.append(QJsonObject{{"word_begin", int(pages[i].first << 8)},
++                {"steps", double(pages[i].second)}});
++    }
++    QJsonArray preTxHotspots, preTxPages, preTxRanked;
++    if (hasUart) {
++        QVector<QPair<quint32,quint64>> ranked;
++        for (auto it=preTxPcCounts.constBegin(); it!=preTxPcCounts.constEnd(); ++it)
++            ranked.append(qMakePair(it.key(), it.value()));
++        std::sort(ranked.begin(), ranked.end(), [](const QPair<quint32,quint64>& a,
++                                                    const QPair<quint32,quint64>& b) {
++            return a.second != b.second ? a.second > b.second : a.first < b.first;
++        });
++        // Bounded sparse histogram for offline symbol aggregation. Do not
++        // claim full coverage when distinct PCs exceed the 4096-entry cap.
++        for (int i=0; i<ranked.size() && i<4096; ++i)
++            preTxRanked.append(QJsonObject{{"pc_word", int(ranked[i].first)},
++                {"steps", double(ranked[i].second)}});
++        for (int i=0; i<ranked.size() && i<16; ++i) {
++            const quint32 pc = ranked[i].first;
++            if (pc >= selected->flashSize()) return fail("Pre-TX PC outside loaded Flash");
++            preTxHotspots.append(QJsonObject{{"pc_word", int(pc)},
++                {"opcode_word", int(selected->getFlashValue(pc))},
++                {"steps", double(ranked[i].second)}});
++        }
++        QVector<QPair<quint32,quint64>> pages;
++        for (auto it=preTxPageCounts.constBegin(); it!=preTxPageCounts.constEnd(); ++it)
++            pages.append(qMakePair(it.key(), it.value()));
++        std::sort(pages.begin(), pages.end(), [](const QPair<quint32,quint64>& a,
++                                                  const QPair<quint32,quint64>& b) {
++            return a.second != b.second ? a.second > b.second : a.first < b.first;
++        });
++        for (int i=0; i<pages.size() && i<16; ++i)
++            preTxPages.append(QJsonObject{{"word_begin", int(pages[i].first << 8)},
++                {"steps", double(pages[i].second)}});
++    }
++    QJsonArray indirectRanked;
++    if (hasUart) {
++        QVector<QPair<quint32,quint64>> ranked;
++        for (auto it=indirectPcs.constBegin(); it!=indirectPcs.constEnd(); ++it)
++            ranked.append(qMakePair(it.key(), it.value()));
++        std::sort(ranked.begin(), ranked.end(), [](const QPair<quint32,quint64>& a,
++                                                   const QPair<quint32,quint64>& b) {
++            return a.second != b.second ? a.second > b.second : a.first < b.first;
++        });
++        for (int i=0; i<ranked.size() && i<64; ++i) {
++            const auto pc = ranked[i].first;
++            indirectRanked.append(QJsonObject{{"pc_word", int(pc)}, {"count", double(ranked[i].second)},
++                {"min_address", int(indirectMin[pc])}, {"max_address", int(indirectMax[pc])}});
++        }
++    }
 +    QJsonObject reply{{"protocol", protocol}, {"circuit_sha256", hashFile(circuit)},
 +        {"firmware_sha256", hashFile(firmware)}, {"mcu", req.value("mcu")},
++        {"flash_size_words", int(selected->flashSize())},
++        {"flash_sha256_before_sim", flashBeforeSim},
++        {"flash_populated_byte_check", flashComparison},
++        {"flash_sha256_after_start", flashAfterStart},
++        {"flash_sha256_after_run", flashAfterRun},
 +        {"circ_id", req.value("circ_id")}, {"applied_inputs", applied},
 +        {"simulation_time_s", duration}, {"vcd_path", output}, {"vcd_sha256", hashFile(output)},
 +        {"physical_sp_samples", QJsonObject{{"count", double(spSamples)},
 +            {"first", int(firstSp)}, {"last", int(lastSp)}, {"min", int(minSp)},
 +            {"min_time_ps", double(minSpAtPs)}, {"checkpoints", stackCheckpoints},
++            {"first_outside_sp_changes", firstOutsideSpChanges},
 +            {"ram_start", int(sramStart)},
 +            {"ram_end", int(ramSize - 1)}, {"outside_sram_count", double(outsideCount)},
 +            {"first_outside_sp", outsideCount ? QJsonValue(int(firstOutsideSp)) : QJsonValue::Null},
 +            {"first_outside_pc_word", outsideCount ? QJsonValue(int(firstOutsidePcWord)) : QJsonValue::Null},
 +            {"first_outside_time_ps", outsideCount ? QJsonValue(double(firstOutsideAtPs)) : QJsonValue::Null},
-+            {"scope", "selected AVR post-instruction SP only; heap and memory writes not measured"}}}};
++            {"scope", "selected AVR SP after step; PC before, after instruction and after interrupts; bounded history, not a call stack; heap and writes not measured"}}}};
++    if (!timeWindowRequest.isEmpty()) {
++        QJsonArray results;
++        for (int i = 0; i < timeWindowBounds.size(); ++i) {
++            QVector<QPair<quint32,quint64>> ranked;
++            for (auto it=timeWindowPcs[i].constBegin(); it!=timeWindowPcs[i].constEnd(); ++it)
++                ranked.append(qMakePair(it.key(), it.value()));
++            std::sort(ranked.begin(), ranked.end(), [](const QPair<quint32,quint64>& a,
++                                                       const QPair<quint32,quint64>& b) {
++                return a.second != b.second ? a.second > b.second : a.first < b.first;
++            });
++            QJsonArray top;
++            quint64 shown = 0;
++            for (int j=0; j<ranked.size() && j<128; ++j) {
++                if (ranked[j].first >= selected->flashSize()) return fail("Window PC outside loaded Flash");
++                top.append(QJsonObject{{"pc_word", int(ranked[j].first)},
++                                       {"steps", double(ranked[j].second)}});
++                shown += ranked[j].second;
++            }
++            results.append(QJsonObject{{"index", i}, {"total_steps", double(timeWindowSteps[i])},
++                {"distinct_pcs", ranked.size()}, {"other_steps", double(timeWindowSteps[i] - shown)},
++                {"top_pcs", top}});
++        }
++        reply.insert("bounded_pc_time_windows", QJsonObject{{"requested", timeWindowRequest},
++            {"windows", results},
++            {"scope", "Selected AVR PC before step, explicit simulated-time windows; top 128 PCs and residual steps. Not full path, call stack, source cost, I/O causality or equivalence"}});
++    }
++    if (!watchRequested.isEmpty()) {
++        QJsonArray watches;
++        for (const auto &entry : watchRequested) {
++            const quint32 pc = quint32(entry.toInt() / 2);
++            QJsonArray windows;
++            const auto &counts = watchCounts[pc];
++            const auto &first = watchFirstPs[pc];
++            for (int i = 0; i < counts.size(); ++i)
++                windows.append(QJsonObject{{"window", i}, {"steps", double(counts[i])},
++                    {"first_time_ps", counts[i] ? QJsonValue(double(first[i])) : QJsonValue::Null}});
++            watches.append(QJsonObject{{"byte_address", int(pc * 2)}, {"windows", windows}});
++        }
++        reply.insert("selected_flash_pc_watch", QJsonObject{{"addresses", watchRequested},
++            {"windows", watches},
++            {"scope", "Selected AVR PC before completed step, grouped by terminal input time; image-specific Flash byte addresses, not a call stack, source attribution or equivalence proof"}});
++    }
 +    if (hasUart) {
++        reply.insert("indirect_data_pre_rxen_trace", QJsonObject{
++            {"count", double(indirectCount)}, {"reads", double(indirectReads)},
++            {"writes", double(indirectWrites)}, {"events_truncated", indirectCount > 96},
++            {"events", indirectFirst}, {"top_pc_addresses", indirectRanked},
++            {"rxen0_seen", firstRxenSeen},
++            {"region_counts", QJsonObject{{"register-or-io", double(indirectRegions.value("register-or-io"))},
++                {"sram", double(indirectRegions.value("sram"))},
++                {"outside-data-space", double(indirectRegions.value("outside-data-space"))}}},
++            {"scope", "Selected AVR X/Y/Z indirect LD/ST and displacement only, before GET_RAM/SET_RAM; pre-RXEN0 if seen, otherwise until stop. Addresses as observed by SR2, no data values, direct LDS/STS, stack, execution path or instruction-cycle timestamps"}});
++        reply.insert("uart_rx_enable_trace", QJsonObject{{"count", double(uartRxEnableCount)},
++            {"truncated", uartRxEnableCount > 64}, {"events", uartRxEnableEvents},
++            {"steps_before_first_usart0_enable", firstRxenSeen ? QJsonValue(double(stepsBeforeRxen)) : QJsonValue::Null},
++            {"pre_rxen_ranked_pcs", preRxenRanked}, {"pre_rxen_flash_bins", preRxenPages},
++            {"scope", "Selected MCU AVR USART0 RXEN transition; prior instruction PC histogram, bounded; not a call stack or source line"}});
++        reply.insert("uart_tx_write_trace", QJsonObject{{"count", double(uartTxWriteCount)},
++            {"truncated", uartTxWriteCount > 256}, {"events", uartTxWriteEvents},
++            {"steps_before_first_write", double(preTxSteps)}, {"pre_tx_pc_hotspots", preTxHotspots},
++            {"pre_tx_flash_bins", preTxPages},
++            {"pre_tx_ranked_pcs", preTxRanked},
++            {"scope", "Selected MCU AVR USART data-register writes accepted by SR2; PC during write; not terminal-decoded bytes or source line"}});
++        reply.insert("uart_rx_irq_trace", QJsonObject{{"entry_count", double(rxIrqEntries)},
++            {"exit_count", double(rxIrqExits)},
++            {"truncated", rxIrqEntries + rxIrqExits > 128}, {"events", rxIrqEvents},
++            {"final_state", finalRxIrqState},
++            {"global_irq_transition_count", double(irqTransitionCount)},
++            {"global_irq_transitions", irqTransitions},
++            {"scope", "Selected MCU USART0 RX interrupt dispatch and RETI boundary; not proof of ISR body or software ring-buffer writes"}});
++        reply.insert("uart_rx_trace", QJsonObject{{"decoded_count", double(uartDecoded)},
++            {"read_count", double(uartRead)}, {"overrun_count", double(uartOverruns)},
++            {"truncated", uartDecoded + uartRead > 512}, {"events", uartRxEvents},
++            {"scope", "Selected MCU USART receiver FIFO only; decoded, CPU read and FIFO overrun; not Arduino software ring buffer"}});
 +        reply.insert("applied_serial", appliedSerial);
 +        reply.insert("serial_terminal_id", uart.value("terminal_id"));
 +        reply.insert("serial_baudrate", uart.value("baudrate"));
@@ -690,20 +1091,130 @@ index 0000000..ef6e2a9
 +    profile.remove();
 +    std::_Exit(0);
 +}
+diff --git a/src/microsim/cores/avr/avrcore.cpp b/src/microsim/cores/avr/avrcore.cpp
+index 99caaa9..5007f6f 100644
+--- a/src/microsim/cores/avr/avrcore.cpp
++++ b/src/microsim/cores/avr/avrcore.cpp
+@@ -360,6 +360,8 @@ void AvrCore::runStep()
+                 //default: ;//_avr_invalid_instruction(avr);
+             }
+             get_d5_q6( instruction );
++            const char ptr = (instruction & 0x0008) ? 'Y' : 'Z';
++            m_mcu->observeIndirectData(uint16_t(v+q), ptr, instruction & 0x0200);
+             if( instruction & 0x0200) SET_RAM( v+q, m_dataMem[d] );
+             else                      SET_RAM( d, GET_RAM(v+q) );
+             cycle += 1; // 2 cycles, 3 for tinyavr
+@@ -497,6 +499,7 @@ void AvrCore::runStep()
+                             uint16_t x = (m_dataMem[R_XH] << 8) | m_dataMem[R_XL];
+                             cycle++; // 2 cycles( 1 for tinyavr, except with inc/dec 2)
+                             if( op == 2) x--;
++                            m_mcu->observeIndirectData(x, 'X', false);
+                             uint8_t vd = GET_RAM(x);
+                             if( op == 1) x++;
+                             SET_REG16_HL( R_XL, x);
+@@ -510,6 +513,7 @@ void AvrCore::runStep()
+                             uint16_t x =( m_dataMem[R_XH] << 8) | m_dataMem[R_XL];
+                             cycle++; // 2 cycles, except tinyavr
+                             if( op == 2) x--;
++                            m_mcu->observeIndirectData(x, 'X', true);
+                             SET_RAM( x, vd );
+                             if( op == 1) x++;
+                             SET_REG16_HL( R_XL, x);
+@@ -521,6 +525,7 @@ void AvrCore::runStep()
+                             uint16_t y =( m_dataMem[R_YH] << 8) | m_dataMem[R_YL];
+                             cycle++; // 2 cycles, except tinyavr
+                             if( op == 2) y--;
++                            m_mcu->observeIndirectData(y, 'Y', false);
+                             uint8_t vd = GET_RAM(y);
+                             if( op == 1) y++;
+                             SET_REG16_HL( R_YL, y);
+@@ -533,6 +538,7 @@ void AvrCore::runStep()
+                             uint16_t y =( m_dataMem[R_YH] << 8) | m_dataMem[R_YL];
+                              cycle++;
+                             if( op == 2) y--;
++                            m_mcu->observeIndirectData(y, 'Y', true);
+                             SET_RAM( y, vd );
+                             if( op == 1) y++;
+                             SET_REG16_HL( R_YL, y);
+@@ -551,6 +557,7 @@ void AvrCore::runStep()
+                             uint16_t z =( m_dataMem[R_ZH] << 8) | m_dataMem[R_ZL];
+                             cycle++;; // 2 cycles, except tinyavr
+                             if( op == 2) z--;
++                            m_mcu->observeIndirectData(z, 'Z', false);
+                             uint8_t vd = GET_RAM(z);
+                             if( op == 1) z++;
+                             SET_REG16_HL( R_ZL, z);
+@@ -563,6 +570,7 @@ void AvrCore::runStep()
+                             uint16_t z =( m_dataMem[R_ZH] << 8) | m_dataMem[R_ZL];
+                              cycle++; // 2 cycles, except tinyavr
+                             if( op == 2) z--;
++                            m_mcu->observeIndirectData(z, 'Z', true);
+                             SET_RAM( z, vd );
+                             if( op == 1 ) z++;
+                             SET_REG16_HL( R_ZL, z);
+diff --git a/src/microsim/cores/avr/avrusart.cpp b/src/microsim/cores/avr/avrusart.cpp
+index d0a095e..518dd5b 100644
+--- a/src/microsim/cores/avr/avrusart.cpp
++++ b/src/microsim/cores/avr/avrusart.cpp
+@@ -97,6 +97,7 @@ void AvrUsart::configureB( uint8_t newUCSRnB ) // UCSRnB changed
+         }
+         else m_receiver->getPin()->controlPin( false, false );
+         m_receiver->enable( rxEn );
++        if( m_mcu ) m_mcu->observeUartRxEnable( m_name, rxEn, newUCSRnB );
+     }
+     if( getRegBitsBool( newUCSRnB, m_UDRIE ) ) // Buffer empty Interrupt enabled?
+     {
+@@ -163,6 +164,7 @@ void AvrUsart::sendByte(  uint8_t data ) // Buffer is being written
+     if( getRegBitsBool( *m_UCSRnA, m_UDRE ) )  // Buffer is empty?
+     {
+         m_interrupt->clearFlag();//clearRegBits( m_UDRE ); // Transmit buffer now full: Clear UDREn bit
++        if( m_mcu ) m_mcu->observeUartTxWrite( m_name, data );
+         m_sender->processData( data );
+ }   }
+ 
 diff --git a/src/microsim/e_mcu.cpp b/src/microsim/e_mcu.cpp
-index e0e5ab1..1cd4e62 100644
+index e0e5ab1..d641e87 100644
 --- a/src/microsim/e_mcu.cpp
 +++ b/src/microsim/e_mcu.cpp
-@@ -110,6 +110,7 @@ void eMcu::stepCpu()
+@@ -21,6 +21,26 @@
+ 
+ eMcu* eMcu::m_pSelf = NULL;
+ 
++void eMcu::observeIndirectData( uint16_t address, char pointer, bool write )
++{
++    if( m_indirectDataObserver ) m_indirectDataObserver(m_cpu->getPC(), address, pointer, write);
++}
++
++void eMcu::observeInterrupt( const QString& name, bool entering, uint16_t vector )
++{
++    if( m_interruptObserver ) m_interruptObserver(name, entering, vector, m_cpu->getPC());
++}
++
++void eMcu::observeUartTxWrite( const QString& name, uint8_t value )
++{
++    if( m_uartTxWriteObserver ) m_uartTxWriteObserver(name, value, m_cpu->getPC());
++}
++
++void eMcu::observeUartRxEnable( const QString& name, bool enabled, uint8_t control )
++{
++    if( m_uartRxEnableObserver ) m_uartRxEnableObserver(name, enabled, control, m_cpu->getPC());
++}
++
+ eMcu::eMcu( Mcu* comp, QString id )
+     : DataSpace()
+     , eIou( comp, id )
+@@ -109,7 +129,9 @@ void eMcu::stepCpu()
+     if( !m_flashSize || m_cpu->getPC() < m_flashSize )
      {
          if( m_state == mcuRunning ) m_cpu->runStep();
++        const uint32_t pcAfterInstruction = m_cpu->getPC();
          m_interrupts.runInterrupts();
-+        if( m_stepObserver ) m_stepObserver();
++        if( m_stepObserver ) m_stepObserver( pcAfterInstruction );
      }else{
          m_state = mcuError;
          m_component->crash( true );
 diff --git a/src/microsim/e_mcu.h b/src/microsim/e_mcu.h
-index 923100d..566d1e1 100644
+index 923100d..5348ee8 100644
 --- a/src/microsim/e_mcu.h
 +++ b/src/microsim/e_mcu.h
 @@ -6,6 +6,7 @@
@@ -714,20 +1225,43 @@ index 923100d..566d1e1 100644
  #include "e_iou.h"
  #include "mcutimer.h"
  #include "mcuuart.h"
-@@ -60,6 +61,8 @@ class eMcu : public DataSpace, public eIou
+@@ -60,6 +61,26 @@ class eMcu : public DataSpace, public eIou
          inline int sleepMode() { return m_sleepModule->mode(); }
  
          void stepCpu();
++        // Indirect AVR data-space instruction, before GET_RAM/SET_RAM and before
++        // postincrement. Observer never reads data or modifies the MCU.
++        void setIndirectDataObserver( std::function<void(uint32_t,uint16_t,char,bool)> cb ) { m_indirectDataObserver = cb; }
++        void observeIndirectData( uint16_t address, char pointer, bool write );
 +        // Optional managed-runner hook, after each instruction and interrupt.
-+        void setStepObserver( std::function<void()> callback ) { m_stepObserver = callback; }
++        void setStepObserver( std::function<void(uint32_t)> callback ) { m_stepObserver = callback; }
++        // Optional selected-device USART observer; never changes AVR execution.
++        void setUartRxObserver( std::function<void(const QString&,bool,uint8_t,bool,int)> cb ) { m_uartRxObserver = cb; }
++        // Optional interrupt boundary observer for the isolated runner only.
++        void setInterruptObserver( std::function<void(const QString&,bool,uint16_t,uint32_t)> cb ) { m_interruptObserver = cb; }
++        void observeInterrupt( const QString& name, bool entering, uint16_t vector );
++        // Accepted AVR UART data-register writes, before the shift register runs.
++        void setUartTxWriteObserver( std::function<void(const QString&,uint8_t,uint32_t)> cb ) { m_uartTxWriteObserver = cb; }
++        void observeUartTxWrite( const QString& name, uint8_t value );
++        // Receiver enable transitions observed on this selected AVR, not UART payload.
++        void setUartRxEnableObserver( std::function<void(const QString&,bool,uint8_t,uint32_t)> cb ) { m_uartRxEnableObserver = cb; }
++        void observeUartRxEnable( const QString& name, bool enabled, uint8_t control );
++        void observeUartRx( const QString& name, bool decoded, uint8_t byte, bool overrun, int pending ) {
++            if( m_uartRxObserver ) m_uartRxObserver(name, decoded, byte, overrun, pending);
++        }
  
          void setDebugger( BaseDebugger* deb );
          void setDebugging( bool d );
-@@ -158,6 +161,7 @@ class eMcu : public DataSpace, public eIou
+@@ -158,6 +179,12 @@ class eMcu : public DataSpace, public eIou
          // Debugger:
          BaseDebugger* m_debugger;
          bool          m_debugging;
-+        std::function<void()> m_stepObserver;
++        std::function<void(uint32_t,uint16_t,char,bool)> m_indirectDataObserver;
++        std::function<void(uint32_t)> m_stepObserver;
++        std::function<void(const QString&,bool,uint8_t,bool,int)> m_uartRxObserver;
++        std::function<void(const QString&,bool,uint16_t,uint32_t)> m_interruptObserver;
++        std::function<void(const QString&,uint8_t,uint32_t)> m_uartTxWriteObserver;
++        std::function<void(const QString&,bool,uint8_t,uint32_t)> m_uartRxEnableObserver;
  };
  
  #endif
@@ -744,3 +1278,182 @@ index 1e79369..45ae822 100644
  
          void reset() { m_eMcu.hardReset( true ); }
          void crash( bool c) { m_crashed = c; update(); }
+diff --git a/src/microsim/mcuinterrupts.cpp b/src/microsim/mcuinterrupts.cpp
+index af5b175..9707584 100644
+--- a/src/microsim/mcuinterrupts.cpp
++++ b/src/microsim/mcuinterrupts.cpp
+@@ -118,10 +118,12 @@ void Interrupt::execute()
+ {
+     m_interrupts->writeGlobalFlag( 0 ); // Disable Global Interrupts
+     if( m_vector ) m_mcu->cpu()->INTERRUPT( m_vector );
++    m_mcu->observeInterrupt( m_name, true, m_vector );
+ }
+ 
+ void Interrupt::exitInt() // Exit from this interrupt
+ {
++    m_mcu->observeInterrupt( m_name, false, m_vector );
+     if( m_autoClear ) clearFlag();
+     if( !m_exitCallBacks.isEmpty() ) { for( McuModule* mod : m_exitCallBacks ) mod->callBack(); }
+ }
+@@ -241,6 +243,14 @@ void Interrupts::addToPending( Interrupt* newInt )
+ 
+ }
+ 
++bool Interrupts::isPending( const QString& name ) const
++{
++    Interrupt* target = m_intList.value(name, nullptr);
++    for( Interrupt* current = m_pending; current; current = current->m_nextInt )
++        if( current == target && target ) return true;
++    return false;
++}
++
+ void Interrupts::remFromPending( Interrupt* remInt )
+ {
+     Interrupt* preInt = NULL;
+diff --git a/src/microsim/mcuinterrupts.h b/src/microsim/mcuinterrupts.h
+index 5dd675d..5897346 100644
+--- a/src/microsim/mcuinterrupts.h
++++ b/src/microsim/mcuinterrupts.h
+@@ -99,6 +99,7 @@ class Interrupts
+ 
+         void addToPending( Interrupt* newInt );
+         void remFromPending( Interrupt* remInt );
++        bool isPending( const QString& name ) const;
+ 
+     protected:
+         eMcu* m_mcu;
+diff --git a/src/microsim/modules/usart/usartrx.cpp b/src/microsim/modules/usart/usartrx.cpp
+index 53e874c..c2960f9 100644
+--- a/src/microsim/modules/usart/usartrx.cpp
++++ b/src/microsim/modules/usart/usartrx.cpp
+@@ -4,6 +4,7 @@
+  ***( see copyright.txt file at root folder )*******************************/
+ 
+ #include "usartrx.h"
++#include "e_mcu.h"
+ #include "mcuinterrupts.h"
+ #include "iopin.h"
+ #include "simulator.h"
+@@ -93,11 +94,11 @@ void UartRx::byteReceived( uint16_t frame )
+ {
+     if( mDATABITS == 9 && m_ignoreData && (frame & 1<<8) == 0 ) return; // Multi-proccesor data frame
+ 
+-    if( m_fifoP == m_fifoSize )                         // Overrun error
+-    {
+-        m_fifoP--;                                      // Overwite FIFO
+-        frame |= dataOverrun;
+-    }
++    // The backing array has exactly two slots. Preserve unread data when
++    // both slots are occupied; the arriving frame is dropped and DOR is
++    // reported with the newest retained frame. Never write m_fifo[2].
++    const bool overrun = m_fifoP >= m_fifoSize - 1;
++    if( overrun ) m_fifo[m_fifoP] |= dataOverrun;
+     if( (frame & 1<<(mDATABITS+mPARITY)) == 0 )         // Check Stop bit
+         frame |= frameError;                            // Frame Error: wrong stop bit
+ 
+@@ -107,11 +108,13 @@ void UartRx::byteReceived( uint16_t frame )
+         bool parityBit = frame & 1<<mDATABITS;
+         if( parity != parityBit ) frame |= parityError; // Parity error
+     }
+-    m_fifoP++;
+-    m_fifo[m_fifoP] = frame;
+-    if( m_fifoP == 0 ) setRxFlags();                    // First byte received
+-
++    if( !overrun ) {
++        m_fifo[++m_fifoP] = frame;
++        if( m_fifoP == 0 ) setRxFlags();                // First byte received
++    }
+     m_usart->byteReceived( frame & mDATAMASK );
++    if( m_mcu ) m_mcu->observeUartRx( m_name, true, frame & mDATAMASK,
++                                     overrun, m_fifoP+1 );
+ }
+ 
+ uint8_t UartRx::getData()
+@@ -122,13 +125,16 @@ uint8_t UartRx::getData()
+     uint8_t  data = frame & mDATAMASK;
+ 
+     m_fifoP--;
+-    if( m_fifoSize > 1 && m_fifoP == 0 )             // Advance fifo
+-    {
++    if( m_fifoP >= 0 ) {                              // Another byte is ready
+         m_fifo[0] = m_fifo[1];
++        // An already-raised interrupt cannot be requeued by raise(). Clear
++        // the consumed byte's request before raising for the next byte.
++        if( m_interrupt ) m_interrupt->clearFlag();
+         setRxFlags();
+     }
+     else if( m_interrupt ) m_interrupt->clearFlag(); // Fifo empty
+ 
++    if( m_mcu ) m_mcu->observeUartRx( m_name, false, data, false, m_fifoP+1 );
+     return data;
+ }
+ 
+diff --git a/src/microsim/modules/usart/usartrx.h b/src/microsim/modules/usart/usartrx.h
+index 9d6c832..b4146c6 100644
+--- a/src/microsim/modules/usart/usartrx.h
++++ b/src/microsim/modules/usart/usartrx.h
+@@ -22,7 +22,7 @@ class UartRx : public UartTR
+         virtual uint8_t getData() override;
+ 
+         void ignoreData( bool i ) {m_ignoreData = i; }
+-        void setFifoSize( uint8_t s ) { m_fifoSize = s; }
++        void setFifoSize( uint8_t s ) { m_fifoSize = s < 1 ? 1 : (s > 2 ? 2 : s); }
+ 
+     protected:
+         void setRxFlags();
+diff --git a/src/simulator/simulator.cpp b/src/simulator/simulator.cpp
+index b0c6bf8..20a1f77 100644
+--- a/src/simulator/simulator.cpp
++++ b/src/simulator/simulator.cpp
+@@ -272,7 +272,7 @@ void Simulator::createNodes()
+     /// qDebug() <<"  Created      "<< i << "\teNodes"<<pinList.size()<<"Pins";
+ }
+ 
+-void Simulator::startSim( bool paused )
++void Simulator::startSim( bool paused, bool controlled )
+ {
+     resetSim();
+     setPsPerSec( m_psPerSec );
+@@ -331,7 +331,7 @@ void Simulator::startSim( bool paused )
+     m_loopTime = m_refTime;
+     m_timerTime = m_loopTime;
+     m_realFPS = m_fps;
+-    m_timerId = this->startTimer( m_timerTick_ms, Qt::PreciseTimer ); // Init Timer
++    if( !controlled ) m_timerId = this->startTimer( m_timerTick_ms, Qt::PreciseTimer ); // Init Timer
+ }
+ 
+ void Simulator::stopSim()
+@@ -492,3 +492,18 @@ void Simulator::remFromSocketList( Socket* el )
+ { m_socketList.removeOne(el); }
+ 
+ #include "moc_simulator.cpp"
++
++// Never run the solver concurrently with an injected stimulus or VCD observer.
++bool Simulator::advanceControlled( uint64_t targetPs )
++{
++    if( m_timerId || m_state != SIM_RUNNING || m_error || m_warning > 0
++        || targetPs < m_circTime ) return false;
++    while( m_circTime < targetPs && m_state == SIM_RUNNING && !m_error && m_warning <= 0 )
++    {
++        // Bounded chunks prevent pathological solver calls on long quiet intervals.
++        m_psPF = qMin( targetPs-m_circTime, uint64_t(1000000000) );
++        runCircuit();
++    }
++    return m_state == SIM_RUNNING && !m_error && m_warning <= 0
++        && m_circTime == targetPs;
++}
+diff --git a/src/simulator/simulator.h b/src/simulator/simulator.h
+index c380e1a..cdbb89b 100644
+--- a/src/simulator/simulator.h
++++ b/src/simulator/simulator.h
+@@ -43,7 +43,9 @@ class Simulator : public QObject
+          void addEvent( uint64_t time, eElement* el );
+          void cancelEvents( eElement* el );
+ 
+-        void startSim( bool paused=false );
++        void startSim( bool paused=false, bool controlled=false );
++        // Synchronous, exact simulated-time advance for the external test runner.
++        bool advanceControlled( uint64_t targetPs );
+         void pauseSim();
+         void resumeSim();
+         void stopSim();

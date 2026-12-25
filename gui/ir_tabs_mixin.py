@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.analysis.ir_cpp_emitter import CppEmitResult, emit_cpp
+from core.analysis.ir_behavioral_cpp import emit_behavioral_cpp
 from core.analysis.ir_exact_emitter import emit_exact_cpp
 from core.analysis.ir_listing import render_asm_skeleton, render_ir_listing
 from core.analysis.ir_program import IRProgram, build_ir_program
@@ -40,11 +41,19 @@ class IrTabsMixin:
         header.setSpacing(4)
         status = QLabel()
         status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        for button in buttons:
+        for button in buttons[:3]:
             button.setStyleSheet("padding: 1px 6px; font-size: 11px;")
             header.addWidget(button)
         header.addWidget(status, 1)
         layout.addLayout(header)
+        if len(buttons) > 3:
+            extra = QHBoxLayout()
+            extra.setContentsMargins(4, 0, 6, 0)
+            for button in buttons[3:]:
+                button.setStyleSheet("padding: 1px 6px; font-size: 11px;")
+                extra.addWidget(button)
+            extra.addStretch(1)
+            layout.addLayout(extra)
         editor = CodeEditor(theme_name=theme_name, comment_prefix=";")
         editor.setReadOnly(True)
         editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
@@ -65,13 +74,16 @@ class IrTabsMixin:
         self.btn_cpp_from_ir.clicked.connect(lambda _=False: self.action_generate_cpp_from_ir())
         self.btn_cpp_exact = QPushButton(tr("btn_cpp_exact"))
         self.btn_cpp_exact.clicked.connect(lambda _=False: self.action_generate_cpp_exact())
+        self.btn_cpp_io = QPushButton(tr("btn_cpp_io"))
+        self.btn_cpp_io.clicked.connect(lambda _=False: self.action_generate_cpp_io())
         self._set_cpp_button_tips()
 
         asm_page, self.asm_skeleton_editor, self.asm_skeleton_find_bar, self.asm_skeleton_highlighter, \
             self.lbl_asm_skeleton = self._make_skeleton_page(theme_name, [self.btn_build_asm_skeleton])
         ir_page, self.ir_skeleton_editor, self.ir_skeleton_find_bar, self.ir_skeleton_highlighter, \
             self.lbl_ir_skeleton = self._make_skeleton_page(
-                theme_name, [self.btn_build_ir_skeleton, self.btn_cpp_from_ir, self.btn_cpp_exact])
+                theme_name, [self.btn_build_ir_skeleton, self.btn_cpp_from_ir, self.btn_cpp_exact,
+                             self.btn_cpp_io])
         self._skeleton_source: tuple | None = None
         self._skeleton_status_timer = QTimer(self)
         self._skeleton_status_timer.setSingleShot(True)
@@ -86,13 +98,14 @@ class IrTabsMixin:
         self.right_tabs.addTab(ir_page, tr("tab_ir_skeleton"))
         self.right_tabs.addTab(cpp_page, tr("tab_cpp"))
         self.right_tabs.setCurrentIndex(CPP_TAB)
-        self._pipeline_actions.extend([self.btn_cpp_from_ir, self.btn_cpp_exact])
+        self._pipeline_actions.extend([self.btn_cpp_from_ir, self.btn_cpp_exact, self.btn_cpp_io])
         self._clear_skeletons()
         return self.right_tabs
 
     def _set_cpp_button_tips(self) -> None:
         self.btn_cpp_from_ir.setToolTip(tr("tip_cpp_from_ir"))
         self.btn_cpp_exact.setToolTip(tr("tip_cpp_exact"))
+        self.btn_cpp_io.setToolTip(tr("tip_cpp_io"))
 
     def _show_cpp_tab(self) -> None:
         self.right_tabs.setCurrentIndex(CPP_TAB)
@@ -105,6 +118,7 @@ class IrTabsMixin:
         self.btn_build_ir_skeleton.setText(tr("btn_build_skeletons"))
         self.btn_cpp_from_ir.setText(tr("btn_cpp_from_ir"))
         self.btn_cpp_exact.setText(tr("btn_cpp_exact"))
+        self.btn_cpp_io.setText(tr("btn_cpp_io"))
         self._set_cpp_button_tips()
         self._update_skeleton_status()
 
@@ -202,6 +216,21 @@ class IrTabsMixin:
             )
             return
         self._insert_ir_cpp(result.code, tr("status_cpp_from_ir"))
+
+    def action_generate_cpp_io(self) -> None:
+        """Show an I/O-oriented, still unverified view of the ordinary IR C++."""
+        built = self._build_ir()
+        if built is None:
+            return
+        program, emitted = built
+        result = emit_behavioral_cpp(program, emitted)
+        if not result.ok:
+            self.right_tabs.setCurrentIndex(IR_SKELETON_TAB)
+            QMessageBox.warning(self, tr("btn_cpp_io"),
+                                f"I/O C++ не сгенерирован.\n\n{_bullet_list(list(result.problems))}\n\n"
+                                "Отсутствие преобразования не является I/O-проверкой.")
+            return
+        self._insert_ir_cpp(result.code, tr("status_cpp_io"))
 
     def action_generate_cpp_exact(self) -> None:
         """Точный вариант: генерация здесь, проверка сборкой — в фоне."""

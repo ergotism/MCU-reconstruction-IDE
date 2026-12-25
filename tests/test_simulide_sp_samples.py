@@ -44,3 +44,37 @@ def test_out_of_bounds_sp_is_a_diagnostic_finding_not_a_transport_error():
 def test_missing_sp_samples_rejected():
     with pytest.raises(SimulIDEError, match='стек'):
         validate_physical_sp({}, .5)
+
+
+def test_bounded_real_sp_change_window_is_observation_not_call_stack():
+    change = {'before': 0x1801, 'after': 0x1800, 'pc_word_before': 0x320e,
+              'opcode_word_before': 0x940e,
+              'pc_word_after_instruction': 0x320f, 'pc_word_after': 0x3210,
+              'time_ps': 49_000_000_000}
+    exit_change = {**change, 'before': 0x200, 'after': 0x1ff,
+                   'time_ps': 62_000_000_000}
+    observed = {**VALID, 'min': 0x1ff, 'last': 0x1ff,
+                'outside_sram_count': 1, 'first_outside_sp': 0x1ff,
+                'first_outside_pc_word': 0x3210,
+                'first_outside_time_ps': 62_000_000_000,
+                'first_outside_sp_changes': [change, exit_change],
+                'checkpoints': [{'sp': 0x1800, 'pc_word': 0x3210,
+                                 'time_ps': 50_000_000_000,
+                                 'top_word_candidate': None,
+                                 'recent_sp_changes': [change]}]}
+    assert validate_physical_sp({'physical_sp_samples': observed}, .5) == observed
+    for broken in (
+        [*observed['first_outside_sp_changes'], {**exit_change, 'after': 0x1fe}],
+        [*observed['first_outside_sp_changes'], {**exit_change, 'time_ps': 70_000_000_000}],
+        [change] * 33,
+        [{**change, 'pc_word_before': True}, exit_change],
+        [{**change, 'pc_word_after_instruction': 131072}, exit_change],
+        [{**change, 'opcode_word_before': -1}, exit_change],
+    ):
+        with pytest.raises(SimulIDEError, match='SP'):
+            validate_physical_sp({'physical_sp_samples': {
+                **observed, 'first_outside_sp_changes': broken}}, .5)
+    with pytest.raises(SimulIDEError, match='SP'):
+        validate_physical_sp({'physical_sp_samples': {
+            **observed, 'checkpoints': [{**observed['checkpoints'][0],
+                                        'recent_sp_changes': [{**change, 'before': True}]}]}}, .5)

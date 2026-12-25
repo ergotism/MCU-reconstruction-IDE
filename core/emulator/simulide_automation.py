@@ -16,8 +16,10 @@ from pathlib import Path
 from typing import Any
 
 from core.emulator.simulide_controller import SimulIDEError, prepare_circuit
+from core.emulator.simulide_indirect_trace import validate_indirect_data_trace
 from core.emulator.simulide_inspector import inspect_circuit
 from core.emulator.simulide_vcd import compare_vcd
+from core.hex_utils import load_firmware_image
 
 PROTOCOL = "mcu-ide-simulide-runner-v1"
 
@@ -63,6 +65,412 @@ def decode_uart_times(reply: dict, byte_count: int, duration_s: float,
     return times
 
 
+def validate_pc_time_windows(reply: dict, requested: list[dict], flash_words: int) -> dict:
+    """Attest complete counters and bounded sparse PCs, not execution causality."""
+    value = reply.get('bounded_pc_time_windows')
+    if (not isinstance(value, dict) or value.get('requested') != requested or
+            not isinstance(value.get('windows'), list) or len(value['windows']) != len(requested) or
+            type(flash_words) is not int or not 0 < flash_words <= 262144):
+        raise SimulIDEError('Runner не подтвердил окна наблюдения PC.')
+    for index, entry in enumerate(value['windows']):
+        if (not isinstance(entry, dict) or entry.get('index') != index or
+                not isinstance(entry.get('top_pcs'), list) or len(entry['top_pcs']) > 128):
+            raise SimulIDEError('Runner вернул неполное окно PC.')
+        total, other, distinct = (entry.get(k) for k in ('total_steps', 'other_steps', 'distinct_pcs'))
+        if any(type(v) not in (int, float) or not math.isfinite(v) or int(v) != v or not 0 <= v < 2**53
+               for v in (total, other, distinct)):
+            raise SimulIDEError('Неверные счётчики окна PC.')
+        if distinct < len(entry['top_pcs']) or (distinct > 128) != (other > 0):
+            raise SimulIDEError('Усечённая гистограмма PC противоречива.')
+        seen = set()
+        counts = []
+        for pc in entry['top_pcs']:
+            if not isinstance(pc, dict) or set(pc) != {'pc_word', 'steps'}:
+                raise SimulIDEError('Неверная запись PC.')
+            word, count = pc['pc_word'], pc['steps']
+            if (type(word) is not int or not 0 <= word < flash_words or word in seen or
+                    type(count) not in (int, float) or not math.isfinite(count) or
+                    int(count) != count or not 0 < count < 2**53):
+                raise SimulIDEError('Неверные адрес или счётчик PC.')
+            seen.add(word)
+            counts.append(int(count))
+        if (int(total) != sum(counts) + int(other) or
+                (distinct <= 128 and distinct != len(counts)) or
+                (distinct > 128 and len(counts) != 128) or
+                any(a < b for a, b in zip(counts, counts[1:]))):
+            raise SimulIDEError('Сумма или порядок PC-шагов неверны.')
+    return value
+
+
+def validate_flash_pc_watch(reply: dict, addresses: list[int], duration_s: float,
+                            serial_inputs: list[dict]) -> dict:
+    """Attest bounded per-HEX PC samples, not dynamic function-call identity."""
+    watch = reply.get('selected_flash_pc_watch')
+    if not isinstance(watch, dict) or watch.get('addresses') != addresses or not isinstance(watch.get('windows'), list):
+        raise SimulIDEError('Runner не подтвердил адреса наблюдения Flash PC.')
+    if len(watch['windows']) != len(addresses):
+        raise SimulIDEError('Runner вернул неполный список Flash PC.')
+    bounds = [0, *(item['time_s'] for item in serial_inputs), duration_s]
+    for address, item in zip(addresses, watch['windows']):
+        if not isinstance(item, dict) or item.get('byte_address') != address or not isinstance(item.get('windows'), list):
+            raise SimulIDEError('Runner вернул неверный адрес Flash PC.')
+        if len(item['windows']) != len(bounds) - 1:
+            raise SimulIDEError('Runner вернул неверное число окон Flash PC.')
+        for index, window in enumerate(item['windows']):
+            if not isinstance(window, dict) or window.get('window') != index:
+                raise SimulIDEError('Runner вернул неверное окно Flash PC.')
+            steps, first = window.get('steps'), window.get('first_time_ps')
+            if (type(steps) not in (int, float) or not math.isfinite(steps) or
+                    int(steps) != steps or not 0 <= steps < 2**53):
+                raise SimulIDEError('Runner вернул неверный счётчик Flash PC.')
+            if steps == 0 and first is not None:
+                raise SimulIDEError('Runner вернул время без посещения Flash PC.')
+            if steps and (type(first) not in (int, float) or not math.isfinite(first) or
+                          int(first) != first or not
+                          max(0, math.ceil(bounds[index] * 1e12) - 1) <= first <=
+                          math.ceil(bounds[index + 1] * 1e12)):
+                raise SimulIDEError('Runner вернул время Flash PC вне окна.')
+    return watch
+
+
+def summarize_uart_rx_delivery(trace: dict, inputs: list[dict]) -> dict:
+    """Ordered UART0 decoder bytes for one run, not a software-buffer or causality proof.
+
+    A truncated multi-USART trace cannot certify all expected bytes even when
+    its aggregate counter matches. This is deliberately not a transcript PASS.
+    """
+    expected = b"".join(item["text"].encode("ascii") for item in inputs)
+    events = trace["events"]
+    decoded = bytes(item["byte"] for item in events
+                    if item["event"] == "decoded" and item["module"].endswith("USART0Rx"))
+    return {"expected_hex": expected.hex(), "decoded_hex": decoded.hex(),
+            "expected_count": len(expected), "decoded_observed_count": len(decoded),
+            "complete": None if trace["truncated"] else decoded == expected,
+            "scope": "Selected USART0 ordered decoder bytes; no per-input causality, ISR, software ring-buffer or parser proof"}
+
+
+def validate_uart_rx_trace(reply: dict, duration_s: float) -> dict:
+    """Validate bounded receiver/FIFO observations, not a software-buffer proof."""
+    trace = reply.get("uart_rx_trace")
+    if not isinstance(trace, dict) or not isinstance(trace.get("events"), list):
+        raise SimulIDEError("Runner не подтвердил события UART RX выбранного MCU.")
+    events = trace["events"]
+    if len(events) > 512 or type(trace.get("truncated")) is not bool:
+        raise SimulIDEError("Неверный размер истории UART RX.")
+    for key in ("decoded_count", "read_count", "overrun_count"):
+        value = trace.get(key)
+        if type(value) not in (int, float) or not math.isfinite(value) or int(value) != value or not 0 <= value < 1e9:
+            raise SimulIDEError(f"Неверный счётчик UART RX: {key}.")
+    decoded, read, overrun = (int(trace[key]) for key in ("decoded_count", "read_count", "overrun_count"))
+    total = decoded + read
+    if (overrun > decoded or
+            (trace["truncated"] and (len(events) != 512 or total <= 512)) or
+            (not trace["truncated"] and total != len(events))):
+        raise SimulIDEError("Счётчики UART RX противоречат истории.")
+    previous_time = -1
+    observed_decoded = observed_read = observed_overrun = 0
+    for event in events:
+        if not isinstance(event, dict) or set(event) != {"module", "event", "byte", "overrun", "pending", "time_ps"}:
+            raise SimulIDEError("Неверное событие UART RX.")
+        when = event["time_ps"]
+        if (not isinstance(event["module"], str) or not 0 < len(event["module"]) <= 128 or
+                event["event"] not in ("decoded", "read") or
+                type(event["byte"]) is not int or not 0 <= event["byte"] <= 255 or
+                type(event["pending"]) is not int or not 0 <= event["pending"] <= 256 or
+                type(event["overrun"]) is not bool or
+                (event["overrun"] and event["event"] != "decoded") or
+                type(when) not in (int, float) or not math.isfinite(when) or int(when) != when or
+                not previous_time <= when <= math.ceil(duration_s * 1e12)):
+            raise SimulIDEError("Неверные байт, очередь или время UART RX.")
+        previous_time = when
+        observed_decoded += event["event"] == "decoded"
+        observed_read += event["event"] == "read"
+        observed_overrun += event["overrun"]
+    if (observed_decoded > decoded or observed_read > read or observed_overrun > overrun or
+            (not trace["truncated"] and (observed_decoded, observed_read, observed_overrun) !=
+             (decoded, read, overrun))):
+        raise SimulIDEError("Счётчики UART RX не подтверждены событиями.")
+    return trace
+
+
+def validate_uart_rx_enable_trace(reply: dict, duration_s: float, flash_words: int) -> dict:
+    """Validate RXEN changes of selected MCU, not the terminal's transmitted bytes."""
+    trace = reply.get("uart_rx_enable_trace")
+    if (type(flash_words) is not int or not 0 < flash_words <= 1_048_576 or
+            not isinstance(trace, dict) or not isinstance(trace.get("events"), list)):
+        raise SimulIDEError("Runner не подтвердил переходы RXEN выбранного AVR.")
+    events = trace["events"]
+    count = trace.get("count")
+    if (type(count) not in (int, float) or not math.isfinite(count) or int(count) != count or
+            not 0 <= count < 1e9 or len(events) > 64 or len(events) > count or
+            type(trace.get("truncated")) is not bool or
+            trace["truncated"] != (count > 64) or len(events) != min(64, count)):
+        raise SimulIDEError("Неверная история RXEN выбранного AVR.")
+    steps = trace.get("steps_before_first_usart0_enable")
+    ranked = trace.get("pre_rxen_ranked_pcs")
+    bins = trace.get("pre_rxen_flash_bins")
+    if (steps is not None and (type(steps) not in (int, float) or
+            not math.isfinite(steps) or int(steps) != steps or not 0 <= steps < 1e12)):
+        raise SimulIDEError("Неверное число инструкций до RXEN0.")
+    if not isinstance(ranked, list) or not isinstance(bins, list) or len(ranked) > 4096 or len(bins) > 16:
+        raise SimulIDEError("Неверный профиль до RXEN0.")
+    if steps is None and (ranked or bins):
+        raise SimulIDEError("Профиль RXEN0 без перехода приёмника.")
+    for series, address_key, cap in ((ranked, "pc_word", 4096), (bins, "word_begin", 16)):
+        total = 0
+        previous_rank = None
+        seen = set()
+        for point in series:
+            if not isinstance(point, dict) or set(point) != {address_key, "steps"}:
+                raise SimulIDEError("Неверный адрес профиля RXEN0.")
+            address, frequency = point[address_key], point["steps"]
+            if (type(address) is not int or not 0 <= address < flash_words or
+                    (address_key == "word_begin" and address % 256) or address in seen or
+                    type(frequency) not in (int, float) or not math.isfinite(frequency) or
+                    int(frequency) != frequency or not 0 < frequency <= steps or
+                    (previous_rank is not None and (-frequency, address) < previous_rank)):
+                raise SimulIDEError("Неверная частота или Flash-адрес до RXEN0.")
+            total += frequency
+            previous_rank = (-frequency, address)
+            seen.add(address)
+        if (steps is not None and (total > steps or
+                (steps > 0 and not series) or
+                (len(series) < cap and total != steps))):
+            raise SimulIDEError("Профиль RXEN0 не покрывает заявленные шаги.")
+    previous_time = -1
+    for event in events:
+        if not isinstance(event, dict) or set(event) != {
+                "module", "enabled", "control", "pc_word", "time_ps"}:
+            raise SimulIDEError("Неверная запись перехода RXEN.")
+        when = event["time_ps"]
+        if (not isinstance(event["module"], str) or not 0 < len(event["module"]) <= 128 or
+                type(event["enabled"]) is not bool or
+                type(event["control"]) is not int or not 0 <= event["control"] <= 255 or
+                event["enabled"] != bool(event["control"] & 0x10) or
+                type(event["pc_word"]) is not int or not 0 <= event["pc_word"] < flash_words or
+                type(when) not in (int, float) or not math.isfinite(when) or int(when) != when or
+                not 0 <= when <= math.ceil(duration_s * 1e12) or when < previous_time):
+            raise SimulIDEError("Неверные данные, PC или время изменения RXEN.")
+        previous_time = when
+    first_usart0 = next((event for event in events
+                         if event["module"].endswith("USART0") and event["enabled"]), None)
+    if (steps is None and first_usart0 is not None or
+            steps is not None and first_usart0 is None and not trace["truncated"]):
+        raise SimulIDEError("Переход RXEN0 и стартовый профиль противоречат друг другу.")
+    return trace
+
+
+def validate_uart_tx_write_trace(reply: dict, duration_s: float, flash_words: int) -> dict:
+    """Check accepted USART data-register writes, not decoded terminal output."""
+    trace = reply.get("uart_tx_write_trace")
+    if (type(flash_words) is not int or not 0 < flash_words <= 1_048_576 or
+            not isinstance(trace, dict) or not isinstance(trace.get("events"), list)):
+        raise SimulIDEError("Runner не подтвердил записи в регистр UART TX.")
+    events = trace["events"]
+    count = trace.get("count")
+    if (type(count) not in (int, float) or not math.isfinite(count) or int(count) != count or
+            not 0 <= count < 1e9 or len(events) > 256 or len(events) > count or
+            type(trace.get("truncated")) is not bool or
+            trace["truncated"] != (count > 256) or len(events) != min(256, count)):
+        raise SimulIDEError("Неверный размер истории UART TX.")
+    startup_steps = trace.get("steps_before_first_write")
+    hot = trace.get("pre_tx_pc_hotspots")
+    if (type(startup_steps) not in (int, float) or not math.isfinite(startup_steps) or
+            int(startup_steps) != startup_steps or not 0 <= startup_steps < 1e12 or
+            not isinstance(hot, list) or len(hot) > 16 or
+            (events and (not isinstance(events[0], dict) or
+                         events[0].get("cpu_steps_before_write") != startup_steps))):
+        raise SimulIDEError("Неверный профиль PC до первой записи UART TX.")
+    seen_pcs = set()
+    last_rank = None
+    ranked_sum = 0
+    for item in hot:
+        if not isinstance(item, dict) or set(item) != {"pc_word", "opcode_word", "steps"}:
+            raise SimulIDEError("Неверная точка профиля UART TX.")
+        pc, opcode, steps = (item[k] for k in ("pc_word", "opcode_word", "steps"))
+        if (type(pc) is not int or not 0 <= pc < flash_words or pc in seen_pcs or
+                type(opcode) is not int or not 0 <= opcode <= 65535 or
+                type(steps) not in (int, float) or not math.isfinite(steps) or
+                int(steps) != steps or not 0 < steps <= startup_steps or
+                (last_rank is not None and (-steps, pc) < last_rank)):
+            raise SimulIDEError("Неверные PC или частота до первого UART TX.")
+        ranked_sum += steps
+        seen_pcs.add(pc)
+        last_rank = (-steps, pc)
+    if ranked_sum > startup_steps or (startup_steps and not hot):
+        raise SimulIDEError("Профиль UART TX противоречит числу шагов.")
+    bins = trace.get("pre_tx_flash_bins")
+    if not isinstance(bins, list) or len(bins) > 16 or (startup_steps and not bins):
+        raise SimulIDEError("Отсутствует профиль Flash-диапазонов до UART TX.")
+    bin_sum = 0
+    seen_bins = set()
+    previous_rank = None
+    for item in bins:
+        if not isinstance(item, dict) or set(item) != {"word_begin", "steps"}:
+            raise SimulIDEError("Неверный Flash-диапазон до UART TX.")
+        begin, steps = item["word_begin"], item["steps"]
+        if (type(begin) is not int or not 0 <= begin < flash_words or begin % 256 or
+                begin in seen_bins or type(steps) not in (int, float) or
+                not math.isfinite(steps) or int(steps) != steps or
+                not 0 < steps <= startup_steps or
+                (previous_rank is not None and (-steps, begin) < previous_rank)):
+            raise SimulIDEError("Неверный адрес или частота Flash-диапазона.")
+        bin_sum += steps
+        seen_bins.add(begin)
+        previous_rank = (-steps, begin)
+    if bin_sum > startup_steps:
+        raise SimulIDEError("Профиль Flash-диапазонов противоречит числу шагов.")
+    ranked = trace.get("pre_tx_ranked_pcs")
+    if not isinstance(ranked, list) or len(ranked) > 4096 or (startup_steps and not ranked):
+        raise SimulIDEError("Отсутствует ограниченный профиль PC до UART TX.")
+    ranked_coverage = 0
+    seen_ranked = set()
+    previous_rank = None
+    for item in ranked:
+        if not isinstance(item, dict) or set(item) != {"pc_word", "steps"}:
+            raise SimulIDEError("Неверная частота PC до UART TX.")
+        pc, steps = item["pc_word"], item["steps"]
+        if (type(pc) is not int or not 0 <= pc < flash_words or pc in seen_ranked or
+                type(steps) not in (int, float) or not math.isfinite(steps) or
+                int(steps) != steps or not 0 < steps <= startup_steps or
+                (previous_rank is not None and (-steps, pc) < previous_rank)):
+            raise SimulIDEError("Неверная ограниченная история PC до UART TX.")
+        ranked_coverage += steps
+        seen_ranked.add(pc)
+        previous_rank = (-steps, pc)
+    if (ranked_coverage > startup_steps or
+            [(x["pc_word"], x["steps"]) for x in hot] !=
+            [(x["pc_word"], x["steps"]) for x in ranked[:len(hot)]]):
+        raise SimulIDEError("Профили горячих PC и отсортированной истории расходятся.")
+    previous_time = -1
+    previous_steps = 0
+    for event in events:
+        if not isinstance(event, dict) or set(event) != {
+                "module", "byte", "pc_word", "opcode_word", "cpu_steps_before_write", "time_ps"}:
+            raise SimulIDEError("Неверная запись UART TX.")
+        when = event["time_ps"]
+        if (not isinstance(event["module"], str) or not 0 < len(event["module"]) <= 128 or
+                type(event["byte"]) is not int or not 0 <= event["byte"] <= 255 or
+                type(event["pc_word"]) is not int or not 0 <= event["pc_word"] < flash_words or
+                type(event["opcode_word"]) is not int or not 0 <= event["opcode_word"] <= 65535 or
+                type(event["cpu_steps_before_write"]) not in (int, float) or
+                not math.isfinite(event["cpu_steps_before_write"]) or
+                int(event["cpu_steps_before_write"]) != event["cpu_steps_before_write"] or
+                not previous_steps <= event["cpu_steps_before_write"] < 1e12 or
+                type(when) not in (int, float) or not math.isfinite(when) or int(when) != when or
+                not 0 <= when <= math.ceil(duration_s * 1e12) or when < previous_time):
+            raise SimulIDEError("Неверные данные, PC или время записи UART TX.")
+        previous_time = when
+        previous_steps = event["cpu_steps_before_write"]
+    return trace
+
+
+def validate_uart_irq_trace(reply: dict, duration_s: float, flash_words: int) -> dict:
+    """Validate RX interrupt dispatch/RETI observations; not ISR buffer writes."""
+    if type(flash_words) is not int or not 0 < flash_words <= 1_048_576:
+        raise SimulIDEError("Неверный размер Flash для проверки векторов UART RX.")
+    trace = reply.get("uart_rx_irq_trace")
+    if not isinstance(trace, dict) or not isinstance(trace.get("events"), list):
+        raise SimulIDEError("Runner не подтвердил прерывания UART RX выбранного MCU.")
+    events = trace["events"]
+    if len(events) > 128 or type(trace.get("truncated")) is not bool:
+        raise SimulIDEError("Неверная история прерываний UART RX.")
+    for key in ("entry_count", "exit_count"):
+        value = trace.get(key)
+        if type(value) not in (int, float) or not math.isfinite(value) or int(value) != value or not 0 <= value < 1e9:
+            raise SimulIDEError("Неверный счётчик прерываний UART RX.")
+    entries, exits = int(trace["entry_count"]), int(trace["exit_count"])
+    if (exits > entries or (trace["truncated"] and (len(events) != 128 or entries + exits <= 128)) or
+            (not trace["truncated"] and entries + exits != len(events))):
+        raise SimulIDEError("Счётчики и история прерываний UART RX противоречат друг другу.")
+    final = trace.get("final_state")
+    if not isinstance(final, dict) or set(final) != {
+            "pc_word", "sreg", "ucsr0a", "ucsr0b", "irq_controller_enabled", "rx_irq_pending"}:
+        raise SimulIDEError("Отсутствует финальное состояние RX-прерываний.")
+    if (type(final["pc_word"]) is not int or not 0 <= final["pc_word"] < flash_words or
+            any(type(final[key]) is not int or not 0 <= final[key] <= 255
+                for key in ("sreg", "ucsr0a", "ucsr0b")) or
+            type(final["irq_controller_enabled"]) is not bool or
+            type(final["rx_irq_pending"]) is not bool):
+        raise SimulIDEError("Неверные регистры финального состояния RX-прерываний.")
+    transitions = trace.get("global_irq_transitions")
+    count = trace.get("global_irq_transition_count")
+    if (not isinstance(transitions, list) or len(transitions) > 64 or
+            type(count) not in (int, float) or not math.isfinite(count) or
+            int(count) != count or not len(transitions) <= count < 1e9 or
+            (count <= 64 and len(transitions) != count)):
+        raise SimulIDEError("Неверная история глобального флага прерываний.")
+    previous_transition_time = -1
+    for event in transitions:
+        if not isinstance(event, dict) or set(event) != {
+                "pc_word_before", "pc_word_after", "sreg_i", "controller_enabled", "time_ps"}:
+            raise SimulIDEError("Неверное изменение глобального флага прерываний.")
+        when = event["time_ps"]
+        if (any(type(event[key]) is not int or not 0 <= event[key] < flash_words
+                for key in ("pc_word_before", "pc_word_after")) or
+                type(event["sreg_i"]) is not bool or type(event["controller_enabled"]) is not bool or
+                type(when) not in (int, float) or not math.isfinite(when) or int(when) != when or
+                not previous_transition_time <= when <= math.ceil(duration_s * 1e12)):
+            raise SimulIDEError("Неверные PC или время изменения глобального флага прерываний.")
+        previous_transition_time = when
+    if transitions and (transitions[-1]["sreg_i"] != bool(final["sreg"] & 0x80) or
+                        transitions[-1]["controller_enabled"] != final["irq_controller_enabled"]):
+        raise SimulIDEError("Финальное состояние IRQ противоречит истории переходов.")
+    observed_entries = observed_exits = 0
+    previous_time = -1
+    for event in events:
+        if not isinstance(event, dict) or set(event) != {"name", "event", "vector_word", "pc_word", "time_ps"}:
+            raise SimulIDEError("Неверное событие прерывания UART RX.")
+        name, kind, vector, pc, when = (event[k] for k in ("name", "event", "vector_word", "pc_word", "time_ps"))
+        if (not isinstance(name, str) or not 0 < len(name) <= 128 or
+                not (name.endswith("USART0_R") or name.endswith("USART_R")) or
+                kind not in ("entry", "exit") or
+                type(vector) is not int or not 0 < vector < flash_words or
+                type(pc) is not int or not 0 <= pc < flash_words or
+                type(when) not in (int, float) or not math.isfinite(when) or int(when) != when or
+                not previous_time <= when <= math.ceil(duration_s * 1e12) or
+                (kind == "entry" and pc != vector)):
+            raise SimulIDEError("Неверный вектор, PC или время прерывания UART RX.")
+        previous_time = when
+        observed_entries += kind == "entry"
+        observed_exits += kind == "exit"
+        if observed_exits > observed_entries:
+            raise SimulIDEError("Выход из UART RX ISR предшествует входу.")
+    if (observed_entries > entries or observed_exits > exits or
+            (not trace["truncated"] and (observed_entries, observed_exits) != (entries, exits))):
+        raise SimulIDEError("События прерывания UART RX не подтверждают счётчики.")
+    return trace
+
+
+def validate_loaded_flash(reply: dict, firmware: str | Path) -> None:
+    """Fail closed when the MCU actually executes different Flash than the HEX.
+
+    SR2 reserves more words than an AVR may physically expose; hash the runner's
+    declared *whole* word array, filling absent Intel HEX bytes with erased 0xFF.
+    This is an attestation by our managed runner, not proof of circuit behavior.
+    """
+    words = reply.get("flash_size_words")
+    if type(words) is not int or not 1 <= words <= 1_048_576:
+        raise SimulIDEError("Runner не подтвердил размер загруженной Flash.")
+    image = load_firmware_image(firmware)
+    if not image.is_hex or image.byte_map is None:
+        raise SimulIDEError("Для проверки Flash требуется Intel HEX.")
+    expected = bytearray(b"\xff") * (2 * words)
+    for address, value in image.byte_map.items():
+        if address >= len(expected):
+            raise SimulIDEError("Прошивка выходит за пределы Flash выбранного MCU.")
+        expected[address] = value
+    digest = hashlib.sha256(expected).hexdigest()
+    check = reply.get("flash_populated_byte_check")
+    if (not isinstance(check, dict) or type(check.get("checked")) is not int or
+            check["checked"] != len(image.byte_map) or check.get("mismatched") != 0 or
+            check.get("first") != [] or
+            any(reply.get(key) != digest for key in ("flash_sha256_before_sim",
+                                                   "flash_sha256_after_start",
+                                                   "flash_sha256_after_run"))):
+        raise SimulIDEError("Flash в SimulIDE не совпадает с выбранным HEX до/после симуляции; проверка отменена.")
+
+
 def validate_physical_sp(reply: dict, duration_s: float) -> dict:
     """Check a runner's per-instruction AVR SP summary, not heap or collision."""
     samples = reply.get("physical_sp_samples")
@@ -98,14 +506,51 @@ def validate_physical_sp(reply: dict, duration_s: float) -> dict:
             raise SimulIDEError("Неверная запись о выходе SP за границы SRAM.")
     elif first_outside is not None or first_pc is not None or first_at is not None:
         raise SimulIDEError("Выход SP за границы SRAM не подтверждён счётчиком.")
+    def check_sp_changes(changes: object, *, until: int) -> None:
+        if not isinstance(changes, list) or len(changes) > 32:
+            raise SimulIDEError("Неверная история изменений физического SP.")
+        previous_time = -1
+        for change in changes:
+            keys = {"before", "after", "pc_word_after", "time_ps"}
+            extra = set(change) - keys if isinstance(change, dict) else set()
+            if not isinstance(change, dict) or not keys <= set(change) or not extra <= {
+                    "pc_word_before", "opcode_word_before", "pc_word_after_instruction"}:
+                raise SimulIDEError("Неверная запись изменения физического SP.")
+            before, after, pc, when = (change[k] for k in ("before", "after", "pc_word_after", "time_ps"))
+            if "opcode_word_before" in change and (
+                    type(change["opcode_word_before"]) is not int or
+                    not 0 <= change["opcode_word_before"] <= 0xFFFF):
+                raise SimulIDEError("Неверный opcode при изменении физического SP.")
+            for pc_key in ("pc_word_before", "pc_word_after_instruction"):
+                if pc_key in change and (type(change[pc_key]) is not int or
+                                         not 0 <= change[pc_key] < 131072):
+                    raise SimulIDEError("Неверный PC при изменении физического SP.")
+            if (type(before) is not int or type(after) is not int or
+                    not 0 <= before <= 65535 or not 0 <= after <= 65535 or before == after or
+                    type(pc) is not int or not 0 <= pc < 131072 or
+                    type(when) not in (int, float) or not math.isfinite(when) or int(when) != when or
+                    not previous_time <= when <= until):
+                raise SimulIDEError("Неверные адреса или время изменения физического SP.")
+            previous_time = when
+
+    if "first_outside_sp_changes" in samples:
+        changes = samples["first_outside_sp_changes"]
+        check_sp_changes(changes, until=int(first_at) if outside else math.ceil(duration_s * 1e12))
+        if not outside and changes:
+            raise SimulIDEError("История выхода SP без события выхода за SRAM.")
+        if outside and changes and changes[-1]["after"] != first_outside:
+            raise SimulIDEError("Последнее изменение SP не соответствует выходу за SRAM.")
     checkpoints = samples.get("checkpoints")
     if not isinstance(checkpoints, list) or len(checkpoints) > 8:
         raise SimulIDEError("Неверные контрольные точки физического стека AVR.")
     previous_sp, previous_time = 65536, -1
     for item in checkpoints:
-        if not isinstance(item, dict) or set(item) != {"sp", "pc_word", "time_ps", "top_word_candidate"}:
+        keys = {"sp", "pc_word", "time_ps", "top_word_candidate"}
+        if not isinstance(item, dict) or set(item) not in (keys, keys | {"recent_sp_changes"}):
             raise SimulIDEError("Неверная контрольная точка физического стека AVR.")
         sp, pc, when = item["sp"], item["pc_word"], item["time_ps"]
+        if "recent_sp_changes" in item:
+            check_sp_changes(item["recent_sp_changes"], until=int(when) if type(when) in (int, float) and math.isfinite(when) else -1)
         raw_top = item["top_word_candidate"]
         if (raw_top is not None and (type(raw_top) is not int or not 0 <= raw_top <= 0xFFFFFF)):
             raise SimulIDEError("Неверное слово на вершине физического стека AVR.")
@@ -125,7 +570,7 @@ def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
         raise SimulIDEError("Сценарий должен быть JSON-объектом.")
     # Unknown fields must fail closed: silently ignoring a requested stimulus
     # could report a false PASS for an untested command parser.
-    unsupported = set(scenario) - {"duration_s", "tolerance_s", "inputs", "channels", "serial"}
+    unsupported = set(scenario) - {"duration_s", "tolerance_s", "inputs", "channels", "serial", "watch_flash_byte_addresses", "pc_time_windows"}
     if unsupported:
         raise SimulIDEError("Сценарий содержит неподдерживаемые поля: "
                             + ", ".join(sorted(map(str, unsupported)))
@@ -166,6 +611,29 @@ def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
     if circ_id not in {m["CircId"] for m in inventory["mcus"]}:
         raise SimulIDEError("Выбранный MCU отсутствует в схеме.")
     plan = {"duration_s": duration, "tolerance_s": tolerance, "inputs": inputs, "channels": channels}
+    if 'pc_time_windows' in scenario:
+        windows = scenario['pc_time_windows']
+        if not isinstance(windows, list) or not 1 <= len(windows) <= 8:
+            raise SimulIDEError('pc_time_windows: нужны 1..8 ограниченных временных окон.')
+        checked = []
+        for window in windows:
+            if not isinstance(window, dict) or set(window) != {'start_s', 'end_s'}:
+                raise SimulIDEError('pc_time_windows: неверный формат окна.')
+            start, end = window['start_s'], window['end_s']
+            if (type(start) not in (int, float) or type(end) not in (int, float) or
+                    not math.isfinite(start) or not math.isfinite(end) or
+                    not 0 <= start < end <= duration or
+                    round(start * 1e12) >= round(end * 1e12)):
+                raise SimulIDEError('pc_time_windows: окно за пределами симуляции.')
+            checked.append({'start_s': float(start), 'end_s': float(end)})
+        plan['pc_time_windows'] = checked
+    if "watch_flash_byte_addresses" in scenario:
+        addresses = scenario["watch_flash_byte_addresses"]
+        if (not isinstance(addresses, list) or not 1 <= len(addresses) <= 16 or
+                any(type(a) is not int or a < 0 or a >= 524288 or a % 2 for a in addresses) or
+                len(set(addresses)) != len(addresses)):
+            raise SimulIDEError("watch_flash_byte_addresses: нужны 1..16 различных чётных байтовых адресов Flash.")
+        plan["watch_flash_byte_addresses"] = addresses[:]
     if "serial" in scenario:
         serial = scenario["serial"]
         if not isinstance(serial, dict) or set(serial) - {"terminal_id", "baudrate", "inputs", "capture_from_s", "required_outputs"}:
@@ -274,11 +742,18 @@ class SimulIDEAutomation:
     def verify(self, circuit: str | Path, circ_id: str, mcu: str,
                original: str | Path, reconstructed: str | Path,
                scenario: dict, output_dir: str | Path) -> dict:
+        runner_digest = _sha256(self.runner)
         caps = self.capabilities()  # fail before preparing circuits or claiming results
         if mcu.lower() not in [str(x).lower() for x in caps.get("mcus", [])]:
             raise SimulIDEError(f"Runner не заявил поддержку MCU {mcu}.")
         if "serial" in scenario and caps.get("serial_uart") is not True:
             raise SimulIDEError("Runner не подтвердил UART-подачу и захват байтов.")
+        if "serial" in scenario and caps.get("uart_rx_trace") is not True:
+            raise SimulIDEError("Runner не подтверждает доставку UART-входов до приёмника выбранного MCU.")
+        if "watch_flash_byte_addresses" in scenario and caps.get("selected_flash_pc_watch") is not True:
+            raise SimulIDEError("Runner не поддерживает наблюдение выбранных Flash PC.")
+        if 'pc_time_windows' in scenario and caps.get('bounded_pc_time_windows') is not True:
+            raise SimulIDEError('Runner не поддерживает ограниченные временные окна PC.')
         source = Path(circuit).resolve()
         inventory = inspect_circuit(source)
         plan = validate_scenario(scenario, inventory, circ_id)
@@ -309,10 +784,23 @@ class SimulIDEAutomation:
             if (reply.get("vcd_path") != str(capture) or not capture.is_file() or
                     capture.stat().st_size > 8 * 1024 * 1024 or reply.get("vcd_sha256") != _sha256(capture)):
                 raise SimulIDEError("Runner не записал подтверждённый VCD в каталог текущего запуска.")
+            if caps.get("flash_identity") is True:
+                validate_loaded_flash(reply, prepared["firmware"])
+            elif "flash_size_words" in reply or "flash_sha256_before_sim" in reply:
+                raise SimulIDEError("Runner вернул замер Flash без заявленной возможности.")
             if caps.get("physical_sp_samples") is True:
                 validate_physical_sp(reply, plan["duration_s"])
             elif "physical_sp_samples" in reply:
                 raise SimulIDEError("Runner вернул отсчёты стека без заявленной возможности.")
+            if 'pc_time_windows' in plan:
+                validate_pc_time_windows(reply, plan['pc_time_windows'], reply.get('flash_size_words'))
+            elif 'bounded_pc_time_windows' in reply:
+                raise SimulIDEError('Runner вернул незапрошенные временные окна PC.')
+            if "watch_flash_byte_addresses" in plan:
+                validate_flash_pc_watch(reply, plan["watch_flash_byte_addresses"],
+                                        plan["duration_s"], plan.get("serial", {}).get("inputs", []))
+            elif "selected_flash_pc_watch" in reply:
+                raise SimulIDEError("Runner вернул незапрошенное наблюдение Flash PC.")
             if "serial" in plan:
                 uart = plan["serial"]
                 if (reply.get("applied_serial") != uart["inputs"] or
@@ -327,6 +815,26 @@ class SimulIDEAutomation:
                 if not received or len(received) > 65536:
                     raise SimulIDEError("UART-ответ отсутствует или превышен лимит.")
                 require_uart_transcript(received, uart["required_outputs"])
+                if caps.get("uart_rx_trace") is True:
+                    validate_uart_rx_trace(reply, plan["duration_s"])
+                elif "uart_rx_trace" in reply:
+                    raise SimulIDEError("Runner вернул события UART RX без заявленной возможности.")
+                if caps.get("uart_rx_irq_trace") is True:
+                    validate_uart_irq_trace(reply, plan["duration_s"], reply.get("flash_size_words"))
+                elif "uart_rx_irq_trace" in reply:
+                    raise SimulIDEError("Runner вернул события RX-прерываний без заявленной возможности.")
+                if caps.get("uart_tx_write_trace") is True:
+                    validate_uart_tx_write_trace(reply, plan["duration_s"], reply.get("flash_size_words"))
+                elif "uart_tx_write_trace" in reply:
+                    raise SimulIDEError("Runner вернул TX-записи без заявленной возможности.")
+                if caps.get("uart_rx_enable_trace") is True:
+                    validate_uart_rx_enable_trace(reply, plan["duration_s"], reply.get("flash_size_words"))
+                elif "uart_rx_enable_trace" in reply:
+                    raise SimulIDEError("Runner вернул RXEN-переходы без заявленной возможности.")
+                if caps.get("indirect_data_pre_rxen_trace") is True:
+                    validate_indirect_data_trace(reply, plan["duration_s"])
+                elif "indirect_data_pre_rxen_trace" in reply:
+                    raise SimulIDEError("Runner вернул наблюдения косвенной памяти без заявленной возможности.")
                 if caps.get("serial_timestamps") is True:
                     uart_times.append(decode_uart_times(reply, len(received), plan["duration_s"],
                                                         uart["capture_from_s"]))
@@ -342,6 +850,48 @@ class SimulIDEAutomation:
                 if abs(signal["duration_s"] - plan["duration_s"]) > clock_error:
                     raise SimulIDEError("VCD не охватывает заявленное время симуляции; тест не подтверждён.")
         if "serial" in plan:
+            if caps.get("uart_rx_trace") is True:
+                result["uart_rx_original"] = runs[0]["response"]["uart_rx_trace"]
+                result["uart_rx_reconstructed"] = runs[1]["response"]["uart_rx_trace"]
+                result["uart_rx_note"] = ("Decoded bytes and CPU reads at the selected MCU USART receiver; "
+                                          "no attribution to a particular command or Arduino software buffer.")
+                for side in ("original", "reconstructed"):
+                    delivery = summarize_uart_rx_delivery(result[f"uart_rx_{side}"], plan["serial"]["inputs"])
+                    result[f"uart_rx_delivery_{side}"] = delivery
+                    if delivery["complete"] is None:
+                        raise SimulIDEError("История UART RX ограничена: доставка всех входов не подтверждена.")
+                    if delivery["complete"] is False:
+                        result["mismatches"].append({"signal": "UART_RX", "field": "decoder_delivery",
+                                                     "firmware": side, "expected_hex": delivery["expected_hex"],
+                                                     "decoded_hex": delivery["decoded_hex"],
+                                                     "trace_truncated": False})
+                        result["mismatch_count"] += 1
+                        result["matched_observations"] = False
+                result["uart_rx_delivery_note"] = ("A missing or truncated selected-USART0 decoder history "
+                                                   "cannot certify a command input; aggregate ordered bytes "
+                                                   "do not establish per-event causality or parser handling.")
+            if caps.get("uart_rx_irq_trace") is True:
+                result["uart_rx_irq_original"] = runs[0]["response"]["uart_rx_irq_trace"]
+                result["uart_rx_irq_reconstructed"] = runs[1]["response"]["uart_rx_irq_trace"]
+                result["uart_rx_irq_note"] = ("USART0 RX interrupt dispatch and RETI boundaries; "
+                                              "entry does not prove the ISR read a byte or stored it in SRAM.")
+            if caps.get("indirect_data_pre_rxen_trace") is True:
+                result["indirect_data_original"] = runs[0]["response"]["indirect_data_pre_rxen_trace"]
+                result["indirect_data_reconstructed"] = runs[1]["response"]["indirect_data_pre_rxen_trace"]
+                result["indirect_data_note"] = ("Selected AVR indirect X/Y/Z decoder addresses before RXEN0; "
+                                                "not direct memory accesses, pointer source provenance, "
+                                                "an execution path, or instruction-cycle timestamps.")
+            if caps.get("uart_rx_enable_trace") is True:
+                result["uart_rx_enable_original"] = runs[0]["response"]["uart_rx_enable_trace"]
+                result["uart_rx_enable_reconstructed"] = runs[1]["response"]["uart_rx_enable_trace"]
+                result["uart_rx_enable_note"] = ("Selected AVR USART receiver RXEN changes; "
+                                                 "a terminal input sent before RXEN may not be decoded.")
+            if caps.get("uart_tx_write_trace") is True:
+                result["uart_tx_write_original"] = runs[0]["response"]["uart_tx_write_trace"]
+                result["uart_tx_write_reconstructed"] = runs[1]["response"]["uart_tx_write_trace"]
+                result["uart_tx_write_note"] = ("Accepted selected-MCU USART TX register writes, including "
+                                                "startup before capture_from_s; PC during write is not an "
+                                                "exact source line or the terminal's decoded byte time.")
             left = bytes.fromhex(runs[0]["response"]["serial_tx_hex"])
             right = bytes.fromhex(runs[1]["response"]["serial_tx_hex"])
             result["serial_matched"] = left == right
@@ -387,7 +937,10 @@ class SimulIDEAutomation:
                                                  "first_time_ps": sp["first_outside_time_ps"]})
                     result["mismatch_count"] += 1
                     result["matched_observations"] = False
-        result.update({"runner_protocol": PROTOCOL, "scenario": plan, "runs": runs,
+        if _sha256(self.runner) != runner_digest:
+            raise SimulIDEError("Runner изменился во время двух запусков; результат неопределён.")
+        result.update({"runner_protocol": PROTOCOL, "runner_binary_sha256": runner_digest,
+                       "runner_capabilities": caps, "scenario": plan, "runs": runs,
                        "circuit_source_sha256": template_hash, "equivalence_proven": False,
                        "scope_note": "Runner attested to isolated runs, input events and simulated time; "
                                      "this relies on the runner's correctness, not independent proof. "

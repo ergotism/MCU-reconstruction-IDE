@@ -233,6 +233,9 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
         self.act_m_cpp_exact = self.tools_menu.addAction(
             tr("menu_cpp_exact"), lambda: self.action_generate_cpp_exact()
         )
+        self.act_m_cpp_io = self.tools_menu.addAction(
+            tr("menu_cpp_io"), lambda: self.action_generate_cpp_io()
+        )
         self.act_m_list_pins = self.tools_menu.addAction(tr("menu_list_pins"), self.action_list_pins)
         self.act_m_reasm = self.tools_menu.addAction(tr("btn_reasm_verify"), self.action_reasm_verify)
         self.act_m_ai = self.tools_menu.addAction(tr("btn_ai_reconstruct"), self.action_ai_reconstruct)
@@ -891,6 +894,7 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
         self.act_m_build_skeletons.setText(tr("menu_build_skeletons"))
         self.act_m_cpp_from_ir.setText(tr("menu_cpp_from_ir"))
         self.act_m_cpp_exact.setText(tr("menu_cpp_exact"))
+        self.act_m_cpp_io.setText(tr("menu_cpp_io"))
         self.act_m_list_pins.setText(tr("menu_list_pins"))
         self.dock_ai.setWindowTitle(tr("dock_ai"))
         self.btn_toggle_terminal.setToolTip(tr("dock_terminal"))

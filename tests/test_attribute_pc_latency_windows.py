@@ -1,0 +1,38 @@
+"""Only byte-identical candidate Flash permits diagnostic DWARF associations."""
+from types import SimpleNamespace
+
+from tools import attribute_pc_latency_windows as mod
+
+
+def _inputs(tmp_path):
+    candidate = tmp_path / 'candidate.hex'
+    candidate.write_text(':0100000000FF\n:00000001FF\n')
+    source = tmp_path / 'generated.cpp'
+    source.write_text('void f() {\n  do_it(); // 0374: ld r0, X\n}\n')
+    import hashlib
+    digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+    windows = {'status': 'diagnostic_only', 'candidate_sha256': digest,
+               'rows': [{'firmware': 'reconstructed', 'command_index': 0,
+                         'total_steps': 12, 'other_steps': 2,
+                         'top_pcs': [{'pc_word': 4, 'steps': 10}]}]}
+    return candidate, source, windows
+
+
+def test_exact_debug_flash_and_dwarf_are_required(tmp_path, monkeypatch):
+    candidate, source, windows = _inputs(tmp_path)
+    monkeypatch.setattr(mod, 'identical_flash', lambda a, b: True)
+    def fake(args, **_):
+        if args[0] == 'avr-addr2line':
+            return SimpleNamespace(stdout=f'f\n{source}:2\n')
+        return SimpleNamespace(stdout='')
+    monkeypatch.setattr(mod.subprocess, 'run', fake)
+    result = mod.attribute_window_lines(candidate, source, windows, tmp_path / 'out')
+    assert result['status'] == 'diagnostic_only'
+    assert result['windows'][0]['top_ir_addresses'] == [('0374', 10)]
+    assert result['windows'][0]['other_steps_not_in_top_128'] == 2
+    monkeypatch.setattr(mod, 'identical_flash', lambda a, b: False)
+    refused = mod.attribute_window_lines(candidate, source, windows, tmp_path / 'other')
+    assert refused['status'] == 'unavailable'
+    assert 'differs' in refused['reason']
+    windows['candidate_sha256'] = '0' * 64
+    assert mod.attribute_window_lines(candidate, source, windows, tmp_path / 'wrong')['status'] == 'unavailable'

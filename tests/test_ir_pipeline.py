@@ -47,6 +47,16 @@ def _mega_program():
     return build_ir_program(MEGA_FIXTURE.read_text(encoding="utf-8"), mcu_type="atmega2560", f_cpu=16_000_000)
 
 
+def test_emitted_runtime_uses_guarded_sram_fast_path_by_default():
+    for program in (_program(), _mega_program()):
+        generated = emit_cpp(program)
+        assert generated.ok, generated.problems
+        code = generated.code
+        assert code.count('if (a >= kRamStart && (uint16_t)(a - kRamStart) < kDataSize) '
+                          'g_data[a - kRamStart] = v;') == 1
+        assert 'else if ((uint16_t)(a - kRamStart) < kDataSize) g_data[a - kRamStart] = v;' not in code
+
+
 def test_ir_program_resolves_switch_tables_and_constructors_on_mega():
     program = _mega_program()
     assert not program.problems and not program.report.unresolved_transfers
@@ -226,6 +236,13 @@ def test_gui_builds_skeletons_and_fills_cpp_tab(tmp_path):
             win.action_generate_cpp_from_ir()
         assert "ISR(__vector_7)" in win.cpp_editor.toPlainText()
         assert win.right_tabs.currentIndex() == 2
+        assert win.btn_cpp_io.text() == tr('btn_cpp_io')
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            win.action_generate_cpp_io()
+        assert '_SFR_IO8(io_DDRB)' in win.cpp_editor.toPlainText()
+        assert 'timing NOT_VERIFIED' in win.cpp_editor.toPlainText()
+        assert win.right_tabs.currentIndex() == 2
+        assert win.act_m_cpp_io.text() == tr('menu_cpp_io')
 
         win.asm_editor.appendPlainText("    nop  ; 0x00FE: 00 00")
         win._update_skeleton_status()
