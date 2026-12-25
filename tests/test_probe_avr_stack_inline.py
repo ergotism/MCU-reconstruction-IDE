@@ -2,7 +2,21 @@
 import pytest
 
 from core.analysis.ir_cpp_runtime import core_runtime
-from tools.probe_avr_stack_inline import inline_virtual_stack_source
+from tools.probe_avr_stack_inline import inline_virtual_stack_source, optimize_virtual_stack_source
+
+
+@pytest.mark.parametrize('far,wide', [(False, False), (True, True)])
+def test_out_of_line_stack_o2_retains_bodies_and_refuses_second_pass(far, wide):
+    source = core_runtime('', far_flash=far, wide_pc=wide)
+    result = optimize_virtual_stack_source(source)
+    marker = 'FW_NOINLINE __attribute__((optimize("O2")))'
+    assert result != source
+    assert result.replace(marker + ' void push8(', 'FW_NOINLINE void push8(').replace(
+        marker + ' uint8_t pop8(', 'FW_NOINLINE uint8_t pop8(') == source
+    with pytest.raises(ValueError, match='unchanged generated push8'):
+        optimize_virtual_stack_source(result)
+    with pytest.raises(ValueError, match='semantics changed'):
+        optimize_virtual_stack_source(source.replace('vsp_set((uint16_t)(p - 1));', '// lost SP update'))
 
 
 @pytest.mark.parametrize('far,wide', [(False, False), (True, True)])

@@ -1335,7 +1335,7 @@ jobs:
                     f'other={row["other_steps"]}, top={row["top_pcs"][:12]}; '
                     f'PCs only in own HEX; no CPU-cycle or source-time attribution')
           PY
-      - name: Trial inlined virtual stack on post-ready Mega G26 without changing product
+      - name: Trial out-of-line O2 virtual stack on post-ready Mega G26 without changing product
         env:
           QT_QPA_PLATFORM: offscreen
         shell: bash
@@ -1344,47 +1344,30 @@ jobs:
           trap 'echo "::error title=Mega virtual-stack trial NOT_VERIFIED::$(tail -n 16 "$RUNNER_TEMP/mega-stack-trial.log" | tr "\n" " " | cut -c1-3500)"' ERR
           python - <<'PY' > "$RUNNER_TEMP/mega-stack-trial.log" 2>&1
           import json, os
-          from functools import partial
           from pathlib import Path
           from tools.assess_terminal_gpio_contract import write_assessment
           from tools.compare_simulide_pair import compare
           from tools.probe_avr_memory_fastpath import build as build_variant
-          from tools.probe_avr_stack_inline import inline_virtual_stack_source
+          from tools.probe_avr_stack_inline import optimize_virtual_stack_source
           from tools.segment_terminal_gpio_latency import write_segmentation
           from tools.summarize_simulide_baseline import summarize_run
           root = Path(os.environ['RUNNER_TEMP'])
           original = root / 'reference/convey15.hex'
           product = root / 'current-candidate/candidate.hex'
           readable = root / 'io-readable-candidate/io_candidate.hex'
-          output = root / 'stack-inline-g26'
+          output = root / 'stack-o2-g26'
           trial = build_variant(root / 'current-candidate/generated.cpp', product, readable,
-                                output, transform=inline_virtual_stack_source,
-                                change='Inline virtual push8/pop8 only; not a product change',
+                                output, transform=optimize_virtual_stack_source,
+                                change='Out-of-line O2 virtual push8/pop8 only; not a product change',
                                 retain_source=True)
-          variant_name = 'push8+pop8'
           if trial['status'] != 'built_unverified':
               reason = trial.get('reason', 'unknown build failure')
-              if 'section `.text\' will not fit in region `text\'' not in reason:
-                  raise SystemExit(f'Mega inline stack NOT_VERIFIED: {reason}')
-              print('Combined push8/pop8 inlining exceeds Mega Flash; probing one helper at a time.')
-              for name in ('pop8', 'push8'):
-                  bounded = output / name
-                  candidate_trial = build_variant(
-                      root / 'current-candidate/generated.cpp', product, readable,
-                      bounded, transform=partial(inline_virtual_stack_source, names=(name,)),
-                      change=f'Inline only virtual {name}; not a product change',
-                      retain_source=True)
-                  if candidate_trial['status'] == 'built_unverified':
-                      trial, output, variant_name = candidate_trial, bounded, name
-                      break
-                  error = candidate_trial.get('reason', 'unknown build failure')
-                  if 'section `.text\' will not fit in region `text\'' not in error:
-                      raise SystemExit(f'Mega {name} trial NOT_VERIFIED: {error}')
-              else:
-                  print('::warning title=Mega virtual-stack inline size limit (NOT_VERIFIED)::'
-                        'Combined and single-helper inlining exceed AVR Flash; no variant HEX, '
+              if 'section `.text\' will not fit in region `text\'' in reason:
+                  print('::warning title=Mega stack O2 Flash limit (NOT_VERIFIED)::'
+                        'Out-of-line O2 stack helpers exceed AVR Flash; no variant HEX, '
                         'so no timing/I/O result. Product unchanged.')
-                  raise SystemExit(0)  # guarded negative build result; not a PASS
+                  raise SystemExit(0)
+              raise SystemExit(f'Mega stack O2 NOT_VERIFIED: {reason}')
           runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
           circuit = root / 'pair-setup/circuit.sim1'
           plan = json.loads((root / 'terminal-gpio-contract/scenario.json').read_text())
@@ -1394,7 +1377,7 @@ jobs:
           manifest = compare(runner, circuit, 'mega2560-63', 'atmega2560', original,
                              variant, output / 'scenario.json', output / 'pair', timeout_s=120)
           if manifest['status'] == 'not_verified':
-              raise SystemExit(f'Mega inline stack pair NOT_VERIFIED: {manifest.get("error")}')
+              raise SystemExit(f'Mega stack O2 pair NOT_VERIFIED: {manifest.get("error")}')
           measured = summarize_run(runner=runner, circuit=circuit, original=original,
                                    candidate=variant, scenario=output / 'scenario.json',
                                    manifest=output / 'pair/comparison.json')
@@ -1406,7 +1389,7 @@ jobs:
           if (ready < 0 or report['serial_reconstructed_time_ps'][ready + len(marker) - 1] >= first_input or
                   measured['sides']['reconstructed']['rxen0_time_ps'] >= first_input or
                   not measured['sides']['reconstructed']['input_at_decoder']):
-              raise SystemExit('Mega inline stack not observably ready before G26: NOT_VERIFIED')
+              raise SystemExit('Mega stack O2 not observably ready before G26: NOT_VERIFIED')
           transitions = [
               {'input_index': 0, 'before': 0, 'after': 1,
                'uart_response': 'G26: axis 0 driver=OFF'},
@@ -1419,16 +1402,16 @@ jobs:
           boundaries = write_segmentation(measured, report, finding,
                                           output / 'rx-gpio-boundaries.json')
           if boundaries['status'] != 'diagnostic_only':
-              raise SystemExit(f'Mega inline stack boundaries NOT_VERIFIED: {boundaries.get("reason")}')
+              raise SystemExit(f'Mega stack O2 boundaries NOT_VERIFIED: {boundaries.get("reason")}')
           if not all(finding['sides'][side]['observed'] for side in ('original', 'reconstructed')):
-              raise SystemExit('Mega inline stack selected UART/GPIO contract not observed')
+              raise SystemExit('Mega stack O2 selected UART/GPIO contract not observed')
           if any(report[f'physical_sp_{side}']['outside_sram_count'] for side in ('original', 'reconstructed')):
-              raise SystemExit('Mega inline stack physical SP left SRAM')
+              raise SystemExit('Mega stack O2 physical SP left SRAM')
           product_report = json.loads((root / 'terminal-gpio-contract/assessment.json').read_text())
           variant_edges = [r['first_edge_s'] for r in finding['sides']['reconstructed']['transitions']]
           product_edges = [r['first_edge_s'] for r in product_report['sides']['reconstructed']['transitions']]
-          print(f'::notice title=Mega virtual stack inline trial (NOT product timing PASS)::'
-                f'variant={variant_name}, variant-vs-reference={boundaries["candidate_minus_original"]}, '
+          print(f'::notice title=Mega out-of-line O2 stack trial (NOT product timing PASS)::'
+                f'variant-vs-reference={boundaries["candidate_minus_original"]}, '
                 f'variant-minus-current-edge-s={[a-b for a,b in zip(variant_edges, product_edges)]}, '
                 f'selected GPIO-within-tolerance={finding["selected_output_edge_times_within_tolerance"]}; '
                 f'unchanged product, no all-I/O equivalence')
@@ -2814,7 +2797,7 @@ jobs:
             ${{ runner.temp }}/io-readable-candidate/indirect-startup.json
             ${{ runner.temp }}/io-readable-candidate/external-windows.json
             ${{ runner.temp }}/terminal-gpio-contract/**
-            ${{ runner.temp }}/stack-inline-g26/**
+            ${{ runner.temp }}/stack-o2-g26/**
             ${{ runner.temp }}/terminal-gpio-fixture/**
             ${{ runner.temp }}/arduino-line-gpio/**
             ${{ runner.temp }}/flash-scale/32/indirect-startup.json
