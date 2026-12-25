@@ -152,6 +152,11 @@ jobs:
           elif test -f evidence/paced-info-speed.log; then
             echo "::error title=I6/G5 longer-gap NOT_VERIFIED::$(tail -n 12 evidence/paced-info-speed.log | tr '\n' ' ' | cut -c1-2500)"
           fi
+          if test -f evidence/g5-alone-terminal/summary.json; then
+            echo "::notice title=Post-marker G5 alone vs dual control (NOT parser costs)::$(jq -c . evidence/g5-alone-terminal/summary.json | cut -c1-2400)"
+          elif test -f evidence/g5-alone-terminal.log; then
+            echo "::error title=G5-alone control NOT_VERIFIED::$(tail -n 12 evidence/g5-alone-terminal.log | tr '\n' ' ' | cut -c1-2500)"
+          fi
           if test -f evidence/terminal-gpio-contract/pc-top2048/summary.json; then
             echo "::notice title=G26 candidate top-2048 PC coverage (NOT costs)::$(jq -c '{candidate_sha256, commands: [.commands[] | {command, total_steps, top512_other_steps, top2048_other_steps, top2048_distinct_pcs, mapped_cpp_steps, rank_513_2048: {ranked_pc_steps: .rank_513_2048.ranked_pc_steps, mapped_cpp_steps: .rank_513_2048.mapped_cpp_steps, top_cpp_lines: .rank_513_2048.top_cpp_lines[:5]}}]}' evidence/terminal-gpio-contract/pc-top2048/summary.json | cut -c1-3500)"
           elif test -f evidence/g26-pc-top2048.log; then
@@ -1752,6 +1757,60 @@ jobs:
           print('I6/G5 paced independent runs, NOT equivalence:', summary)
           PY
           cat "$RUNNER_TEMP/paced-info-speed.log"
+      - name: Replay G5 by itself after observed startup without preceding I6
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' > "$RUNNER_TEMP/g5-alone-terminal.log" 2>&1
+          import json, os
+          from pathlib import Path
+          from tools.summarize_simulide_baseline import summarize_run
+          from tools.segment_uart_tx_path import write_segmentation
+          from tools.verify_terminal_draft import verify_terminal_draft
+          root = Path(os.environ['RUNNER_TEMP'])
+          out = root / 'g5-alone-terminal'
+          dual = json.loads((root / 'info-speed-terminal-draft/summary.json').read_text())
+          prior = json.loads((root / 'terminal-gpio-contract/scenario.json').read_text())
+          prior.pop('watch_flash_byte_addresses', None)
+          prior['duration_s'] = .6
+          prior['serial']['required_outputs'] = ['convey15 v2.4.0', 'G5: speed=1000']
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          circuit = root / 'pair-setup/circuit.sim1'
+          original = root / 'reference/convey15.hex'
+          candidate = root / 'current-candidate/candidate.hex'
+          result = verify_terminal_draft(
+              runner=runner, circuit=circuit, circ_id='mega2560-63', mcu='atmega2560',
+              original=original, candidate=candidate, base=prior,
+              commands=['G5 S1000\n'], marker='convey15 v2.4.0',
+              response_fragments=['G5: speed=1000'], output=out)
+          measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                                   candidate=candidate, scenario=Path(result['scenario_path']),
+                                   manifest=out / 'terminal-pair/comparison.json')
+          path = write_segmentation(measured, result['report'], result['command_response_windows'],
+                                    out / 'uart-path.json')
+          baseline = dual['uart_path_candidate_minus_original_ps']
+          observed = path.get('candidate_minus_original_ps', [])
+          readiness = json.loads(Path(result['readiness_path']).read_text())
+          if (path['status'] != 'diagnostic_only' or
+                  result['report']['serial_matched'] is not True or
+                  len(observed) != 1 or len(baseline) != 2 or
+                  readiness['first_input_s'] != dual['first_input_s']):
+              raise SystemExit(f'G5-alone response or RX-to-TX path NOT_VERIFIED: {path.get("reason")}')
+          summary = {'status': 'diagnostic_only', 'equivalence_proven': False,
+                     'first_input_s': readiness['first_input_s'],
+                     'full_uart_match': result['report']['serial_matched'],
+                     'g5_alone_udr_to_tx_write_shift_ps': observed[0]['udr_read_to_tx_write_ps'],
+                     'g5_after_i6_udr_to_tx_write_shift_ps': baseline[1]['udr_read_to_tx_write_ps'],
+                     'alone_minus_after_i6_ps': observed[0]['udr_read_to_tx_write_ps'] -
+                                                baseline[1]['udr_read_to_tx_write_ps'],
+                     'scope': 'Single post-marker G5 vs a separate I6/G5 run on the same HEXs; '
+                              'not a parser cost, independent command causality or whole-firmware equivalence'}
+          (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print('G5 alone post-marker, NOT equivalence:', summary)
+          PY
+          cat "$RUNNER_TEMP/g5-alone-terminal.log"
       - name: Replay attested G26 UART-to-GPIO windows with per-image bounded PC histograms
         env:
           QT_QPA_PLATFORM: offscreen
@@ -4110,6 +4169,8 @@ jobs:
             ${{ runner.temp }}/info-speed-terminal-draft/**
             ${{ runner.temp }}/paced-info-speed.log
             ${{ runner.temp }}/paced-info-speed/**
+            ${{ runner.temp }}/g5-alone-terminal.log
+            ${{ runner.temp }}/g5-alone-terminal/**
             ${{ runner.temp }}/return-pop-o2-g26/**
             ${{ runner.temp }}/mega-return-pop-trial.log
             ${{ runner.temp }}/return-pop-uart.log
