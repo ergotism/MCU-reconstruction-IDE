@@ -21,6 +21,7 @@ on:
       - 'integrations/simulide_sr2/uart_smoke.c'
       - 'integrations/simulide_sr2/uart_data_smoke.c'
       - 'integrations/simulide_sr2/uart_flash_copy_scale.c'
+      - 'integrations/simulide_sr2/uart_gpio_smoke.c'
       - 'tools/analyze_flash_copy_scale.py'
       - 'tests/test_analyze_flash_copy_scale.py'
       - 'tools/probe_avr_copy_block.py'
@@ -1201,6 +1202,81 @@ jobs:
                 f'candidate={candidate_result}, '
                 f'output-edge-time-within-tolerance={result["selected_output_edge_times_within_tolerance"]}; '
                 f'only one wired GPIO plus requested UART responses, no universal PASS')
+          PY
+      - name: Isolate terminal-to-GPIO contract in independent AVR firmware
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/terminal-gpio-fixture"
+          mkdir -p "$output"
+          avr-gcc -mmcu=atmega2560 -std=gnu11 -Os -DF_CPU=16000000UL \
+            integrations/simulide_sr2/uart_gpio_smoke.c -o "$output/reference.elf"
+          avr-objcopy -O ihex -R .eeprom "$output/reference.elf" "$output/reference.hex"
+          python tools/profile_avr_reconstruction.py --firmware "$output/reference.hex" \
+            --mcu atmega2560 --f-cpu 16000000 --output "$output/reconstruction"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from tools.assess_terminal_gpio_contract import write_assessment
+          from tools.compare_simulide_pair import compare
+          from tools.probe_avr_post_startup import attested_plan
+          from tools.summarize_simulide_baseline import summarize_run
+          root = Path(os.environ['RUNNER_TEMP'])
+          out = root / 'terminal-gpio-fixture'
+          result = json.loads((out / 'reconstruction/diagnostic.json').read_text())
+          candidate = out / 'reconstruction/candidate.hex'
+          if result['status'] != 'candidate_unverified' or not candidate.is_file():
+              raise SystemExit('Independent UART/GPIO fixture did not reconstruct: NOT_VERIFIED')
+          original = out / 'reference.hex'
+          circuit = root / 'pair-setup/circuit.sim1'
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          mcu = 'mega2560-63'
+          pin = f'{mcu}-PORTD7'
+          base = {'duration_s': .12, 'tolerance_s': .00002, 'inputs': [],
+                  'channels': {pin: pin, f'{mcu}-PORTE1': f'{mcu}-PORTE1'},
+                  'serial': {'terminal_id': 'SerialTerm-901', 'baudrate': 115200,
+                             'capture_from_s': 0,
+                             'inputs': [{'time_s': .09, 'text': 'X'}],
+                             'required_outputs': []}}
+          baseline = out / 'baseline.json'
+          baseline.write_text(json.dumps(base))
+          manifest = compare(runner, circuit, mcu, 'atmega2560', original, candidate,
+                             baseline, out / 'baseline', timeout_s=120)
+          if manifest['status'] == 'not_verified':
+              raise SystemExit(f'Independent UART/GPIO baseline NOT_VERIFIED: {manifest.get("error")}')
+          plan, evidence = attested_plan(
+              runner=runner, circuit=circuit, original=original,
+              comparisons=[(candidate, baseline, out / 'baseline/comparison.json')],
+              base=base, marker=b'R', margin_s=.02,
+              commands=['H', 'L'], gap_s=.15, tail_s=.25)
+          scenario = out / 'scenario.json'
+          scenario.write_text(json.dumps(plan, indent=2) + '\n')
+          (out / 'readiness.json').write_text(json.dumps(evidence, indent=2) + '\n')
+          run = compare(runner, circuit, mcu, 'atmega2560', original, candidate,
+                        scenario, out / 'pair', timeout_s=120)
+          if run['status'] == 'not_verified':
+              raise SystemExit(f'Independent UART/GPIO pair NOT_VERIFIED: {run.get("error")}')
+          measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                                   candidate=candidate, scenario=scenario,
+                                   manifest=out / 'pair/comparison.json')
+          report = json.loads(Path(run['report_path']).read_text())
+          expected = [
+              {'input_index': 0, 'before': 0, 'after': 1, 'uart_response': 'H'},
+              {'input_index': 1, 'before': 1, 'after': 0, 'uart_response': 'L'},
+          ]
+          finding = write_assessment(measured, report, out / 'assessment.json',
+                                     signal=pin, transitions=expected, max_latency_s=.08)
+          if finding['status'] != 'diagnostic_only':
+              raise SystemExit(f'Independent UART/GPIO assessment NOT_VERIFIED: {finding.get("reason")}')
+          if not finding['sides']['original']['observed']:
+              raise SystemExit('Independent original AVR did not exhibit expected terminal/GPIO behavior')
+          print(f'::notice title=Independent AVR UART-to-GPIO contract (not firmware equivalence)::'
+                f'original={finding["sides"]["original"]}, '
+                f'candidate={finding["sides"]["reconstructed"]}, '
+                f'edge-time-within-tolerance={finding["selected_output_edge_times_within_tolerance"]}; '
+                f'fixture only, not a parser or application-level causal attribution')
           PY
       - name: Attribute product and combined startup PCs only with exact debug Flash
         shell: bash
@@ -2461,6 +2537,7 @@ jobs:
             ${{ runner.temp }}/io-readable-candidate/indirect-startup.json
             ${{ runner.temp }}/io-readable-candidate/external-windows.json
             ${{ runner.temp }}/terminal-gpio-contract/**
+            ${{ runner.temp }}/terminal-gpio-fixture/**
             ${{ runner.temp }}/flash-scale/32/indirect-startup.json
             ${{ runner.temp }}/io-readable-candidate/startup-baseline/**
             ${{ runner.temp }}/io-readable-candidate/product/**
