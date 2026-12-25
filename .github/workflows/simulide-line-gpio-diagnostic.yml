@@ -254,6 +254,23 @@ jobs:
                     f'original-sha={measured["original_sha256"]}, candidate-sha={measured["candidate_sha256"]}, '
                     f'UART-match={report["serial_matched"]}, VCD-mismatches={report["mismatch_count"]}; '
                     f'selected outputs observed, no whole-firmware PASS')
+          from tools.summarize_simulide_baseline import BaselineError
+          negative = root / 'arduino-line-gpio-static/terminal-draft-missing-marker'
+          try:
+              verify_terminal_draft(
+                  runner=runner, circuit=circuit, circ_id=mcu, mcu='atmega2560',
+                  original=root / 'arduino-line-gpio-static/output/arduino_line_gpio_static_smoke.ino.hex',
+                  candidate=root / 'arduino-line-gpio-static/reconstruction/candidate.hex',
+                  base=base, commands=['G26 S0 P0\\n'], marker='UNOBSERVED_STARTUP_MARKER',
+                  output=negative)
+          except BaselineError as exc:
+              if 'marker' not in str(exc):
+                  raise
+          else:
+              raise SystemExit('Missing marker incorrectly permitted functional commands')
+          if (negative / 'scenario.json').exists() or (negative / 'terminal-pair').exists():
+              raise SystemExit('Missing marker reached functional replay')
+          print('::notice title=Unobserved marker negative control::Baseline recorded; no command replay or PASS')
           PY
       - name: Retain selected evidence even on failure
         if: always()
