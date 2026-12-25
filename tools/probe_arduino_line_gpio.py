@@ -1,0 +1,93 @@
+"""Re-run a pinned Arduino String/GPIO fixture on two distinct compiled HEXs.
+
+The selected input/output contract is fixture-scoped. An observed waveform is
+not a cause attribution, a speed optimization or whole-firmware equivalence.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools.assess_terminal_gpio_contract import write_assessment
+from tools.compare_simulide_pair import compare
+from tools.probe_avr_post_startup import attested_plan
+from tools.summarize_simulide_baseline import summarize_run
+
+
+def run(root: Path) -> dict:
+    out = root / 'arduino-line-gpio'
+    diag = json.loads((out / 'reconstruction/diagnostic.json').read_text())
+    candidate = out / 'reconstruction/candidate.hex'
+    if diag['status'] != 'candidate_unverified' or not candidate.is_file():
+        raise ValueError(f'Line/heap fixture could not reconstruct: {diag.get("status")}: '
+                         f'{str(diag.get("unsupported_reasons", diag.get("error")))[:350]}')
+    original = out / 'output/arduino_line_gpio_smoke.ino.hex'
+    circuit = root / 'pair-setup/circuit.sim1'
+    runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+    mcu = 'mega2560-63'
+    pin = f'{mcu}-PORTD7'  # Board D38 in this fixture only.
+    base = {'duration_s': .4, 'tolerance_s': .00002, 'inputs': [],
+            'channels': {pin: pin, f'{mcu}-PORTE1': f'{mcu}-PORTE1'},
+            'serial': {'terminal_id': 'SerialTerm-901', 'baudrate': 115200,
+                       'capture_from_s': 0,
+                       'inputs': [{'time_s': .25, 'text': 'X\n'}],
+                       'required_outputs': []}}
+    baseline = out / 'baseline.json'
+    baseline.write_text(json.dumps(base))
+    manifest = compare(runner, circuit, mcu, 'atmega2560', original, candidate,
+                       baseline, out / 'baseline', timeout_s=120)
+    if manifest['status'] == 'not_verified':
+        raise ValueError(f'Line/heap baseline NOT_VERIFIED: {manifest.get("error")}')
+    plan, evidence = attested_plan(
+        runner=runner, circuit=circuit, original=original,
+        comparisons=[(candidate, baseline, out / 'baseline/comparison.json')],
+        base=base, marker=b'READY', margin_s=.02,
+        commands=['G26 S0 P0\n', 'G26 S1 P0\n'], gap_s=.2, tail_s=.35)
+    scenario = out / 'scenario.json'
+    scenario.write_text(json.dumps(plan, indent=2) + '\n')
+    (out / 'readiness.json').write_text(json.dumps(evidence, indent=2) + '\n')
+    run = compare(runner, circuit, mcu, 'atmega2560', original, candidate,
+                  scenario, out / 'pair', timeout_s=120)
+    if run['status'] == 'not_verified':
+        raise ValueError(f'Line/heap pair NOT_VERIFIED: {run.get("error")}')
+    measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                             candidate=candidate, scenario=scenario,
+                             manifest=out / 'pair/comparison.json')
+    report = json.loads(Path(run['report_path']).read_text())
+    expected = [
+        {'input_index': 0, 'before': 0, 'after': 1,
+         'uart_response': 'G26: axis 0 driver=OFF'},
+        {'input_index': 1, 'before': 1, 'after': 0,
+         'uart_response': 'G26: axis 0 driver=ON'},
+    ]
+    finding = write_assessment(measured, report, out / 'assessment.json',
+                               signal=pin, transitions=expected, max_latency_s=.12)
+    if finding['status'] != 'diagnostic_only':
+        raise ValueError(f'Line/heap assessment NOT_VERIFIED: {finding.get("reason")}')
+    if not finding['sides']['original']['observed']:
+        raise ValueError('Original Arduino String fixture failed selected terminal/GPIO contract')
+    return finding
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--root', type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        result = run(args.root)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f'::error title=Arduino String GPIO probe failed::{type(exc).__name__}: {exc}')
+        return 2
+    original, candidate = result['sides']['original'], result['sides']['reconstructed']
+    print(f'::notice title=Independent Arduino String to GPIO (not firmware equivalence)::'
+          f'original={original}, candidate={candidate}, '
+          f'edge-time-within-tolerance={result["selected_output_edge_times_within_tolerance"]}; '
+          f'no attribution of differences to String, Arduino core or GPIO alone')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

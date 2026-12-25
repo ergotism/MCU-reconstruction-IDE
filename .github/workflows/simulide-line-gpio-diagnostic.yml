@@ -1,0 +1,99 @@
+# Focused, independent Arduino String -> GPIO timing experiment.
+# Selected I/O is not a universal firmware-equivalence result.
+name: Arduino line-to-GPIO two-HEX diagnostic
+
+on:
+  push:
+    branches:
+      - arena/7996ce83-mcu-reconstruction-ide
+    paths:
+      - '.github/workflows/simulide-line-gpio-diagnostic.yml'
+      - 'integrations/simulide_sr2/arduino_line_gpio_smoke/**'
+      - 'integrations/simulide_sr2/automation.patch'
+      - 'tools/probe_arduino_line_gpio.py'
+      - 'tools/assess_terminal_gpio_contract.py'
+      - 'tools/diagnose_external_windows.py'
+      - 'core/emulator/simulide_*.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  line-gpio:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned AVR and Qt build dependencies
+        run: |
+          timeout 600s sudo apt-get update
+          timeout 600s sudo apt-get install -y --no-install-recommends \
+            build-essential gcc-avr binutils-avr avr-libc qtbase5-dev qt5-qmake qttools5-dev-tools \
+            libqt5svg5-dev libqt5serialport5-dev qtmultimedia5-dev libgl1-mesa-dev
+          python -m pip install -r requirements.txt pytest
+          python -m pytest -q tests/test_assess_terminal_gpio_contract.py \
+            tests/test_diagnose_external_windows.py tests/test_probe_avr_post_startup.py
+      - name: Build pinned managed SR2 in separate directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone https://github.com/EvonyMaster/SimulIDE-FreeBSD.git "$RUNNER_TEMP/simulide-sr2"
+          git -C "$RUNNER_TEMP/simulide-sr2" checkout --detach f0d26330790b783c2929a01c2f7b10c565af63b9
+          git -C "$RUNNER_TEMP/simulide-sr2" apply "$GITHUB_WORKSPACE/integrations/simulide_sr2/automation.patch"
+          cd "$RUNNER_TEMP/simulide-sr2"
+          mkdir build-managed
+          cd build-managed
+          qmake ../SimulIDE.pro > "$RUNNER_TEMP/qmake.log" 2>&1 || { tail -n 50 "$RUNNER_TEMP/qmake.log"; exit 1; }
+          make -j2 > "$RUNNER_TEMP/make.log" 2>&1 || {
+            echo "::error title=Managed SR2 build::$(tail -n 20 "$RUNNER_TEMP/make.log" | tr '\n' ' ' | cut -c1-2500)"
+            exit 1
+          }
+          test -x executables/SimulIDE_1.1.0-SR2/simulide
+      - name: Compile independent Arduino fixture and separate IR C++ HEX
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/arduino-uart/bin" "$RUNNER_TEMP/arduino-line-gpio"
+          curl -fL --retry 3 --max-time 180 \
+            https://github.com/arduino/arduino-cli/releases/download/v1.6.1/arduino-cli_1.6.1_Linux_64bit.tar.gz \
+            -o "$RUNNER_TEMP/arduino-uart/cli.tar.gz"
+          echo 'dfc19ec8da960ac5ab8b527a8964ce1ba9252b29bf025971c496efc3294f24c4  '"$RUNNER_TEMP/arduino-uart/cli.tar.gz" | sha256sum -c -
+          tar -xzOf "$RUNNER_TEMP/arduino-uart/cli.tar.gz" arduino-cli > "$RUNNER_TEMP/arduino-uart/bin/arduino-cli"
+          chmod +x "$RUNNER_TEMP/arduino-uart/bin/arduino-cli"
+          export ARDUINO_DIRECTORIES_DATA="$RUNNER_TEMP/arduino-uart/data"
+          timeout 240s "$RUNNER_TEMP/arduino-uart/bin/arduino-cli" core update-index
+          timeout 300s "$RUNNER_TEMP/arduino-uart/bin/arduino-cli" core install arduino:avr@1.8.8
+          timeout 360s "$RUNNER_TEMP/arduino-uart/bin/arduino-cli" compile \
+            --fqbn arduino:avr:mega:cpu=atmega2560 \
+            --build-path "$RUNNER_TEMP/arduino-line-gpio/build" \
+            --output-dir "$RUNNER_TEMP/arduino-line-gpio/output" \
+            integrations/simulide_sr2/arduino_line_gpio_smoke
+          original="$RUNNER_TEMP/arduino-line-gpio/output/arduino_line_gpio_smoke.ino.hex"
+          test -s "$original"
+          python tools/profile_avr_reconstruction.py --firmware "$original" \
+            --mcu atmega2560 --f-cpu 16000000 \
+            --output "$RUNNER_TEMP/arduino-line-gpio/reconstruction"
+      - name: Classify selected output after observed readiness
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from integrations.simulide_sr2.uart_smoke import fixture
+          root = Path(os.environ['RUNNER_TEMP'])
+          fixture(root / 'simulide-sr2', root / 'pair-setup')
+          PY
+          python tools/probe_arduino_line_gpio.py --root "$RUNNER_TEMP"
+      - name: Retain selected evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arduino-line-to-gpio-two-hex
+          path: |
+            ${{ runner.temp }}/arduino-line-gpio/**
+            ${{ runner.temp }}/pair-setup/circuit.sim1
+          retention-days: 14
