@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.assess_terminal_gpio_contract import write_assessment
 from tools.compare_simulide_pair import compare
 from tools.probe_avr_post_startup import attested_plan
+from tools.profile_pc_latency_windows import prepare_windows, write_assessment as assess_pc_windows
 from tools.summarize_simulide_baseline import summarize_run
 from tools.segment_terminal_gpio_latency import write_segmentation
 
@@ -114,6 +115,32 @@ def run(root: Path, fixture: str = 'string') -> dict:
           f'status={boundaries["status"]}, '
           f'deltas={str(boundaries.get("candidate_minus_original"))[:1050]}, '
           f'reason={boundaries.get("reason")}; no per-source-line or ISR-cost attribution')
+    if boundaries['status'] != 'diagnostic_only':
+        raise ValueError(f'Line/heap RX-to-GPIO boundary NOT_VERIFIED: {boundaries.get("reason")}')
+    replay, labels = prepare_windows(plan, boundaries)
+    replay_path = out / 'pc-window-scenario.json'
+    replay_path.write_text(json.dumps(replay, indent=2) + '\n')
+    window_pair = compare(runner, circuit, mcu, 'atmega2560', original, candidate,
+                          replay_path, out / 'pc-window-pair', timeout_s=120)
+    if window_pair['status'] == 'not_verified':
+        raise ValueError(f'Line/heap PC window replay NOT_VERIFIED: {window_pair.get("error")}')
+    replay_measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                                    candidate=candidate, scenario=replay_path,
+                                    manifest=out / 'pc-window-pair/comparison.json')
+    replay_report = json.loads(Path(window_pair['report_path']).read_text())
+    replay_gpio = write_assessment(replay_measured, replay_report, out / 'pc-window-gpio.json',
+                                   signal=pin, transitions=expected, max_latency_s=.12)
+    replay_boundaries = write_segmentation(replay_measured, replay_report, replay_gpio,
+                                           out / 'pc-window-boundaries.json')
+    pc_finding = assess_pc_windows(boundaries, replay_boundaries, labels, replay_report,
+                                   measured['original_sha256'], measured['candidate_sha256'],
+                                   out / 'pc-window-histograms.json')
+    if pc_finding['status'] != 'diagnostic_only':
+        raise ValueError(f'Line/heap PC window NOT_VERIFIED: {pc_finding.get("reason")}')
+    summary = [(r['firmware'], r['command_index'], r['total_steps'],
+                r['distinct_pcs'], r['top_pcs'][:5]) for r in pc_finding['rows']]
+    print(f'::notice title=Arduino {fixture} UDR-to-GPIO PC windows (NOT costs)::'
+          f'{summary}; own-image PCs only, no source attribution')
     return finding
 
 
