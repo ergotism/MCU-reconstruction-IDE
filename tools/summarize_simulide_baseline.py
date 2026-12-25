@@ -62,7 +62,10 @@ def summarize_run(*, runner: Path, circuit: Path, original: Path, candidate: Pat
                 report[side]["sha256"] != reply.get("vcd_sha256") or
                 reply.get("serial_tx_hex") != report.get(f"serial_{side}_hex") or
                 any(reply.get(trace) != report.get(f"{trace[:-6]}_{side}") for trace in (
-                    "uart_rx_trace", "uart_rx_irq_trace", "uart_rx_enable_trace", "uart_tx_write_trace"))):
+                    "uart_rx_trace", "uart_rx_irq_trace", "uart_rx_enable_trace", "uart_tx_write_trace")) or
+                (report['runner_capabilities'].get('indirect_data_pre_rxen_trace') is True and
+                 (not isinstance(reply.get('indirect_data_pre_rxen_trace'), dict) or
+                  reply['indirect_data_pre_rxen_trace'] != report.get(f'indirect_data_{side}')))):
             raise BaselineError("Run firmware, UART, prepared circuit or VCD attestation differs")
     by_side = {}
     for side in ("original", "reconstructed"):

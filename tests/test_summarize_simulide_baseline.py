@@ -106,6 +106,25 @@ def test_report_cannot_invent_uart_or_vcd_evidence(tmp_path):
         summarize_run(**args)
 
 
+def test_indirect_trace_must_match_selected_fresh_run(tmp_path):
+    args, report, path = _fixture(tmp_path)
+    report['runner_capabilities']['indirect_data_pre_rxen_trace'] = True
+    for side, run in zip(('original', 'reconstructed'), report['runs']):
+        report[f'indirect_data_{side}'] = {'count': 1, 'events': [{'address': 0x200}]}
+        run['response']['indirect_data_pre_rxen_trace'] = report[f'indirect_data_{side}'].copy()
+    path.write_text(json.dumps(report))
+    assert summarize_run(**args)['status'] == 'mismatch'
+    report['indirect_data_reconstructed']['count'] = 2
+    path.write_text(json.dumps(report))
+    with pytest.raises(BaselineError, match='attestation'):
+        summarize_run(**args)
+    report['indirect_data_reconstructed']['count'] = 1
+    del report['runs'][0]['response']['indirect_data_pre_rxen_trace']
+    path.write_text(json.dumps(report))
+    with pytest.raises(BaselineError, match='attestation'):
+        summarize_run(**args)
+
+
 def test_optional_absent_experiment_never_becomes_measured(tmp_path):
     args, _, _ = _fixture(tmp_path)
     missing = {**args, 'label': 'variant', 'manifest': tmp_path / 'absent.json', 'required': False}

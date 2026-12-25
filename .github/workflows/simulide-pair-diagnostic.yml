@@ -9,6 +9,8 @@ on:
     paths:
       - '.github/workflows/simulide-pair-diagnostic.yml'
       - 'tools/compare_simulide_pair.py'
+      - 'tools/compare_indirect_startup.py'
+      - 'tests/test_compare_indirect_startup.py'
       - 'core/emulator/simulide_*.py'
       - 'tests/test_simulide_indirect_trace.py'
       - 'integrations/simulide_sr2/automation.patch'
@@ -80,7 +82,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_simulide_indirect_trace.py tests/test_ir_behavioral_cpp.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
+          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
             tail -n 110 "$RUNNER_TEMP/host-tests.log"
             echo "::error title=Host tests failed::$(tail -n 45 "$RUNNER_TEMP/host-tests.log" | tr '\n' ' ' | cut -c1-3800)"
             exit 1
@@ -197,6 +199,7 @@ jobs:
           import json, os
           from pathlib import Path
           from core.emulator.simulide_automation import require_uart_transcript
+          from tools.compare_indirect_startup import write_comparison as compare_indirect
           from tools.analyze_flash_copy_scale import write_analysis
           from tools.compare_simulide_pair import compare
           from tools.summarize_simulide_baseline import summarize_run
@@ -236,6 +239,14 @@ jobs:
                                        candidate=candidate, scenario=scenario,
                                        manifest=case / 'compare/comparison.json')
               observations.append((count, measured))
+              if count == 32:
+                  indirect = compare_indirect(measured, report, case / 'indirect-startup.json')
+                  if indirect['status'] != 'diagnostic_only':
+                      raise SystemExit(f'Independent AVR indirect startup NOT_VERIFIED: {indirect.get("reason")}')
+                  print(f'::notice title=Independent AVR indirect first-sample diagnostic::'
+                        f'prefix={indirect["bounded_matching_address_prefix"]}, '
+                        f'first={indirect["first_different_bounded_sample"]}; '
+                        f'no complete memory trace or causal timing claim')
               print(f'::notice title=Copy-scale {count} (not equivalence)::'
                     f'original-RXEN0-ps={measured["sides"]["original"]["rxen0_time_ps"]}, '
                     f'candidate-RXEN0-ps={measured["sides"]["reconstructed"]["rxen0_time_ps"]}, '
@@ -997,6 +1008,7 @@ jobs:
           import json, os
           from pathlib import Path
           from tools.build_ir_io_candidate import build
+          from tools.compare_indirect_startup import write_comparison as compare_indirect
           from tools.compare_simulide_pair import compare
           from tools.probe_avr_post_startup import attested_plan
           from tools.summarize_simulide_baseline import summarize_run
@@ -1085,6 +1097,14 @@ jobs:
           measured = candidate_measured
           post_manifest = json.loads((output / 'post-startup/comparison.json').read_text())
           observed = json.loads(Path(post_manifest['report_path']).read_text())
+          indirect = compare_indirect(measured, observed, output / 'indirect-startup.json')
+          if indirect['status'] != 'diagnostic_only':
+              raise SystemExit(f'I/O-readable indirect startup NOT_VERIFIED: {indirect.get("reason")}')
+          print(f'::notice title=Attested indirect AVR data comparison before RXEN0 (not causal)::'
+                f'count-delta={indirect["count_delta"]}, '
+                f'bounded-address-prefix={indirect["bounded_matching_address_prefix"]}, '
+                f'first-different-sample={indirect["first_different_bounded_sample"]}; '
+                f'not whole firmware memory or a cycle-cost measurement')
           for side in ('original', 'reconstructed'):
               trace = observed[f'indirect_data_{side}']
               print(f'::notice title=Measured indirect AVR data {side} before RXEN0 (not timing)::'
@@ -2356,6 +2376,8 @@ jobs:
             ${{ runner.temp }}/io-readable-candidate/io_candidate.cpp
             ${{ runner.temp }}/io-readable-candidate/post-startup-scenario.json
             ${{ runner.temp }}/io-readable-candidate/post-startup-evidence.json
+            ${{ runner.temp }}/io-readable-candidate/indirect-startup.json
+            ${{ runner.temp }}/flash-scale/32/indirect-startup.json
             ${{ runner.temp }}/io-readable-candidate/startup-baseline/**
             ${{ runner.temp }}/io-readable-candidate/product/**
             ${{ runner.temp }}/io-readable-candidate/post-startup/**
