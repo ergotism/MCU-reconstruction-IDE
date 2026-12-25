@@ -92,18 +92,21 @@ def _sample(spec: dict) -> dict:
 
 def train_and_check(training: list[dict], holdouts: list[dict], *,
                     prefixes: list[str] | None = None,
-                    targets: list[dict] | None = None) -> dict:
+                    targets: list[dict] | None = None,
+                    controls: list[dict] | None = None) -> dict:
     """Require two distinct known builds; validate matches on unseen build(s)."""
-    if len(training) < 2 or not holdouts or len(training) + len(holdouts) > 12:
+    if (len(training) < 2 or not holdouts or
+            len(training) + len(holdouts) + len(controls or []) > 12):
         raise ValueError('Two training builds and a separate holdout required (12 total max)')
-    samples = [_sample(s) for s in [*training, *holdouts]]
+    samples = [_sample(s) for s in [*training, *holdouts, *(controls or [])]]
     if (len({s['label'] for s in samples}) != len(samples) or
             len({s['hex_sha256'] for s in samples}) != len(samples)):
         raise ValueError('Training and held-out HEX must be distinct isolated builds')
     if prefixes is not None and (not isinstance(prefixes, list) or
                                  any(not isinstance(x, str) or not x for x in prefixes)):
         raise ValueError('Explicit symbol prefixes must be nonempty strings')
-    train, test = samples[:len(training)], samples[len(training):]
+    train, test = samples[:len(training)], samples[len(training):len(training) + len(holdouts)]
+    control_samples = samples[len(training) + len(holdouts):]
     names = set.intersection(*(set(s['symbols']) for s in train))
     catalog = []
     for name in sorted(names):
@@ -121,31 +124,32 @@ def train_and_check(training: list[dict], holdouts: list[dict], *,
     for name, pattern in catalog:
         by_bytes[pattern].append(name)
     catalog = [(name, pattern) for name, pattern in catalog if len(by_bytes[pattern]) == 1]
-    checks = []
-    for name, pattern in catalog:
-        for sample in test:
-            found = _positions(sample['image'], pattern)
-            known = sample['symbols'].get(name)
-            exact_known = (known is not None and
-                           _bytes(sample['image'], *known) == pattern and found == [known[0]])
-            checks.append({'symbol': name, 'training_bytes_sha256': hashlib.sha256(pattern).hexdigest(),
-                           'size': len(pattern), 'holdout': sample['label'],
-                           'matches_at_byte_addresses': found,
-                           'holdout_elf_exact_symbol_agrees': exact_known,
-                           'classification': ('elf_confirmed_exact' if exact_known else
-                                              'unattributed_hex_hit' if found else 'not_found'),
-                           'scope': 'Holdout ELF used for test only; HEX hit alone is not ownership proof'})
+    def check(sample: dict, name: str, pattern: bytes) -> dict:
+        found = _positions(sample['image'], pattern)
+        known = sample['symbols'].get(name)
+        exact_known = (known is not None and
+                       _bytes(sample['image'], *known) == pattern and found == [known[0]])
+        return {'symbol': name, 'training_bytes_sha256': hashlib.sha256(pattern).hexdigest(),
+                'size': len(pattern), 'sample': sample['label'],
+                'matches_at_byte_addresses': found,
+                'elf_exact_symbol_agrees': exact_known,
+                'classification': ('elf_confirmed_exact' if exact_known else
+                                   'unattributed_hex_hit' if found else 'not_found'),
+                'scope': 'Known-build ELF used for validation only; HEX hit alone is not ownership proof'}
+    checks = [check(sample, name, pattern) for name, pattern in catalog for sample in test]
+    control_checks = [check(sample, name, pattern) for name, pattern in catalog
+                      for sample in control_samples]
     validated = {name for name, _ in catalog
                  if any(c['symbol'] == name and c['classification'] == 'elf_confirmed_exact'
                         for c in checks)
                  and not any(c['symbol'] == name and c['classification'] == 'unattributed_hex_hit'
-                             for c in checks)}
+                             for c in [*checks, *control_checks])}
     # The export is deliberately bound to this training set and its holdout;
     # do not interpret it as a toolchain-independent library database.
     export = [{'training_elf_symbol': name, 'code_hex': pattern.hex(),
                'size': len(pattern),
                'training_hex_sha256': [sample['hex_sha256'] for sample in train],
-               'verified_holdouts': [c['holdout'] for c in checks
+               'verified_holdouts': [c['sample'] for c in checks
                                      if c['symbol'] == name and
                                      c['classification'] == 'elf_confirmed_exact']}
               for name, pattern in catalog if name in validated]
@@ -176,8 +180,10 @@ def train_and_check(training: list[dict], holdouts: list[dict], *,
             'samples': [{k: s[k] for k in ('label', 'hex_sha256', 'elf_sha256')}
                         for s in samples],
             'training_count': len(train), 'holdout_count': len(test),
+            'control_count': len(control_samples),
             'exact_multi_build_patterns': len(catalog), 'heldout_elf_validated_patterns': len(validated),
             'validated_fingerprints': export, 'holdout_checks': checks,
+            'control_checks': control_checks,
             'hex_only_targets': target_results,
             'scope': 'Exact pinned-build Flash bytes and ELF-grounded names only. '
                      'No address-independent matching, library attribution from HEX alone, '
@@ -190,7 +196,8 @@ def write_report(manifest: Path, output: Path) -> dict:
     try:
         report = train_and_check(payload['training'], payload['holdouts'],
                                  prefixes=payload.get('symbol_prefixes'),
-                                 targets=payload.get('hex_only_targets'))
+                                 targets=payload.get('hex_only_targets'),
+                                 controls=payload.get('controls'))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         report['reason'] = f'{type(exc).__name__}: {exc}'[:700]
     output.parent.mkdir(parents=True, exist_ok=True)

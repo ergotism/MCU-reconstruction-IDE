@@ -29,7 +29,8 @@ def test_multi_build_training_and_holdout_elf_ground_truth(tmp_path, monkeypatch
     right, _ = _sample(tmp_path, 'two', 16, pattern)
     held, _ = _sample(tmp_path, 'three', 24, pattern)
     target, _ = _sample(tmp_path, 'unknown', 40, pattern)
-    addresses = {'one': 8, 'two': 16, 'three': 24}
+    control, _ = _sample(tmp_path, 'control', 48, pattern)
+    addresses = {'one': 8, 'two': 16, 'three': 24, 'control': 48}
 
     def nm(args, **kwargs):
         if args[0] == 'avr-objcopy':
@@ -40,9 +41,11 @@ def test_multi_build_training_and_holdout_elf_ground_truth(tmp_path, monkeypatch
 
     monkeypatch.setattr(fp.subprocess, 'run', nm)
     report = fp.train_and_check([left, right], [held], prefixes=['HardwareSerial::'],
-                                targets=[{'label': 'unknown', 'hex': target['hex']}])
+                                targets=[{'label': 'unknown', 'hex': target['hex']}],
+                                controls=[control])
     assert report['status'] == 'diagnostic_only'
     assert report['exact_multi_build_patterns'] == 1
+    assert report['control_checks'][0]['classification'] == 'elf_confirmed_exact'
     assert report['validated_fingerprints'][0]['code_hex'] == pattern.hex()
     assert report['validated_fingerprints'][0]['verified_holdouts'] == ['three']
     check = report['holdout_checks'][0]
@@ -51,6 +54,12 @@ def test_multi_build_training_and_holdout_elf_ground_truth(tmp_path, monkeypatch
     assert report['hex_only_targets'][0]['patterns'][0]['matches_at_byte_addresses'] == [40]
     assert report['hex_only_targets'][0]['patterns'][0]['classification'] == 'exact_byte_candidate_not_proof'
     assert not report['equivalence_proven']
+    addresses['control'] = 50
+    wrong_control = fp.train_and_check([left, right], [held], controls=[control],
+                                      targets=[{'label': 'unknown', 'hex': target['hex']}])
+    assert wrong_control['control_checks'][0]['classification'] == 'unattributed_hex_hit'
+    assert wrong_control['validated_fingerprints'] == []
+    assert wrong_control['hex_only_targets'][0]['patterns'] == []
     # A byte hit without an ELF symbol at its position is not called library ownership.
     addresses['three'] = 50
     report = fp.train_and_check([left, right], [held], targets=[{'label': 'unknown', 'hex': target['hex']}])

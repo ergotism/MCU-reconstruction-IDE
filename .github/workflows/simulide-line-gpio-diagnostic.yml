@@ -11,6 +11,8 @@ on:
       - 'integrations/simulide_sr2/arduino_line_gpio_smoke/**'
       - 'integrations/simulide_sr2/arduino_line_gpio_static_smoke/**'
       - 'integrations/simulide_sr2/arduino_signature_empty/**'
+      - 'integrations/simulide_sr2/arduino_signature_read/**'
+      - 'integrations/simulide_sr2/arduino_signature_print/**'
       - 'integrations/simulide_sr2/arduino_poll_smoke/**'
       - 'tools/avr_library_fingerprints.py'
       - 'tests/test_avr_library_fingerprints.py'
@@ -111,7 +113,7 @@ jobs:
         run: |
           set -euo pipefail
           export ARDUINO_DIRECTORIES_DATA="$RUNNER_TEMP/arduino-uart/data"
-          for sketch in arduino_poll_smoke arduino_signature_empty; do
+          for sketch in arduino_poll_smoke arduino_signature_empty arduino_signature_read arduino_signature_print; do
             output="$RUNNER_TEMP/signatures/$sketch"
             mkdir -p "$output"
             timeout 360s "$RUNNER_TEMP/arduino-uart/bin/arduino-cli" compile \
@@ -139,6 +141,10 @@ jobs:
                   specimen('String-line-gpio', 'arduino-line-gpio', 'arduino_line_gpio_smoke'),
                   specimen('empty-sketch', 'signatures/arduino_signature_empty', 'arduino_signature_empty'),
               ],
+              'controls': [
+                  specimen('Serial-read-only', 'signatures/arduino_signature_read', 'arduino_signature_read'),
+                  specimen('Print-only', 'signatures/arduino_signature_print', 'arduino_signature_print'),
+              ],
               'symbol_prefixes': ['HardwareSerial::', 'Print::', '__vector_',
                                   '__do_copy_data', '__do_clear_bss'],
               'hex_only_targets': [{'label': 'experimental-convey15-reference',
@@ -149,7 +155,7 @@ jobs:
           result = write_report(path, root / 'signatures/report.json')
           if result['status'] != 'diagnostic_only':
               raise SystemExit(f'ELF/HEX library fingerprint pilot NOT_VERIFIED: {result.get("reason")}')
-          grouped = {label: [v for v in result['holdout_checks'] if v['holdout'] == label]
+          grouped = {label: [v for v in result['holdout_checks'] if v['sample'] == label]
                      for label in ('String-line-gpio', 'empty-sketch')}
           target = result['hex_only_targets'][0]['patterns']
           candidates = [(x['training_elf_symbol'], x['size'], x['matches_at_byte_addresses'])
@@ -158,6 +164,7 @@ jobs:
                 f'patterns={result["exact_multi_build_patterns"]}, '
                 f'heldout-validated={result["heldout_elf_validated_patterns"]}, '
                 f'target-exact-candidates={candidates[:8]}, '
+                f'controls={[(c["sample"], c["symbol"], c["classification"]) for c in result["control_checks"]][:12]}, '
                 f'holdouts={[(label, {kind: sum(c["classification"] == kind for c in checks) for kind in ("elf_confirmed_exact", "unattributed_hex_hit", "not_found")}) for label, checks in grouped.items()]}; '
                 f'only pinned-build exact bytes, no ownership or behavioral claims')
           PY
