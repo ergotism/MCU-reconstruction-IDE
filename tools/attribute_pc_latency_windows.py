@@ -50,20 +50,34 @@ def attribute_window_lines(candidate: Path, source: Path, windows: dict, output:
             ranked = row['top_pcs']
             attribution = attribute_lines(ranked, [locations[item['pc_word']] for item in ranked],
                                           source_text, source_filename=source.name)
+            tail = None
+            if len(ranked) > 128:
+                later = ranked[128:512]
+                tail = attribute_lines(later, [locations[item['pc_word']] for item in later],
+                                       source_text, source_filename=source.name)
             selected.append({'command_index': row['command_index'],
                              'total_steps': row['total_steps'],
-                             'other_steps_not_in_top_128': row['other_steps'],
+                             'other_steps_not_in_top_128': row['other_steps'] if len(ranked) <= 128 else None,
+                             'other_steps_not_in_ranked_list': row['other_steps'],
                              'ranked_pc_steps': attribution['ranked_pc_steps'],
                              'mapped_cpp_steps': attribution['mapped_cpp_steps'],
                              'exact_ir_comment_steps': attribution['exact_ir_comment_steps'],
                              'unmapped_ranked_steps': attribution['unmapped_steps'],
                              'top_ir_addresses': attribution['top_ir_addresses'][:8],
-                             'top_cpp_lines': attribution['top_cpp_lines'][:8]})
+                             'top_cpp_lines': attribution['top_cpp_lines'][:8],
+                             **({'rank_129_512': {
+                                 'ranked_pc_steps': tail['ranked_pc_steps'],
+                                 'mapped_cpp_steps': tail['mapped_cpp_steps'],
+                                 'unmapped_steps': tail['unmapped_steps'],
+                                 'top_cpp_lines': tail['top_cpp_lines'][:8],
+                                 'top_ir_addresses': tail['top_ir_addresses'][:8]}}
+                                if tail is not None else {})})
         report.update(status='diagnostic_only', candidate_sha256=digest,
                       debug_flash_identical=True, source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
                       windows=selected,
-                      scope='Only top-128 candidate PC steps per selected UART-to-GPIO window, '
-                            'separate -g ELF with identical program Flash, exact DWARF file/line and '
+                      scope='Only bounded top-ranked candidate PC steps per selected UART-to-output window; '
+                            'ranks 129..512 reported separately when present. '
+                            'Separate -g ELF with identical program Flash, exact DWARF file/line and '
                             'IR comment on that line. Other steps remain unclassified. '
                             'No per-line time, call stack, parser cost, hardware identity or equivalence.')
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:

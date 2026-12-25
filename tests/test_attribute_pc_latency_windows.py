@@ -18,6 +18,25 @@ def _inputs(tmp_path):
     return candidate, source, windows
 
 
+def test_additional_pc_ranks_get_separate_exact_flash_line_associations(tmp_path, monkeypatch):
+    candidate, source, windows = _inputs(tmp_path)
+    windows['rows'][0]['top_pcs'] = [{'pc_word': pc, 'steps': 1} for pc in range(129)]
+    windows['rows'][0]['total_steps'] = 131
+    monkeypatch.setattr(mod, 'identical_flash', lambda a, b: True)
+    def fake(args, **_):
+        if args[0] == 'avr-addr2line':
+            return SimpleNamespace(stdout=(f'f\n{source}:2\n' * (len(args) - 5)))
+        return SimpleNamespace(stdout='')
+    monkeypatch.setattr(mod.subprocess, 'run', fake)
+    result = mod.attribute_window_lines(candidate, source, windows, tmp_path / 'extended')
+    assert result['status'] == 'diagnostic_only'
+    assert result['windows'][0]['rank_129_512']['ranked_pc_steps'] == 1
+    assert result['windows'][0]['rank_129_512']['mapped_cpp_steps'] == 1
+    assert result['windows'][0]['rank_129_512']['top_ir_addresses'] == [('0374', 1)]
+    assert result['windows'][0]['other_steps_not_in_top_128'] is None
+    assert result['windows'][0]['other_steps_not_in_ranked_list'] == 2
+
+
 def test_exact_debug_flash_and_dwarf_are_required(tmp_path, monkeypatch):
     candidate, source, windows = _inputs(tmp_path)
     monkeypatch.setattr(mod, 'identical_flash', lambda a, b: True)

@@ -128,7 +128,7 @@ jobs:
             echo "::error title=G26 PC-slice diagnostic NOT_VERIFIED::$(tail -n 12 evidence/g26-pc-slices.log | tr '\n' ' ' | cut -c1-2800)"
           fi
           if test -f evidence/terminal-gpio-contract/pc-top512/summary.json; then
-            echo "::notice title=G26 candidate top-512 PC coverage (NOT costs)::$(jq -c '{candidate_sha256, commands: [.commands[] | {command, total_steps, top128_other_steps, top512_other_steps, top512_distinct_pcs, mapped_cpp_steps, top_cpp_lines: .top_cpp_lines[:4]}]}' evidence/terminal-gpio-contract/pc-top512/summary.json | cut -c1-3500)"
+            echo "::notice title=G26 candidate top-512 PC coverage (NOT costs)::$(jq -c '{candidate_sha256, commands: [.commands[] | {command, total_steps, top128_other_steps, top512_other_steps, top512_distinct_pcs, mapped_cpp_steps, rank_129_512: {ranked_pc_steps: .rank_129_512.ranked_pc_steps, mapped_cpp_steps: .rank_129_512.mapped_cpp_steps, top_cpp_lines: .rank_129_512.top_cpp_lines[:5]}}]}' evidence/terminal-gpio-contract/pc-top512/summary.json | cut -c1-3500)"
           elif test -f evidence/g26-pc-top512.log; then
             echo "::error title=G26 top-512 diagnostic NOT_VERIFIED::$(tail -n 12 evidence/g26-pc-top512.log | tr '\n' ' ' | cut -c1-2800)"
           fi
@@ -1737,7 +1737,8 @@ jobs:
                                    'top512_other_steps': b['other_steps'],
                                    'top512_distinct_pcs': b['distinct_pcs'],
                                    'mapped_cpp_steps': mapped['windows'][i]['mapped_cpp_steps'],
-                                   'top_cpp_lines': mapped['windows'][i]['top_cpp_lines'][:8]}
+                                   'top_cpp_lines': mapped['windows'][i]['top_cpp_lines'][:8],
+                                   'rank_129_512': mapped['windows'][i].get('rank_129_512')}
                                   for i, (a, b) in enumerate(zip(prior, current))]}
           (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
           print('G26 top-512 candidate own-HEX coverage, NOT instruction costs:', summary)
