@@ -1033,6 +1033,7 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
             architecture=str(prof.get("architecture", "unknown")),
         )
         self.disasm_meta = None
+        self.dock_terminal.clear_io_test_lines()
         self._set_raw_asm("")
         self._clear_skeletons()
         self.cpp_editor.clear()
@@ -1060,6 +1061,7 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
             return
 
         self.current_project_dir = self.pm.current_project_dir
+        self.dock_terminal.clear_io_test_lines()  # never carry test commands between projects
         proj_mcu = str(meta.get("target_mcu", self.current_mcu))
         if proj_mcu in MCU_PROFILES:
             self.current_mcu = proj_mcu
@@ -2038,7 +2040,9 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
                 "Для SR2: вход — подключённый Voltage Source -outPin; каналы — точные pinid. "
                 "Для UART0 добавьте в схему SerialTerm и поле serial: terminal_id, baudrate, "
                 "inputs [{time_s, text}], capture_from_s, required_outputs. "
-                "UART подключается к MCU RX/TX, а не к физическому COM-порту:",
+                "UART подключается к MCU RX/TX, а не к физическому COM-порту. "
+                "При командах, добавленных кнопкой «В I/O-тест» в панели терминала, "
+                "строки и времена из JSON заменяются расписанием после наблюдаемого startup-маркера:",
                 json.dumps(example, ensure_ascii=False, indent=2))
             if not ok:
                 return
@@ -2056,6 +2060,20 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
                 scenario_path.write_text(json.dumps(scenario, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         except (ValueError, OSError) as exc:
             QMessageBox.warning(self, "SimulIDE I/O", f"Некорректный сценарий: {exc}")
+            return
+        draft = self.dock_terminal.io_test_lines
+        if draft:
+            marker, ok = QInputDialog.getText(
+                self, "Наблюдаемый startup-маркер",
+                "Введите точный ASCII-фрагмент, который обе прошивки выводят ДО команд. "
+                "RXEN0 и этот маркер проверяются отдельно; время готовности не предполагается:")
+            if not ok:
+                return
+            self._start_worker(
+                "simulide_auto_verify_terminal", "Проверка терминальных строк после startup…",
+                runner=runner, circuit=setup[0], circ_id=setup[1], mcu_type=self.current_mcu,
+                original_hex=original, reconstructed_hex=reconstructed, scenario=scenario,
+                commands=draft, marker=marker, output_dir=self.current_project_dir / "verification" / "simulide")
             return
         self._start_worker(
             "simulide_auto_verify", "Автоматическая проверка I/O в управляемой SimulIDE…",

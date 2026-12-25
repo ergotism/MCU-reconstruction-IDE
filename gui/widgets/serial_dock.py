@@ -45,6 +45,7 @@ class SerialDockWidget(QDockWidget):
             Qt.DockWidgetArea.BottomDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea
         )
         self._pal = get_editor_palette(theme_name)
+        self._io_test_lines: list[str] = []  # draft only; never transmitted to a COM port
 
         self.serial_client = SerialClient(self)
         self.serial_client.data_received.connect(self._on_data_received)
@@ -128,10 +129,18 @@ class SerialDockWidget(QDockWidget):
 
         self.send_btn = QPushButton(tr("btn_send"))
         self.send_btn.clicked.connect(self.send_data)
+        self.io_test_btn = QPushButton("В I/O-тест")
+        self.io_test_btn.setToolTip("Добавить ASCII-строку с завершением LF в отдельный автоматический тест; COM-порт не используется")
+        self.io_test_btn.clicked.connect(self.queue_io_test_line)
+        self.io_test_clear_btn = QPushButton("Сброс I/O")
+        self.io_test_clear_btn.setToolTip("Удалить только подготовленные команды I/O-теста; журнал и COM-порт не менять")
+        self.io_test_clear_btn.clicked.connect(self.clear_io_test_lines)
 
         bottom_bar.addWidget(self.send_input)
         bottom_bar.addWidget(self.hex_send_chk)
         bottom_bar.addWidget(self.send_btn)
+        bottom_bar.addWidget(self.io_test_btn)
+        bottom_bar.addWidget(self.io_test_clear_btn)
 
         layout.addLayout(bottom_bar)
         self.setWidget(container)
@@ -197,6 +206,28 @@ class SerialDockWidget(QDockWidget):
                 self._append_log(f"[INFO] Connected to {port} @ {baud} bps\n", color=self._pal["term_ok"])
             else:
                 self._append_log(f"[ERROR] Failed to connect: {err}\n", color=self._pal["term_err"])
+
+    @property
+    def io_test_lines(self) -> list[str]:
+        return self._io_test_lines[:]
+
+    def clear_io_test_lines(self) -> None:
+        self._io_test_lines.clear()
+
+    def queue_io_test_line(self) -> None:
+        """Draft a terminal command for the managed runner, never physical TX."""
+        text = self.send_input.text()
+        if (self.hex_send_chk.isChecked() or not text or len(text) > 255 or
+                not text.isascii() or any(ord(c) < 32 or ord(c) > 126 for c in text) or
+                len(self._io_test_lines) >= 100 or
+                sum(len(x) for x in self._io_test_lines) + len(text) + 1 > 4096):
+            self._append_log("[I/O TEST] Нужна ASCII-строка (без HEX), до 100 команд/4096 байт.\n",
+                             color=self._pal["term_err"])
+            return
+        self._io_test_lines.append(text + "\n")
+        self._append_log(f"[I/O TEST {len(self._io_test_lines)}] {text} (LF; не отправлено в COM)\n",
+                         color=self._pal["term_info"])
+        self.send_input.clear()
 
     def send_data(self):
         """Отправка данных (ASCII строка или HEX массив)."""

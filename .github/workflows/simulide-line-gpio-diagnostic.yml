@@ -19,6 +19,8 @@ on:
       - 'tests/test_avr_library_fingerprints.py'
       - 'integrations/simulide_sr2/automation.patch'
       - 'tools/probe_arduino_line_gpio.py'
+      - 'tools/verify_terminal_draft.py'
+      - 'tests/test_verify_terminal_draft.py'
       - 'tests/test_probe_arduino_line_gpio.py'
       - 'tools/profile_pc_latency_windows.py'
       - 'tests/test_profile_pc_latency_windows.py'
@@ -195,6 +197,64 @@ jobs:
           PY
           python tools/probe_arduino_line_gpio.py --root "$RUNNER_TEMP" --fixture string
           python tools/probe_arduino_line_gpio.py --root "$RUNNER_TEMP" --fixture static
+      - name: Send typed terminal drafts after measured marker on two independent AVR fixtures
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from tools.assess_terminal_gpio_contract import write_assessment
+          from tools.verify_terminal_draft import verify_terminal_draft
+          root = Path(os.environ['RUNNER_TEMP'])
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          circuit = root / 'pair-setup/circuit.sim1'
+          mcu = 'mega2560-63'
+          pin = f'{mcu}-PORTD7'
+          base = {'duration_s': .6, 'tolerance_s': .00002, 'inputs': [],
+                  'channels': {pin: pin, f'{mcu}-PORTE1': f'{mcu}-PORTE1'},
+                  'serial': {'terminal_id': 'SerialTerm-901', 'baudrate': 115200,
+                             'capture_from_s': 0, 'inputs': [],
+                             'required_outputs': ['READY', 'G26: axis 0 driver=OFF',
+                                                  'G26: axis 0 driver=ON']}}
+          for label, folder, filename in (
+                  ('string', 'arduino-line-gpio', 'arduino_line_gpio_smoke.ino.hex'),
+                  ('static', 'arduino-line-gpio-static', 'arduino_line_gpio_static_smoke.ino.hex')):
+              out = root / folder / 'terminal-draft'
+              result = verify_terminal_draft(
+                  runner=runner, circuit=circuit, circ_id=mcu, mcu='atmega2560',
+                  original=root / folder / 'output' / filename,
+                  candidate=root / folder / 'reconstruction/candidate.hex',
+                  base=base, commands=['G26 S0 P0\n', 'G26 S1 P0\n'],
+                  marker='READY', output=out)
+              report = result['report']
+              from tools.summarize_simulide_baseline import summarize_run
+              measured = summarize_run(
+                  runner=runner, circuit=circuit, original=root / folder / 'output' / filename,
+                  candidate=root / folder / 'reconstruction/candidate.hex',
+                  scenario=Path(result['scenario_path']),
+                  manifest=out / 'terminal-pair/comparison.json')
+              expected = [
+                  {'input_index': 0, 'before': 0, 'after': 1,
+                   'uart_response': 'G26: axis 0 driver=OFF'},
+                  {'input_index': 1, 'before': 1, 'after': 0,
+                   'uart_response': 'G26: axis 0 driver=ON'}]
+              finding = write_assessment(measured, report, out / 'assessment.json',
+                                         signal=pin, transitions=expected, max_latency_s=.12)
+              if (finding['status'] != 'diagnostic_only' or
+                      not all(finding['sides'][side]['observed'] for side in ('original', 'reconstructed'))):
+                  raise SystemExit(f'{label}: selected UART/GPIO not observed after measured marker')
+              schedule = json.loads(Path(result['scenario_path']).read_text())
+              evidence = json.loads(Path(result['readiness_path']).read_text())
+              assert round(schedule['serial']['inputs'][0]['time_s'] * 1e12) > evidence['threshold_ps']
+              print(f'::notice title={label} terminal-draft startup gated AVR pair (not equivalence)::'
+                    f'first-input={evidence["first_input_s"]}, '
+                    f'original-sha={measured["original_sha256"]}, candidate-sha={measured["candidate_sha256"]}, '
+                    f'UART-match={report["serial_matched"]}, VCD-mismatches={report["mismatch_count"]}; '
+                    f'selected outputs observed, no whole-firmware PASS')
+          PY
       - name: Retain selected evidence even on failure
         if: always()
         uses: actions/upload-artifact@v4

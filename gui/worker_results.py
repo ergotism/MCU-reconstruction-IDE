@@ -487,15 +487,18 @@ class WorkerResultsMixin:
 
         elif w_type == "simulide_auto_verify":
             report = res["report"]
+            terminal_evidence = (f"\nРасписание после наблюдаемого маркера: {res['scenario_path']}"
+                                 f"\nBaseline и граница готовности: {res['readiness_path']}"
+                                 if res.get('terminal_draft') else '')
             if report["mismatch_count"]:
                 title = f"SimulIDE I/O: различия ({report['mismatch_count']})"
                 QMessageBox.warning(self, title,
                     json.dumps(report["mismatches"][:12], ensure_ascii=False, indent=2)
-                    + f"\n\nОтчёт: {res['report_path']}")
+                    + f"\n\nОтчёт: {res['report_path']}" + terminal_evidence)
             elif report["inconclusive"]:
                 title = "SimulIDE I/O: неопределённо"
                 QMessageBox.warning(self, title, "Недостаточно наблюдений/есть неопределённые каналы.\n"
-                                    + f"Отчёт: {res['report_path']}")
+                                    + f"Отчёт: {res['report_path']}" + terminal_evidence)
             else:
                 title = "SimulIDE I/O: выбранные наблюдения совпали"
                 observations = ("выбранные цифровые каналы и UART-ответы"
@@ -503,7 +506,7 @@ class WorkerResultsMixin:
                 QMessageBox.information(self, title,
                     f"Два изолированных запуска выполнили один сценарий; совпали {observations}. "
                     "Это не доказательство полной эквивалентности.\n"
-                    + f"Отчёт: {res['report_path']}")
+                    + f"Отчёт: {res['report_path']}" + terminal_evidence)
             self.statusBar().showMessage(title)
 
         elif w_type == "simulide_vcd_compare":
