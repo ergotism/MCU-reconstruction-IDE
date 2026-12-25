@@ -1392,6 +1392,15 @@ jobs:
                 f'unchanged product, no all-I/O equivalence')
           PY
           cat "$RUNNER_TEMP/mega-stack-trial.log"
+      - name: Retain Mega stack trial failure reason in check annotations
+        if: failure()
+        shell: bash
+        run: |
+          if test -f "$RUNNER_TEMP/mega-stack-trial.log"; then
+            echo "::error title=Mega stack trial diagnostic::$(tail -n 12 "$RUNNER_TEMP/mega-stack-trial.log" | tr '\n' ' ' | cut -c1-2800)"
+          else
+            echo "::error title=Mega stack trial diagnostic::No trial log was created; runner or shell failed before Python."
+          fi
       - name: Isolate terminal-to-GPIO contract in independent AVR firmware
         env:
           QT_QPA_PLATFORM: offscreen
