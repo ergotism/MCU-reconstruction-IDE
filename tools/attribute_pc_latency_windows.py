@@ -35,7 +35,7 @@ def attribute_window_lines(candidate: Path, source: Path, windows: dict, output:
         if not identical_flash(candidate, extracted):
             raise ValueError('Separately compiled debug ELF Flash differs from observed HEX')
         pcs = sorted({entry['pc_word'] for row in rows for entry in row['top_pcs']})
-        if (not pcs or len(pcs) > 1024 or any(type(pc) is not int or pc < 0 for pc in pcs)):
+        if (not pcs or len(pcs) > 4096 or any(type(pc) is not int or pc < 0 for pc in pcs)):
             raise ValueError('Unbounded or invalid candidate PC list')
         response = subprocess.run([addr2line, '-f', '-C', '-e', str(elf),
                                    *(f'0x{pc * 2:x}' for pc in pcs)],
@@ -55,6 +55,11 @@ def attribute_window_lines(candidate: Path, source: Path, windows: dict, output:
                 later = ranked[128:512]
                 tail = attribute_lines(later, [locations[item['pc_word']] for item in later],
                                        source_text, source_filename=source.name)
+            deep = None
+            if len(ranked) > 512:
+                additional = ranked[512:2048]
+                deep = attribute_lines(additional, [locations[item['pc_word']] for item in additional],
+                                       source_text, source_filename=source.name)
             selected.append({'command_index': row['command_index'],
                              'total_steps': row['total_steps'],
                              'other_steps_not_in_top_128': row['other_steps'] if len(ranked) <= 128 else None,
@@ -71,12 +76,19 @@ def attribute_window_lines(candidate: Path, source: Path, windows: dict, output:
                                  'unmapped_steps': tail['unmapped_steps'],
                                  'top_cpp_lines': tail['top_cpp_lines'][:8],
                                  'top_ir_addresses': tail['top_ir_addresses'][:8]}}
-                                if tail is not None else {})})
+                                if tail is not None else {}),
+                             **({'rank_513_2048': {
+                                 'ranked_pc_steps': deep['ranked_pc_steps'],
+                                 'mapped_cpp_steps': deep['mapped_cpp_steps'],
+                                 'unmapped_steps': deep['unmapped_steps'],
+                                 'top_cpp_lines': deep['top_cpp_lines'][:8],
+                                 'top_ir_addresses': deep['top_ir_addresses'][:8]}}
+                                if deep is not None else {})})
         report.update(status='diagnostic_only', candidate_sha256=digest,
                       debug_flash_identical=True, source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
                       windows=selected,
                       scope='Only bounded top-ranked candidate PC steps per selected UART-to-output window; '
-                            'ranks 129..512 reported separately when present. '
+                            'ranks 129..512 and 513..2048 reported separately when present. '
                             'Separate -g ELF with identical program Flash, exact DWARF file/line and '
                             'IR comment on that line. Other steps remain unclassified. '
                             'No per-line time, call stack, parser cost, hardware identity or equivalence.')

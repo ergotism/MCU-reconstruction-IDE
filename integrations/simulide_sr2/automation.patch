@@ -447,7 +447,7 @@ index 0000000..c4d86cc
 +            {"uart_rx_enable_trace", true}, {"indirect_data_pre_rxen_trace", true},
 +            {"physical_sp_samples", true}, {"flash_identity", true},
 +            {"selected_flash_pc_watch", true}, {"bounded_pc_time_windows", true},
-+            {"bounded_pc_time_windows_512", true},
++            {"bounded_pc_time_windows_512", true}, {"bounded_pc_time_windows_2048", true},
 +            {"mcus", QJsonArray{"atmega328p", "atmega2560"}}};
 +        std::printf("%s\n", QJsonDocument(caps).toJson(QJsonDocument::Compact).constData());
 +        return 0;
@@ -603,8 +603,8 @@ index 0000000..c4d86cc
 +    const QJsonArray timeWindowRequest = windowValue.toArray();
 +    const QJsonValue topLimitValue = scenario.value("pc_time_top_limit");
 +    if (!topLimitValue.isUndefined() && (timeWindowRequest.isEmpty() || !topLimitValue.isDouble()
-+        || topLimitValue.toDouble() != 512)) return fail("Invalid PC window top limit");
-+    const int pcTimeTopLimit = topLimitValue.isUndefined() ? 128 : 512;
++        || (topLimitValue.toDouble() != 512 && topLimitValue.toDouble() != 2048))) return fail("Invalid PC window top limit");
++    const int pcTimeTopLimit = topLimitValue.isUndefined() ? 128 : int(topLimitValue.toDouble());
 +    QVector<QPair<quint64,quint64>> timeWindowBounds;
 +    for (const auto &item : timeWindowRequest) {
 +        if (!item.isObject() || item.toObject().size() != 2) return fail("Invalid PC time window object");
@@ -1030,7 +1030,7 @@ index 0000000..c4d86cc
 +        }
 +        QJsonObject windowReply{{"requested", timeWindowRequest}, {"windows", results},
 +            {"scope", QString("Selected AVR PC before step, explicit simulated-time windows; top %1 PCs and residual steps. Not full path, call stack, source cost, I/O causality or equivalence").arg(pcTimeTopLimit)}};
-+        if (pcTimeTopLimit == 512) windowReply.insert("top_limit", pcTimeTopLimit);
++        if (pcTimeTopLimit != 128) windowReply.insert("top_limit", pcTimeTopLimit);
 +        reply.insert("bounded_pc_time_windows", windowReply);
 +    }
 +    if (!watchRequested.isEmpty()) {

@@ -70,7 +70,7 @@ def validate_pc_time_windows(reply: dict, requested: list[dict], flash_words: in
     """Attest complete counters and bounded sparse PCs, not execution causality."""
     value = reply.get('bounded_pc_time_windows')
     if (not isinstance(value, dict) or value.get('requested') != requested or
-            type(top_limit) is not int or top_limit not in (128, 512) or
+            type(top_limit) is not int or top_limit not in (128, 512, 2048) or
             type(value.get('top_limit', 128)) is not int or
             value.get('top_limit', 128) != top_limit or
             not isinstance(value.get('windows'), list) or len(value['windows']) != len(requested) or
@@ -632,9 +632,9 @@ def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
             checked.append({'start_s': float(start), 'end_s': float(end)})
         plan['pc_time_windows'] = checked
     if 'pc_time_top_limit' in scenario:
-        if 'pc_time_windows' not in plan or type(scenario['pc_time_top_limit']) is not int or scenario['pc_time_top_limit'] != 512:
-            raise SimulIDEError('pc_time_top_limit: только явный top-512 при запрошенных PC-окнах.')
-        plan['pc_time_top_limit'] = 512
+        if 'pc_time_windows' not in plan or type(scenario['pc_time_top_limit']) is not int or scenario['pc_time_top_limit'] not in (512, 2048):
+            raise SimulIDEError('pc_time_top_limit: только явный top-512/2048 при запрошенных PC-окнах.')
+        plan['pc_time_top_limit'] = scenario['pc_time_top_limit']
     if "watch_flash_byte_addresses" in scenario:
         addresses = scenario["watch_flash_byte_addresses"]
         if (not isinstance(addresses, list) or not 1 <= len(addresses) <= 16 or
@@ -762,8 +762,8 @@ class SimulIDEAutomation:
             raise SimulIDEError("Runner не поддерживает наблюдение выбранных Flash PC.")
         if 'pc_time_windows' in scenario and caps.get('bounded_pc_time_windows') is not True:
             raise SimulIDEError('Runner не поддерживает ограниченные временные окна PC.')
-        if 'pc_time_top_limit' in scenario and caps.get('bounded_pc_time_windows_512') is not True:
-            raise SimulIDEError('Runner не подтвердил расширенный top-512 для PC-окон.')
+        if 'pc_time_top_limit' in scenario and caps.get(f"bounded_pc_time_windows_{scenario['pc_time_top_limit']}") is not True:
+            raise SimulIDEError('Runner не подтвердил расширенный PC-лимит для окон.')
         source = Path(circuit).resolve()
         inventory = inspect_circuit(source)
         plan = validate_scenario(scenario, inventory, circ_id)
