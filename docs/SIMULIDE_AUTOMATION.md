@@ -68,6 +68,18 @@ RXEN0 назначены на **0,024961/0,025268 с**, полный UART и в�
 fail-closed host-тесты прошли в
 [CI 51838332758](https://github.com/ergotism/MCU-reconstruction-IDE/actions/runs/51838332758).
 Это проверки двух выбранных AVR-примеров, не гарантия произвольной схемы.
+В [CI 51839411316](https://github.com/ergotism/MCU-reconstruction-IDE/actions/runs/51839411316)
+новый opt-in UART-временной контракт на тех же fixtures подтвердил, что
+тексты совпали, но TX-время **вне 20 мкс**: теперь отчёт содержит **325
+VCD-различий и 1 агрегированное UART-временное различие** на каждом примере
+(всего 326), а не ошибочный PASS по совпадающим строкам. Проверки host
+[51839411325](https://github.com/ergotism/MCU-reconstruction-IDE/actions/runs/51839411325),
+основной двух-HEX replay
+[51839411270](https://github.com/ergotism/MCU-reconstruction-IDE/actions/runs/51839411270)
+и managed SR2 smoke
+[51839411310](https://github.com/ergotism/MCU-reconstruction-IDE/actions/runs/51839411310)
+успешны. Это всё ещё сравнение выбранных наблюдаемых каналов и байтов,
+не доказательство причинности, всех команд или полной эквивалентности.
 
 Пример только для тестовой схемы Mega с `CircId=mega2560-63` и
 `SerialTerm-901`. Подставьте точные IDs **своей** схемы; простой копипаст не
