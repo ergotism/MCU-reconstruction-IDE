@@ -147,6 +147,11 @@ jobs:
           elif test -f evidence/info-speed-terminal-draft.log; then
             echo "::error title=Post-marker I6/G5 terminal NOT_VERIFIED::$(tail -n 12 evidence/info-speed-terminal-draft.log | tr '\n' ' ' | cut -c1-2600)"
           fi
+          if test -f evidence/paced-info-speed/summary.json; then
+            echo "::notice title=I6/G5 longer-gap control (NOT parser costs)::$(jq -c '{gaps_s,first_input_s,full_uart_match,first_response_shift_ps,second_response_shift_ps,second_udr_to_tx_write_shift_ps,relative_to_short_gap_ps}' evidence/paced-info-speed/summary.json | cut -c1-2700)"
+          elif test -f evidence/paced-info-speed.log; then
+            echo "::error title=I6/G5 longer-gap NOT_VERIFIED::$(tail -n 12 evidence/paced-info-speed.log | tr '\n' ' ' | cut -c1-2500)"
+          fi
           if test -f evidence/terminal-gpio-contract/pc-top2048/summary.json; then
             echo "::notice title=G26 candidate top-2048 PC coverage (NOT costs)::$(jq -c '{candidate_sha256, commands: [.commands[] | {command, total_steps, top512_other_steps, top2048_other_steps, top2048_distinct_pcs, mapped_cpp_steps, rank_513_2048: {ranked_pc_steps: .rank_513_2048.ranked_pc_steps, mapped_cpp_steps: .rank_513_2048.mapped_cpp_steps, top_cpp_lines: .rank_513_2048.top_cpp_lines[:5]}}]}' evidence/terminal-gpio-contract/pc-top2048/summary.json | cut -c1-3500)"
           elif test -f evidence/g26-pc-top2048.log; then
@@ -1684,6 +1689,69 @@ jobs:
           print('I6/G5 terminal draft on reconstructed HEX, NOT equivalence:', summary)
           PY
           cat "$RUNNER_TEMP/info-speed-terminal-draft.log"
+      - name: Pace I6 and G5 inputs farther apart with the same two attested HEXs
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' > "$RUNNER_TEMP/paced-info-speed.log" 2>&1
+          import json, os
+          from pathlib import Path
+          from tools.summarize_simulide_baseline import summarize_run
+          from tools.segment_uart_tx_path import write_segmentation
+          from tools.verify_terminal_draft import verify_terminal_draft
+          root = Path(os.environ['RUNNER_TEMP'])
+          out = root / 'paced-info-speed'
+          baseline = json.loads((root / 'info-speed-terminal-draft/summary.json').read_text())
+          prior = json.loads((root / 'terminal-gpio-contract/scenario.json').read_text())
+          prior.pop('watch_flash_byte_addresses', None)
+          prior['duration_s'] = .6
+          prior['serial']['required_outputs'] = [
+              'convey15 v2.4.0', 'convey15 v2.4.0', 'G5: speed=1000']
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          circuit = root / 'pair-setup/circuit.sim1'
+          original = root / 'reference/convey15.hex'
+          candidate = root / 'current-candidate/candidate.hex'
+          result = verify_terminal_draft(
+              runner=runner, circuit=circuit, circ_id='mega2560-63', mcu='atmega2560',
+              original=original, candidate=candidate, base=prior,
+              commands=['I6\n', 'G5 S1000\n'], marker='convey15 v2.4.0',
+              response_fragments=['convey15 v2.4.0', 'G5: speed=1000'],
+              gap_s=.4, output=out)
+          measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                                   candidate=candidate, scenario=Path(result['scenario_path']),
+                                   manifest=out / 'terminal-pair/comparison.json')
+          path = write_segmentation(measured, result['report'], result['command_response_windows'],
+                                    out / 'uart-path.json')
+          scheduled = json.loads(Path(result['scenario_path']).read_text())
+          actual_gap = (scheduled['serial']['inputs'][1]['time_s'] -
+                        scheduled['serial']['inputs'][0]['time_s'])
+          old = baseline['uart_path_candidate_minus_original_ps']
+          new = path.get('candidate_minus_original_ps', [])
+          if (path['status'] != 'diagnostic_only' or
+                  result['report']['serial_matched'] is not True or
+                  round(actual_gap, 6) != .4 or
+                  len(new) != 2 or len(old) != 2 or
+                  baseline['first_input_s'] != json.loads(Path(result['readiness_path']).read_text())['first_input_s'] or
+                  measured['candidate_sha256'] != path['candidate_sha256']):
+              raise SystemExit(f'Paced I6/G5 NOT_VERIFIED or changed negative control: {path.get("reason")}')
+          summary = {'status': 'diagnostic_only', 'equivalence_proven': False,
+                     'gaps_s': {'short': .15, 'paced': actual_gap},
+                     'first_input_s': baseline['first_input_s'],
+                     'full_uart_match': result['report']['serial_matched'],
+                     'first_response_shift_ps': new[0]['first_fragment_tx_write_ps'],
+                     'second_response_shift_ps': new[1]['first_fragment_tx_write_ps'],
+                     'second_udr_to_tx_write_shift_ps': new[1]['udr_read_to_tx_write_ps'],
+                     'relative_to_short_gap_ps': [
+                         new[i]['udr_read_to_tx_write_ps'] - old[i]['udr_read_to_tx_write_ps']
+                         for i in range(2)],
+                     'scope': 'Changed inter-command spacing on same HEXs; '
+                              'does not isolate parser, ISR or source-code cost'}
+          (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print('I6/G5 paced independent runs, NOT equivalence:', summary)
+          PY
+          cat "$RUNNER_TEMP/paced-info-speed.log"
       - name: Replay attested G26 UART-to-GPIO windows with per-image bounded PC histograms
         env:
           QT_QPA_PLATFORM: offscreen
@@ -4040,6 +4108,8 @@ jobs:
             ${{ runner.temp }}/g26-terminal-draft/**
             ${{ runner.temp }}/info-speed-terminal-draft.log
             ${{ runner.temp }}/info-speed-terminal-draft/**
+            ${{ runner.temp }}/paced-info-speed.log
+            ${{ runner.temp }}/paced-info-speed/**
             ${{ runner.temp }}/return-pop-o2-g26/**
             ${{ runner.temp }}/mega-return-pop-trial.log
             ${{ runner.temp }}/return-pop-uart.log
