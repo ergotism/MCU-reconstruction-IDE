@@ -1722,9 +1722,12 @@ jobs:
           exact_tx = (report['serial_matched'] is True and
                       timing.get('matched') is True and timing.get('max_delta_ps') == 0 and
                       report['serial_original_time_ps'] == report['serial_reconstructed_time_ps'])
-          same_vcd = report['mismatch_count'] == 0 and report['inconclusive'] is False
-          summary = {'status': 'exact_repeatable_selected' if exact_tx and same_vcd
-                     else 'selected_repeatability_mismatch',
+          same_vcd = (None if report['inconclusive'] else report['mismatch_count'] == 0)
+          status = ('selected_repeatability_mismatch'
+                    if not exact_tx or report['mismatch_count'] else
+                    'exact_tx_repeatable_vcd_inconclusive'
+                    if report['inconclusive'] else 'exact_repeatable_selected')
+          summary = {'status': status,
                      'equivalence_proven': False,
                      'candidate_sha256': hashlib.sha256(candidate.read_bytes()).hexdigest(),
                      'same_hex_uart_bytes': timing.get('compared_bytes'),
@@ -1733,6 +1736,7 @@ jobs:
                      'exact_tx_repeatable': exact_tx,
                      'selected_vcd_repeatable': same_vcd,
                      'vcd_inconclusive': report['inconclusive'],
+                     'inconclusive_channels': report.get('inconclusive_channels', []),
                      'vcd_mismatch_count': sum(x.get('signal') in scenario['channels']
                                                for x in report['mismatches']),
                      'first_mismatches': report['mismatches'][:4],
@@ -1741,9 +1745,12 @@ jobs:
                               'not cross-HEX equivalence, physical timing or proof of all schedules'}
           out.mkdir(parents=True, exist_ok=True)
           (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
-          if summary['status'] != 'exact_repeatable_selected':
+          if summary['status'] == 'selected_repeatability_mismatch':
               print('::warning title=Same reconstructed HEX selected repeatability differs::'
                     + json.dumps(summary, separators=(',', ':'))[:1800])
+          elif summary['status'] == 'exact_tx_repeatable_vcd_inconclusive':
+              print('::notice title=Exact TX repeatable, selected VCD inconclusive::'
+                    + json.dumps(summary, separators=(',', ':'))[:1500])
           print('Same reconstructed HEX selected repeatability (NOT cross-HEX PASS):', summary)
           PY
           cat "$RUNNER_TEMP/candidate-repeatability.log"
