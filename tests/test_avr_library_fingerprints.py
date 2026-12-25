@@ -101,6 +101,31 @@ def test_elf_hex_flash_identity_is_required_before_any_name(tmp_path, monkeypatc
         fp.train_and_check([one, two], [held])
 
 
+def test_hex_only_possible_direct_calls_are_encodings_not_execution():
+    # RCALL at byte 0 -> word 4 (+3); CALL at byte 16 -> word 4.
+    # A word-aligned CALL with a missing second word must not count.
+    image = SimpleNamespace(byte_map={
+        0: 0x03, 1: 0xD0,  # rcall +3
+        8: 0x00, 9: 0x00,
+        16: 0x0E, 17: 0x94, 18: 0x04, 19: 0x00,  # call 0x000004 (word)
+        24: 0x0E, 25: 0x94,
+        28: 0xFB, 29: 0xDF,  # rcall -5 -> word 10 (not target)
+        32: 0xEE, 33: 0xFF, 34: 0xEE, 35: 0xFF,
+    })
+    assert fp.possible_direct_call_sites(image, 8) == {
+        'possible_direct_call_byte_addresses': [0, 16],
+        'possible_direct_call_sites_truncated': False,
+    }
+    assert fp.possible_direct_call_sites(image, 10)['possible_direct_call_byte_addresses'] == []
+    # Negative displacement and full 22-bit CALL target (Mega upper Flash).
+    image.byte_map[28] = 0xF9  # -7: pc word 14 + 1 - 7 = 8
+    assert fp.possible_direct_call_sites(image, 16)['possible_direct_call_byte_addresses'] == [28]
+    image.byte_map.update({40: 0x0F, 41: 0x94, 42: 0x00, 43: 0x00})
+    assert fp.possible_direct_call_sites(image, 0x20000)['possible_direct_call_byte_addresses'] == [40]
+    with pytest.raises(ValueError, match='even'):
+        fp.possible_direct_call_sites(image, 9)
+
+
 def test_missing_or_untrusted_manifest_fails_closed(tmp_path):
     manifest = tmp_path / 'training.json'
     manifest.write_text(json.dumps({'training': [], 'holdouts': []}))

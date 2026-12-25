@@ -160,13 +160,17 @@ jobs:
           grouped = {label: [v for v in result['holdout_checks'] if v['sample'] == label]
                      for label in ('String-line-gpio', 'empty-sketch')}
           target = result['hex_only_targets'][0]['patterns']
-          candidates = [(x['training_elf_symbol'], x['size'], x['matches_at_byte_addresses'])
+          candidates = [(x['training_elf_symbol'], x['size'], x['matches_at_byte_addresses'],
+                         x['possible_direct_calls'])
                         for x in target if x['classification'] == 'exact_byte_candidate_not_proof']
+          control_calls = [(c['sample'], c['symbol'], c['possible_direct_calls'])
+                           for c in result['control_checks'] if c['matches_at_byte_addresses']]
           print(f'::notice title=Exact ELF-trained AVR Flash spans (NOT library proof)::'
                 f'patterns={result["exact_multi_build_patterns"]}, '
                 f'heldout-validated={result["heldout_elf_validated_patterns"]}, '
                 f'target-exact-candidates={candidates[:8]}, '
                 f'controls={[(c["sample"], c["symbol"], c["classification"]) for c in result["control_checks"]][:12]}, '
+                f'control-direct-encodings={control_calls[:12]}, '
                 f'holdouts={[(label, {kind: sum(c["classification"] == kind for c in checks) for kind in ("elf_confirmed_exact", "unattributed_hex_hit", "not_found")}) for label, checks in grouped.items()]}; '
                 f'only pinned-build exact bytes, no ownership or behavioral claims')
           PY

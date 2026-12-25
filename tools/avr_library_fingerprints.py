@@ -63,6 +63,45 @@ def _positions(image, needle: bytes) -> list[int]:
     return positions
 
 
+def possible_direct_call_sites(image, target_byte_address: int) -> dict:
+    """Scan HEX words for CALL/RCALL *encodings* to an exact byte address.
+
+    This scans all populated Flash, including data and unreachable instructions.
+    An encoding is not an executed instruction, a call graph, or proof of a call.
+    ICALL/EICALL and calls to a wrapper are deliberately not inferred.
+    """
+    data = image.byte_map or {}
+    if target_byte_address % 2 or not 0 <= target_byte_address < _MAX_FLASH:
+        raise ValueError('Direct AVR call target must be an even Flash byte address')
+    target_word = target_byte_address // 2
+    sites = []
+    limit = 64
+    for pc in sorted(addr for addr in data if addr % 2 == 0):
+        low, high = data.get(pc), data.get(pc + 1)
+        if low is None or high is None:
+            continue
+        opcode = low | (high << 8)
+        if opcode & 0xF000 == 0xD000:  # RCALL: signed 12-bit word displacement
+            displacement = opcode & 0xFFF
+            if displacement & 0x800:
+                displacement -= 0x1000
+            hit = pc // 2 + 1 + displacement == target_word
+        elif opcode & 0xFE0E == 0x940E:  # CALL: 22-bit word address in two words
+            next_low, next_high = data.get(pc + 2), data.get(pc + 3)
+            if next_low is None or next_high is None:
+                continue
+            address = ((opcode & 0x1F0) << 13) | ((opcode & 1) << 16) | next_low | (next_high << 8)
+            hit = address == target_word
+        else:
+            continue
+        if hit:
+            sites.append(pc)
+            if len(sites) > limit:
+                break
+    return {'possible_direct_call_byte_addresses': sites[:limit],
+            'possible_direct_call_sites_truncated': len(sites) > limit}
+
+
 def _sample(spec: dict) -> dict:
     label, elf, path = spec['label'], Path(spec['elf']), Path(spec['hex'])
     if not label or not elf.is_file() or path.suffix.lower() != '.hex':
@@ -132,6 +171,8 @@ def train_and_check(training: list[dict], holdouts: list[dict], *,
         return {'symbol': name, 'training_bytes_sha256': hashlib.sha256(pattern).hexdigest(),
                 'size': len(pattern), 'sample': sample['label'],
                 'matches_at_byte_addresses': found,
+                'possible_direct_calls': (possible_direct_call_sites(sample['image'], found[0])
+                                          if len(found) == 1 else None),
                 'elf_exact_symbol_agrees': exact_known,
                 'classification': ('elf_confirmed_exact' if exact_known else
                                    'unattributed_hex_hit' if found else 'not_found'),
@@ -172,6 +213,8 @@ def train_and_check(training: list[dict], holdouts: list[dict], *,
                                    'patterns': [
                                        {'training_elf_symbol': name, 'size': len(pattern),
                                         'matches_at_byte_addresses': found,
+                                        'possible_direct_calls': (possible_direct_call_sites(image, found[0])
+                                                                  if len(found) == 1 else None),
                                         'classification': ('exact_byte_candidate_not_proof' if len(found) == 1
                                                            else 'ambiguous' if found else 'not_found')}
                                        for name, pattern in catalog if name in validated
