@@ -147,6 +147,11 @@ jobs:
           elif test -f evidence/info-speed-terminal-draft.log; then
             echo "::error title=Post-marker I6/G5 terminal NOT_VERIFIED::$(tail -n 12 evidence/info-speed-terminal-draft.log | tr '\n' ' ' | cut -c1-2600)"
           fi
+          if test -f evidence/candidate-repeatability/summary.json; then
+            echo "::notice title=Same reconstructed HEX exact timing control (selected scenario)::$(jq -c . evidence/candidate-repeatability/summary.json | cut -c1-1900)"
+          elif test -f evidence/candidate-repeatability.log; then
+            echo "::error title=Reconstructed HEX repeatability NOT_VERIFIED::$(tail -n 12 evidence/candidate-repeatability.log | tr '\n' ' ' | cut -c1-2500)"
+          fi
           if test -f evidence/paced-info-speed/summary.json; then
             echo "::notice title=I6/G5 longer-gap control (NOT parser costs)::$(jq -c '{gaps_s,first_input_s,full_uart_match,first_response_shift_ps,second_response_shift_ps,second_udr_to_tx_write_shift_ps,relative_to_short_gap_ps}' evidence/paced-info-speed/summary.json | cut -c1-2700)"
           elif test -f evidence/paced-info-speed.log; then
@@ -1694,6 +1699,43 @@ jobs:
           print('I6/G5 terminal draft on reconstructed HEX, NOT equivalence:', summary)
           PY
           cat "$RUNNER_TEMP/info-speed-terminal-draft.log"
+      - name: Repeat identical reconstructed HEX under the selected I6 and G5 scenario
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' > "$RUNNER_TEMP/candidate-repeatability.log" 2>&1
+          import hashlib, json, os
+          from pathlib import Path
+          from core.emulator.simulide_automation import SimulIDEAutomation
+          root = Path(os.environ['RUNNER_TEMP'])
+          out = root / 'candidate-repeatability'
+          scenario = json.loads((root / 'info-speed-terminal-draft/scenario.json').read_text())
+          candidate = root / 'current-candidate/candidate.hex'
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          result = SimulIDEAutomation(runner, timeout_s=120).verify(
+              root / 'pair-setup/circuit.sim1', 'mega2560-63', 'atmega2560',
+              candidate, candidate, scenario, out / 'identical')
+          report = result['report']
+          if (report['matched_observations'] is not True or
+                  report['serial_matched'] is not True or
+                  report['serial_timing']['matched'] is not True or
+                  report['serial_timing']['max_delta_ps'] != 0 or
+                  report['serial_original_time_ps'] != report['serial_reconstructed_time_ps']):
+              raise SystemExit('Same reconstructed HEX did not reproduce exact UART/VCD: NOT_VERIFIED')
+          summary = {'status': 'diagnostic_only', 'equivalence_proven': False,
+                     'candidate_sha256': hashlib.sha256(candidate.read_bytes()).hexdigest(),
+                     'same_hex_uart_bytes': report['serial_timing']['compared_bytes'],
+                     'max_same_hex_uart_delta_ps': report['serial_timing']['max_delta_ps'],
+                     'selected_observations_match': report['matched_observations'],
+                     'scope': 'Same HEX twice and one selected simulator scenario; '
+                              'not cross-HEX equivalence, physical timing or proof of all schedules'}
+          out.mkdir(parents=True, exist_ok=True)
+          (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print('Same reconstructed HEX exact repeatability (NOT cross-HEX PASS):', summary)
+          PY
+          cat "$RUNNER_TEMP/candidate-repeatability.log"
       - name: Pace I6 and G5 inputs farther apart with the same two attested HEXs
         env:
           QT_QPA_PLATFORM: offscreen
@@ -4167,6 +4209,8 @@ jobs:
             ${{ runner.temp }}/g26-terminal-draft/**
             ${{ runner.temp }}/info-speed-terminal-draft.log
             ${{ runner.temp }}/info-speed-terminal-draft/**
+            ${{ runner.temp }}/candidate-repeatability.log
+            ${{ runner.temp }}/candidate-repeatability/**
             ${{ runner.temp }}/paced-info-speed.log
             ${{ runner.temp }}/paced-info-speed/**
             ${{ runner.temp }}/g5-alone-terminal.log
