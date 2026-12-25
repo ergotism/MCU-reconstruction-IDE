@@ -105,6 +105,23 @@ def test_missing_or_wrong_window_response_is_not_verified(setup, monkeypatch):
     assert not (setup[5] / 'command-response-windows.json').exists()
 
 
+def test_duplicate_fragment_in_one_window_is_ambiguous(setup, monkeypatch):
+    original_compare = mod.compare
+    def duplicate(*args):
+        result = original_compare(*args)
+        if args[-1].name == 'terminal-pair':
+            path = Path(result['report_path'])
+            report = json.loads(path.read_text())
+            report['serial_original_hex'] = b'ACKACK'.hex()
+            report['serial_original_time_ps'] = [320_000_000_000 + n * 1_000_000_000
+                                                 for n in range(6)]
+            path.write_text(json.dumps(report))
+        return result
+    monkeypatch.setattr(mod, 'compare', duplicate)
+    with pytest.raises(ValueError, match='Command 0 original response NOT_VERIFIED'):
+        _run(setup, response_fragments=['ACK'])
+
+
 @pytest.mark.parametrize('fragments', [[], ['ACK', 'ACK'], [''], ['\x00'], [42]])
 def test_invalid_response_fragments_fail_before_baseline(setup, fragments):
     with pytest.raises(ValueError, match='response fragment'):
