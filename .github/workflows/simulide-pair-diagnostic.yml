@@ -1262,7 +1262,7 @@ jobs:
               runner=runner, circuit=circuit, original=original,
               comparisons=[(candidate, baseline, out / 'baseline/comparison.json')],
               base=base, marker=b'R', margin_s=.02,
-              commands=['H', 'L'], gap_s=.15, tail_s=.25)
+              commands=['H\n', 'L\n'], gap_s=.15, tail_s=.25)
           scenario = out / 'scenario.json'
           scenario.write_text(json.dumps(plan, indent=2) + '\n')
           (out / 'readiness.json').write_text(json.dumps(evidence, indent=2) + '\n')
