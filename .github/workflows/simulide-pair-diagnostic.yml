@@ -120,7 +120,7 @@ jobs:
             echo "::error title=Second G26 axis NOT_VERIFIED::$(tail -n 12 evidence/g26-axis1.log | tr '\n' ' ' | cut -c1-3000)"
           fi
           if test -f evidence/g26-both-axes/summary.json; then
-            echo "::notice title=G26 both axes on two wired outputs (NOT equivalence)::$(tr '\n' ' ' < evidence/g26-both-axes/summary.json | cut -c1-3500)"
+            echo "::notice title=G26 both axes on two wired outputs (NOT equivalence)::$(jq -c 'with_entries(.value |= {status, full_captured_uart_bytes_match, full_selected_vcd_mismatch_count, axis0_within_tolerance, axis1_within_tolerance, candidate_minus_reference_edges_s, sides})' evidence/g26-both-axes/summary.json | cut -c1-3500)"
           elif test -f evidence/g26-both-axes.log; then
             echo "::error title=Dual-axis G26 NOT_VERIFIED::$(tail -n 12 evidence/g26-both-axes.log | tr '\n' ' ' | cut -c1-3000)"
           fi
@@ -1700,11 +1700,23 @@ jobs:
                   }
               if not summary['original']['axis0_response_before_axis1']:
                   raise SystemExit('Reference did not show expected ordered dual-axis replies')
+              edge_deltas = {
+                  axis: [right['first_edge_s'] - left['first_edge_s']
+                         for left, right in zip(selected[axis]['sides']['original']['transitions'],
+                                                selected[axis]['sides']['reconstructed']['transitions'])]
+                  for axis in outputs
+              }
+              if report['serial_matched'] != (
+                      report['serial_original_hex'] == report['serial_reconstructed_hex']):
+                  raise SystemExit(f'Dual-axis {label} full UART comparison inconsistent')
               findings[label] = {
                   'status': 'diagnostic_only', 'original_sha256': measured['original_sha256'],
                   'candidate_sha256': measured['candidate_sha256'],
+                  'full_captured_uart_bytes_match': report['serial_matched'],
+                  'full_selected_vcd_mismatch_count': report['mismatch_count'],
                   'axis0_within_tolerance': selected['axis0']['selected_output_edge_times_within_tolerance'],
                   'axis1_within_tolerance': selected['axis1']['selected_output_edge_times_within_tolerance'],
+                  'candidate_minus_reference_edges_s': edge_deltas,
                   'sides': summary,
               }
           (out / 'summary.json').write_text(json.dumps(findings, indent=2) + '\n')
