@@ -13,6 +13,7 @@ from pathlib import Path
 from core.emulator.simulide_automation import validate_scenario
 from core.emulator.simulide_inspector import inspect_circuit
 from tools.compare_simulide_pair import compare
+from tools.measure_uart_response_window import response_window
 from tools.probe_avr_post_startup import attested_plan
 
 
@@ -20,7 +21,8 @@ def verify_terminal_draft(*, runner: Path, circuit: Path, circ_id: str, mcu: str
                           original: Path, candidate: Path, base: dict,
                           commands: list[str], marker: str, output: Path,
                           margin_s: float = .02, gap_s: float = .2,
-                          tail_s: float = .35) -> dict:
+                          tail_s: float = .35,
+                          response_fragments: list[str] | None = None) -> dict:
     """Fail closed if the explicitly chosen marker is not seen before input.
 
     The baseline sends an inert newline near the *end* of the configured
@@ -35,6 +37,12 @@ def verify_terminal_draft(*, runner: Path, circuit: Path, circ_id: str, mcu: str
     if (not isinstance(commands, list) or not 1 <= len(commands) <= 100 or
             any(not isinstance(x, str) for x in commands)):
         raise ValueError('1..100 terminal commands required')
+    if response_fragments is not None and (not isinstance(response_fragments, list) or
+            len(response_fragments) != len(commands) or
+            any(not isinstance(x, str) or not x.isascii() or not 1 <= len(x) <= 256
+                or any(ord(ch) < 32 and ch not in '\r\n' for ch in x)
+                for x in response_fragments)):
+        raise ValueError('One nonempty ASCII response fragment per command required')
     runner, circuit, original, candidate, output = map(Path, (runner, circuit, original, candidate, output))
     draft = deepcopy(base)
     if 'serial' not in draft or not isinstance(draft['serial'], dict):
@@ -91,6 +99,37 @@ def verify_terminal_draft(*, runner: Path, circuit: Path, circ_id: str, mcu: str
     if any(report[f'uart_rx_delivery_{side}']['complete'] is not True
            for side in ('original', 'reconstructed')):
         raise ValueError('Post-startup terminal RX delivery incomplete: NOT_VERIFIED')
+    response_evidence = None
+    if response_fragments is not None:
+        schedule = plan['serial']['inputs']
+        bounds = [round(item['time_s'] * 1e12) for item in schedule]
+        bounds.append(round(plan['duration_s'] * 1e12))
+        rows = []
+        for index, fragment in enumerate(response_fragments):
+            windows = {}
+            for side in ('original', 'reconstructed'):
+                try:
+                    windows[side] = response_window(
+                        bytes.fromhex(report[f'serial_{side}_hex']),
+                        report[f'serial_{side}_time_ps'], fragment.encode('ascii'),
+                        bounds[index], bounds[index + 1])
+                except (KeyError, ValueError) as exc:
+                    raise ValueError(f'Command {index} {side} response NOT_VERIFIED: {exc}') from exc
+            rows.append({'command_index': index, 'input_time_ps': bounds[index],
+                         'window_end_ps': bounds[index + 1],
+                         'original': windows['original'],
+                         'reconstructed': windows['reconstructed'],
+                         'candidate_minus_reference_start_ps':
+                             windows['reconstructed']['start_ps'] - windows['original']['start_ps'],
+                         'candidate_minus_reference_end_ps':
+                             windows['reconstructed']['end_ps'] - windows['original']['end_ps']})
+        response_evidence = {'status': 'diagnostic_only', 'equivalence_proven': False,
+                             'scope': 'Selected TX fragments in input-to-next-input windows, '
+                                      'not proof of RX causality, parser cost or whole response',
+                             'rows': rows}
+        (output / 'command-response-windows.json').write_text(
+            json.dumps(response_evidence, ensure_ascii=False, indent=2) + '\n')
     return {'report': report, 'report_path': str(report_path),
             'readiness_path': str(output / 'readiness.json'),
-            'scenario_path': str(scheduled), 'equivalence_proven': False}
+            'scenario_path': str(scheduled), 'equivalence_proven': False,
+            'command_response_windows': response_evidence}

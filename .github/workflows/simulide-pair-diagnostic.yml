@@ -140,6 +140,11 @@ jobs:
           elif test -f evidence/g26-terminal-draft.log; then
             echo "::error title=Post-marker G26 typed terminal NOT_VERIFIED::$(tail -n 12 evidence/g26-terminal-draft.log | tr '\n' ' ' | cut -c1-2500)"
           fi
+          if test -f evidence/info-speed-terminal-draft/summary.json; then
+            echo "::notice title=Post-marker I6/G5 response windows (NOT parser costs)::$(jq -c '{first_input_s,uart_bytes_match,full_uart_timing,post_input_uart_timing,command_response_windows,mismatch_count}' evidence/info-speed-terminal-draft/summary.json | cut -c1-3200)"
+          elif test -f evidence/info-speed-terminal-draft.log; then
+            echo "::error title=Post-marker I6/G5 terminal NOT_VERIFIED::$(tail -n 12 evidence/info-speed-terminal-draft.log | tr '\n' ' ' | cut -c1-2600)"
+          fi
           if test -f evidence/terminal-gpio-contract/pc-top2048/summary.json; then
             echo "::notice title=G26 candidate top-2048 PC coverage (NOT costs)::$(jq -c '{candidate_sha256, commands: [.commands[] | {command, total_steps, top512_other_steps, top2048_other_steps, top2048_distinct_pcs, mapped_cpp_steps, rank_513_2048: {ranked_pc_steps: .rank_513_2048.ranked_pc_steps, mapped_cpp_steps: .rank_513_2048.mapped_cpp_steps, top_cpp_lines: .rank_513_2048.top_cpp_lines[:5]}}]}' evidence/terminal-gpio-contract/pc-top2048/summary.json | cut -c1-3500)"
           elif test -f evidence/g26-pc-top2048.log; then
@@ -1611,6 +1616,53 @@ jobs:
           print('G26 terminal draft on reconstructed HEX, NOT equivalence:', summary)
           PY
           cat "$RUNNER_TEMP/g26-terminal-draft.log"
+      - name: Gate post-marker I6 and G5 terminal responses on reconstructed HEX
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' > "$RUNNER_TEMP/info-speed-terminal-draft.log" 2>&1
+          import json, os
+          from pathlib import Path
+          from tools.verify_terminal_draft import verify_terminal_draft
+          root = Path(os.environ['RUNNER_TEMP'])
+          out = root / 'info-speed-terminal-draft'
+          prior = json.loads((root / 'terminal-gpio-contract/scenario.json').read_text())
+          prior.pop('watch_flash_byte_addresses', None)  # unrelated reference-only Flash PCs
+          prior['duration_s'] = .6  # observation period, NOT an assumed ready time
+          prior['serial']['required_outputs'] = [
+              'convey15 v2.4.0', 'convey15 v2.4.0', 'G5: speed=1000']
+          result = verify_terminal_draft(
+              runner=root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide',
+              circuit=root / 'pair-setup/circuit.sim1', circ_id='mega2560-63',
+              mcu='atmega2560', original=root / 'reference/convey15.hex',
+              candidate=root / 'current-candidate/candidate.hex', base=prior,
+              commands=['I6\n', 'G5 S1000\n'], marker='convey15 v2.4.0',
+              response_fragments=['convey15 v2.4.0', 'G5: speed=1000'], output=out,
+              gap_s=.15)
+          report = result['report']
+          windows = result['command_response_windows']
+          readiness = json.loads(Path(result['readiness_path']).read_text())
+          scheduled = json.loads(Path(result['scenario_path']).read_text())
+          if (report['serial_matched'] is not True or
+                  report['serial_timing']['matched'] is not False or
+                  len(windows['rows']) != 2 or
+                  not round(scheduled['serial']['inputs'][0]['time_s'] * 1e12) > readiness['threshold_ps']):
+              raise SystemExit('I6/G5 post-marker response or expected negative timing control changed')
+          summary = {'status': 'diagnostic_only', 'equivalence_proven': False,
+                     'first_input_s': readiness['first_input_s'],
+                     'uart_bytes_match': report['serial_matched'],
+                     'full_uart_timing': report['serial_timing'],
+                     'post_input_uart_timing': report['serial_post_boundary_timing'],
+                     'command_response_windows': windows['rows'],
+                     'mismatch_count': report['mismatch_count'],
+                     'scope': 'Selected response fragments in input windows and selected VCD; '
+                              'not RX causality, parser timing, all I/O or firmware equivalence'}
+          (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print('I6/G5 terminal draft on reconstructed HEX, NOT equivalence:', summary)
+          PY
+          cat "$RUNNER_TEMP/info-speed-terminal-draft.log"
       - name: Replay attested G26 UART-to-GPIO windows with per-image bounded PC histograms
         env:
           QT_QPA_PLATFORM: offscreen
@@ -3965,6 +4017,8 @@ jobs:
             ${{ runner.temp }}/g26-pc-top2048.log
             ${{ runner.temp }}/g26-terminal-draft.log
             ${{ runner.temp }}/g26-terminal-draft/**
+            ${{ runner.temp }}/info-speed-terminal-draft.log
+            ${{ runner.temp }}/info-speed-terminal-draft/**
             ${{ runner.temp }}/return-pop-o2-g26/**
             ${{ runner.temp }}/mega-return-pop-trial.log
             ${{ runner.temp }}/return-pop-uart.log

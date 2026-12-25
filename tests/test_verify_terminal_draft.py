@@ -29,7 +29,11 @@ def setup(tmp_path, monkeypatch):
         (output / 'comparison.json').write_text(json.dumps({'report_path': str(output / 'report.json')}))
         (output / 'report.json').write_text(json.dumps({
             'uart_rx_delivery_original': {'complete': True},
-            'uart_rx_delivery_reconstructed': {'complete': True}, 'mismatch_count': 1}))
+            'uart_rx_delivery_reconstructed': {'complete': True}, 'mismatch_count': 1,
+            'serial_original_hex': b'ACK'.hex(),
+            'serial_reconstructed_hex': b'ACK'.hex(),
+            'serial_original_time_ps': [320_000_000_000, 321_000_000_000, 322_000_000_000],
+            'serial_reconstructed_time_ps': [330_000_000_000, 331_000_000_000, 332_000_000_000]}))
         return {'status': 'mismatch', 'report_path': str(output / 'report.json')}
     monkeypatch.setattr(mod, 'compare', fake_compare)
     def fake_attested_plan(**kwargs):
@@ -69,6 +73,43 @@ def test_automatic_baseline_uses_late_probe_and_final_only_attested_schedule(set
     assert final['channels'] == frozen['channels']
     assert result['equivalence_proven'] is False
     assert Path(result['readiness_path']).is_file()
+
+
+def test_opt_in_response_window_is_per_command_and_not_a_parser_cost(setup):
+    runner, circuit, original, candidate, base, output, _ = setup
+    result = mod.verify_terminal_draft(
+        runner=runner, circuit=circuit, circ_id='mcu', mcu='atmega2560',
+        original=original, candidate=candidate, base=base,
+        commands=['G26 S1 P0\n'], marker='READY', output=output,
+        response_fragments=['ACK'])
+    evidence = result['command_response_windows']
+    assert evidence['equivalence_proven'] is False
+    assert evidence['rows'][0]['candidate_minus_reference_start_ps'] == 10_000_000_000
+    assert evidence['rows'][0]['input_time_ps'] == 310_000_000_000
+    assert json.loads((output / 'command-response-windows.json').read_text()) == evidence
+
+
+def test_missing_or_wrong_window_response_is_not_verified(setup, monkeypatch):
+    original_compare = mod.compare
+    def wrong_window(*args):
+        result = original_compare(*args)
+        if args[-1].name == 'terminal-pair':
+            path = Path(result['report_path'])
+            report = json.loads(path.read_text())
+            report['serial_reconstructed_time_ps'] = [300_000_000_000] * 3
+            path.write_text(json.dumps(report))
+        return result
+    monkeypatch.setattr(mod, 'compare', wrong_window)
+    with pytest.raises(ValueError, match='Command 0 reconstructed response NOT_VERIFIED'):
+        _run(setup, response_fragments=['ACK'])
+    assert not (setup[5] / 'command-response-windows.json').exists()
+
+
+@pytest.mark.parametrize('fragments', [[], ['ACK', 'ACK'], [''], ['\x00'], [42]])
+def test_invalid_response_fragments_fail_before_baseline(setup, fragments):
+    with pytest.raises(ValueError, match='response fragment'):
+        _run(setup, response_fragments=fragments)
+    assert not setup[-1]
 
 
 def test_missing_startup_marker_does_not_run_command_replay(setup, monkeypatch):
