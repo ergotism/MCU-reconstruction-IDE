@@ -127,7 +127,7 @@ jobs:
             echo "::error title=Dual-axis G26 NOT_VERIFIED::$(tail -n 12 evidence/g26-both-axes.log | tr '\n' ' ' | cut -c1-3000)"
           fi
           if test -f evidence/g26-invalid/summary.json; then
-            echo "::notice title=Invalid G26 UART and no-edge contract (NOT equivalence)::$(jq -c 'with_entries(.value |= {status, full_uart_match, vcd_mismatch_count, sides})' evidence/g26-invalid/summary.json | cut -c1-3500)"
+            echo "::notice title=Invalid G26 UART and no-edge contract (NOT equivalence)::$(jq -c 'with_entries(.value |= {status, full_uart_match, vcd_mismatch_count, candidate_minus_reference_error_s, sides: (.sides | with_entries(.value |= {error_response_observed, error_start_s, error_end_s, both_enable_outputs_quiet_low}))})' evidence/g26-invalid/summary.json | cut -c1-3500)"
           elif test -f evidence/g26-invalid.log; then
             echo "::error title=Invalid G26 NOT_VERIFIED::$(tail -n 12 evidence/g26-invalid.log | tr '\n' ' ' | cut -c1-3000)"
           fi
@@ -1799,6 +1799,8 @@ jobs:
                                              first_s, plan['duration_s'], 0)
                            for pin in outputs}
                   sides[side] = {'error_response_observed': responded,
+                                 'error_start_s': times[error] * 1e-12 if responded else None,
+                                 'error_end_s': times[error + len(expected) - 1] * 1e-12 if responded else None,
                                  'both_enable_outputs_quiet_low': all(x['observed'] for x in quiet.values()),
                                  'outputs': quiet}
               if not (sides['original']['error_response_observed'] and
@@ -1807,11 +1809,15 @@ jobs:
               if report['serial_matched'] != (report['serial_original_hex'] ==
                                                report['serial_reconstructed_hex']):
                   raise SystemExit(f'Invalid G26 {label} UART equality inconsistent')
+              delta = ({boundary: sides['reconstructed'][boundary] - sides['original'][boundary]
+                        for boundary in ('error_start_s', 'error_end_s')}
+                       if sides['reconstructed']['error_response_observed'] else None)
               result[label] = {'status': 'diagnostic_only',
                                'original_sha256': measured['original_sha256'],
                                'candidate_sha256': measured['candidate_sha256'],
                                'full_uart_match': report['serial_matched'],
                                'vcd_mismatch_count': report['mismatch_count'],
+                               'candidate_minus_reference_error_s': delta,
                                'sides': sides}
           (out / 'summary.json').write_text(json.dumps(result, indent=2) + '\n')
           print('Invalid G26 post-ready error and two quiet outputs, NOT equivalence:', result)
