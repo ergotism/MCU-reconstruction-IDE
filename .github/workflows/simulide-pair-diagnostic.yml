@@ -1209,6 +1209,7 @@ jobs:
           python - <<'PY' > "$RUNNER_TEMP/uart-command-latency.log" 2>&1
           import json, os
           from pathlib import Path
+          from core.emulator.simulide_automation import validate_uart_rx_trace
           from tools.measure_uart_response_window import response_window
           from tools.summarize_simulide_baseline import summarize_run
           root = Path(os.environ['RUNNER_TEMP'])
@@ -1251,8 +1252,32 @@ jobs:
                           measured['sides'][side]['rxen0_time_ps'] >= bounds[0] or
                           not measured['sides'][side]['input_at_decoder']):
                       raise SystemExit(f'{variant} {side}: not observably ready before commands')
-                  rows[side] = {label: response_window(raw, times, fragment, bounds[i], bounds[i+1])
-                                for i, (label, fragment) in enumerate(labels)}
+                  trace = validate_uart_rx_trace(
+                      report['runs'][0 if side == 'original' else 1]['response'], plan['duration_s'])
+                  if (trace != report[f'uart_rx_{side}'] or trace['truncated'] or
+                          trace['overrun_count']):
+                      raise SystemExit(f'{variant} {side}: RX trace incomplete or not attested')
+                  expected_input = b''.join(x['text'].encode('ascii') for x in inputs)
+                  decoded = [x for x in trace['events'] if x['module'].endswith('USART0Rx')
+                             and x['event'] == 'decoded']
+                  reads = [x for x in trace['events'] if x['module'].endswith('USART0Rx')
+                           and x['event'] == 'read']
+                  if (bytes(x['byte'] for x in decoded) != expected_input or
+                          bytes(x['byte'] for x in reads) != expected_input):
+                      raise SystemExit(f'{variant} {side}: ordered terminal RX not complete')
+                  rows[side] = {}
+                  end_offset = 0
+                  for i, (label, fragment) in enumerate(labels):
+                      end_offset += len(inputs[i]['text'].encode('ascii'))
+                      tx = response_window(raw, times, fragment, bounds[i], bounds[i+1])
+                      decoded_ps = decoded[end_offset - 1]['time_ps']
+                      read_ps = reads[end_offset - 1]['time_ps']
+                      if not bounds[i] <= decoded_ps <= read_ps < tx['start_ps']:
+                          raise SystemExit(f'{variant} {side}: RX/UDR/TX ordering unclear')
+                      rows[side][label] = {
+                          **tx, 'last_decoded_ps': decoded_ps,
+                          'last_hardware_udr_read_ps': read_ps,
+                          'udr_read_to_response_start_ps': tx['start_ps'] - read_ps}
               observed[variant] = {
                   'original_sha256': measured['original_sha256'],
                   'candidate_sha256': measured['candidate_sha256'],
@@ -1261,7 +1286,9 @@ jobs:
                   'candidate_minus_reference_s': {
                       label: {boundary: (rows['reconstructed'][label][boundary] -
                                          rows['original'][label][boundary]) * 1e-12
-                              for boundary in ('start_ps', 'end_ps')}
+                              for boundary in ('start_ps', 'end_ps', 'last_decoded_ps',
+                                               'last_hardware_udr_read_ps',
+                                               'udr_read_to_response_start_ps')}
                       for label, _ in labels},
                   'sides': rows,
               }
