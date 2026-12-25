@@ -22,6 +22,8 @@ on:
       - 'tests/test_probe_arduino_line_gpio.py'
       - 'tools/profile_pc_latency_windows.py'
       - 'tests/test_profile_pc_latency_windows.py'
+      - 'tools/probe_avr_stack_inline.py'
+      - 'tests/test_probe_avr_stack_inline.py'
       - 'tests/test_simulide_pc_time_windows.py'
       - 'tools/segment_terminal_gpio_latency.py'
       - 'tests/test_segment_terminal_gpio_latency.py'
@@ -53,7 +55,8 @@ jobs:
             tests/test_diagnose_external_windows.py tests/test_probe_avr_post_startup.py \
             tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py \
             tests/test_avr_library_fingerprints.py tests/test_simulide_flash_pc_watch.py \
-            tests/test_simulide_pc_time_windows.py tests/test_profile_pc_latency_windows.py
+            tests/test_simulide_pc_time_windows.py tests/test_profile_pc_latency_windows.py \
+            tests/test_probe_avr_stack_inline.py
       - name: Build pinned managed SR2 in separate directory
         shell: bash
         run: |
