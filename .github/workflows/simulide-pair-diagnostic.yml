@@ -13,6 +13,8 @@ on:
       - 'tests/test_compare_indirect_startup.py'
       - 'tools/diagnose_external_windows.py'
       - 'tests/test_diagnose_external_windows.py'
+      - 'tools/assess_terminal_gpio_contract.py'
+      - 'tests/test_assess_terminal_gpio_contract.py'
       - 'core/emulator/simulide_*.py'
       - 'tests/test_simulide_indirect_trace.py'
       - 'integrations/simulide_sr2/automation.patch'
@@ -84,7 +86,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
+          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
             tail -n 110 "$RUNNER_TEMP/host-tests.log"
             echo "::error title=Host tests failed::$(tail -n 45 "$RUNNER_TEMP/host-tests.log" | tr '\n' ' ' | cut -c1-3800)"
             exit 1
@@ -1130,6 +1132,75 @@ jobs:
                 f'UART-match={measured["uart_text_matched"]}, '
                 f'RX-decoded={measured["sides"]["reconstructed"]["input_at_decoder"]}, '
                 f'VCD-mismatches={measured["vcd_mismatch_count"]}; no PASS')
+          PY
+      - name: Probe terminal command and selected connected GPIO output
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from core.emulator.simulide_inspector import inspect_circuit
+          from tools.assess_terminal_gpio_contract import write_assessment
+          from tools.compare_simulide_pair import compare
+          from tools.summarize_simulide_baseline import summarize_run
+          root = Path(os.environ['RUNNER_TEMP'])
+          output = root / 'terminal-gpio-contract'
+          output.mkdir(parents=True, exist_ok=True)
+          circuit = root / 'pair-setup/circuit.sim1'
+          original = root / 'reference/convey15.hex'
+          candidate = root / 'io-readable-candidate/io_candidate.hex'
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          mcu = 'mega2560-63'
+          pin = f'{mcu}-PORTD7'
+          # Workload fixture only: Mega board D38 is X-driver EN in this sketch.
+          # Verify the actual pinned circuit wiring; never assume a pin map is
+          # a measurement of an arbitrary user circuit.
+          inventory = inspect_circuit(circuit)
+          tunnel = next((c for c in inventory['components'] if c['id'] == 'Tunnel-75'), None)
+          if (not tunnel or tunnel['properties'].get('Name') != '38' or
+                  not any({'Tunnel-75-pin', pin} <= set(net['pins'])
+                          for net in inventory['nets'])):
+              raise SystemExit('Test jig D38/PORTD7 is not wired as expected: NOT_VERIFIED')
+          plan = json.loads((root / 'io-readable-candidate/post-startup-scenario.json').read_text())
+          first = plan['serial']['inputs'][0]['time_s']
+          second = round(first + .15, 6)
+          plan['serial']['inputs'] = [
+              {'time_s': first, 'text': 'G26 S0 P0\n'},
+              {'time_s': second, 'text': 'G26 S1 P0\n'},
+          ]
+          plan['duration_s'] = round(second + .35, 6)
+          plan['channels'][pin] = pin
+          scenario = output / 'scenario.json'
+          scenario.write_text(json.dumps(plan, indent=2) + '\n')
+          manifest = compare(runner, circuit, mcu, 'atmega2560', original,
+                             candidate, scenario, output / 'pair', timeout_s=120)
+          if manifest['status'] == 'not_verified':
+              raise SystemExit(f'Terminal/GPIO pair NOT_VERIFIED: {manifest.get("error")}')
+          measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                                   candidate=candidate, scenario=scenario,
+                                   manifest=output / 'pair/comparison.json')
+          report = json.loads(Path(manifest['report_path']).read_text())
+          transitions = [
+              {'input_index': 0, 'before': 0, 'after': 1,
+               'uart_response': 'G26: axis 0 driver=OFF'},
+              {'input_index': 1, 'before': 1, 'after': 0,
+               'uart_response': 'G26: axis 0 driver=ON'},
+          ]
+          result = write_assessment(measured, report, output / 'assessment.json',
+                                    signal=pin, transitions=transitions, max_latency_s=.08)
+          if result['status'] != 'diagnostic_only':
+              raise SystemExit(f'Terminal/GPIO contract NOT_VERIFIED: {result.get("reason")}')
+          if not result['sides']['original']['observed']:
+              raise SystemExit('Reference HEX failed to exhibit explicitly selected GPIO/UART contract')
+          candidate_result = result['sides']['reconstructed']
+          print(f'::notice title=Selected G26 terminal and D38 output contract (not firmware equivalence)::'
+                f'reference={result["sides"]["original"]}, '
+                f'candidate={candidate_result}, '
+                f'output-edge-time-within-tolerance={result["selected_output_edge_times_within_tolerance"]}; '
+                f'only one wired GPIO plus requested UART responses, no universal PASS')
           PY
       - name: Attribute product and combined startup PCs only with exact debug Flash
         shell: bash
@@ -2389,6 +2460,7 @@ jobs:
             ${{ runner.temp }}/io-readable-candidate/post-startup-evidence.json
             ${{ runner.temp }}/io-readable-candidate/indirect-startup.json
             ${{ runner.temp }}/io-readable-candidate/external-windows.json
+            ${{ runner.temp }}/terminal-gpio-contract/**
             ${{ runner.temp }}/flash-scale/32/indirect-startup.json
             ${{ runner.temp }}/io-readable-candidate/startup-baseline/**
             ${{ runner.temp }}/io-readable-candidate/product/**
