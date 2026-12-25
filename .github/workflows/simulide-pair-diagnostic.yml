@@ -91,7 +91,7 @@ jobs:
     # Separate check: GitHub retains only 50 annotations per check-run, and the
     # large diagnostic job may exhaust them before the late G26 experiment.
     needs: linux-pair
-    if: ${{ always() && needs.linux-pair.result == 'failure' }}
+    if: ${{ always() && (needs.linux-pair.result == 'success' || needs.linux-pair.result == 'failure') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -102,7 +102,7 @@ jobs:
         shell: bash
         run: |
           if test -f evidence/mega-stack-trial.log; then
-            echo "::error title=Isolated Mega G26 trial failure::$(tail -n 20 evidence/mega-stack-trial.log | tr '\n' ' ' | cut -c1-3500)"
+            echo "::notice title=Isolated Mega G26 trial status (NOT equivalence)::$(tail -n 20 evidence/mega-stack-trial.log | tr '\n' ' ' | cut -c1-3500)"
           else
             echo '::notice title=Mega stack trial not reached::No isolated trial log was uploaded; another step failed.'
           fi
