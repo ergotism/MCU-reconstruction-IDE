@@ -11,6 +11,8 @@ on:
       - 'tools/compare_simulide_pair.py'
       - 'tools/watch_reference_flash.py'
       - 'tests/test_watch_reference_flash.py'
+      - 'tools/relate_flash_watch_to_io.py'
+      - 'tests/test_relate_flash_watch_to_io.py'
       - 'integrations/simulide_sr2/convey15_flash_watch.json'
       - 'tools/compare_indirect_startup.py'
       - 'tests/test_compare_indirect_startup.py'
@@ -95,7 +97,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_watch_reference_flash.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
+          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
             tail -n 110 "$RUNNER_TEMP/host-tests.log"
             echo "::error title=Host tests failed::$(tail -n 45 "$RUNNER_TEMP/host-tests.log" | tr '\n' ' ' | cut -c1-3800)"
             exit 1
@@ -1157,6 +1159,7 @@ jobs:
           from tools.segment_terminal_gpio_latency import write_segmentation
           from tools.summarize_simulide_baseline import summarize_run
           from tools.watch_reference_flash import select_flash_watch
+          from tools.relate_flash_watch_to_io import write_relation
           root = Path(os.environ['RUNNER_TEMP'])
           output = root / 'terminal-gpio-contract'
           output.mkdir(parents=True, exist_ok=True)
@@ -1224,6 +1227,13 @@ jobs:
           if not result['sides']['original']['observed']:
               raise SystemExit('Reference HEX failed to exhibit explicitly selected GPIO/UART contract')
           boundaries = write_segmentation(measured, report, result, output / 'rx-gpio-boundaries.json')
+          relation = write_relation(selection, measured, report, boundaries,
+                                    output / 'reference-pc-to-io-windows.json')
+          if relation['status'] != 'diagnostic_only':
+              raise SystemExit(f'Reference PC-to-I/O correlation NOT_VERIFIED: {relation.get("reason")}')
+          print(f'::notice title=Reference HEX selected PC to UART/GPIO windows (NOT costs)::'
+                f'rows={[(x["byte_address"], x["command_index"], x["steps_in_window"], x["signed_offsets"]) for x in relation["rows"]]}; '
+                f'signed intervals only, no causality or cross-HEX function identity')
           print(f'::notice title=G26 RX-to-GPIO boundaries (NOT parser timing)::'
                 f'status={boundaries["status"]}, '
                 f'deltas={str(boundaries.get("candidate_minus_original"))[:1050]}, '
