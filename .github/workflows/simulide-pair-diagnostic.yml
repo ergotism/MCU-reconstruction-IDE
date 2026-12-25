@@ -106,6 +106,11 @@ jobs:
           else
             echo '::notice title=Mega stack trial not reached::No isolated trial log was uploaded; another step failed.'
           fi
+          if test -f evidence/g26-axis1/summary.json; then
+            echo "::notice title=Second G26 axis on its wired output (NOT equivalence)::$(tr '\n' ' ' < evidence/g26-axis1/summary.json | cut -c1-3500)"
+          elif test -f evidence/g26-axis1.log; then
+            echo "::error title=Second G26 axis NOT_VERIFIED::$(tail -n 12 evidence/g26-axis1.log | tr '\n' ' ' | cut -c1-3000)"
+          fi
   linux-pair:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -1426,6 +1431,93 @@ jobs:
           else
             echo "::error title=Mega stack trial diagnostic::No trial log was created; runner or shell failed before Python."
           fi
+      - name: Extend post-ready G26 to axis one and its independently wired enable output
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' > "$RUNNER_TEMP/g26-axis1.log" 2>&1
+          import json, os
+          from pathlib import Path
+          from core.emulator.simulide_inspector import inspect_circuit
+          from tools.assess_terminal_gpio_contract import write_assessment
+          from tools.compare_simulide_pair import compare
+          from tools.segment_terminal_gpio_latency import write_segmentation
+          from tools.summarize_simulide_baseline import summarize_run
+          root = Path(os.environ['RUNNER_TEMP'])
+          out = root / 'g26-axis1'
+          out.mkdir(parents=True, exist_ok=True)
+          circuit = root / 'pair-setup/circuit.sim1'
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          original = root / 'reference/convey15.hex'
+          pin = 'mega2560-63-PORTF2'  # workload: D56/A2, Y driver enable
+          inventory = inspect_circuit(circuit)
+          tunnel = next((c for c in inventory['components'] if c['id'] == 'Tunnel-32'), None)
+          if (not tunnel or tunnel['properties'].get('Name') != 'A2' or
+                  not any({'Tunnel-32-pin', pin} <= set(net['pins']) for net in inventory['nets'])):
+              raise SystemExit('Pinned circuit D56/A2-to-PORTF2 wiring not verified')
+          plan = json.loads((root / 'terminal-gpio-contract/scenario.json').read_text())
+          plan.pop('watch_flash_byte_addresses', None)
+          plan['channels'] = {pin: pin}
+          for index, row in enumerate(plan['serial']['inputs']):
+              row['text'] = f'G26 S{index} P1\n'
+          scenario = out / 'scenario.json'
+          scenario.write_text(json.dumps(plan, indent=2) + '\n')
+          transitions = [
+              {'input_index': 0, 'before': 0, 'after': 1, 'uart_response': 'G26: axis 1 driver=OFF'},
+              {'input_index': 1, 'before': 1, 'after': 0, 'uart_response': 'G26: axis 1 driver=ON'},
+          ]
+          outcomes = {}
+          candidates = [('product', root / 'current-candidate/candidate.hex'),
+                        ('stack-o2', root / 'stack-o2-g26/fastpath.hex')]
+          for label, candidate in candidates:
+              if not candidate.is_file():
+                  outcomes[label] = {'status': 'not_verified', 'reason': 'variant HEX not built'}
+                  continue
+              target = out / label
+              manifest = compare(runner, circuit, 'mega2560-63', 'atmega2560', original,
+                                 candidate, scenario, target / 'pair', timeout_s=120)
+              if manifest['status'] == 'not_verified':
+                  raise SystemExit(f'Axis-1 {label} pair NOT_VERIFIED: {manifest.get("error")}')
+              measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                                       candidate=candidate, scenario=scenario,
+                                       manifest=target / 'pair/comparison.json')
+              report = json.loads(Path(manifest['report_path']).read_text())
+              first_ps = round(plan['serial']['inputs'][0]['time_s'] * 1e12)
+              marker = b'convey15 v2.4.0'  # workload-specific observation
+              for side in ('original', 'reconstructed'):
+                  raw = bytes.fromhex(report[f'serial_{side}_hex'])
+                  start = raw.find(marker)
+                  if (start < 0 or
+                          report[f'serial_{side}_time_ps'][start + len(marker) - 1] >= first_ps or
+                          measured['sides'][side]['rxen0_time_ps'] >= first_ps or
+                          not measured['sides'][side]['input_at_decoder']):
+                      raise SystemExit(f'Axis-1 {label} {side} not observably ready before inputs')
+              observed = write_assessment(measured, report, target / 'assessment.json',
+                                          signal=pin, transitions=transitions, max_latency_s=.08)
+              boundaries = write_segmentation(measured, report, observed,
+                                              target / 'rx-gpio-boundaries.json')
+              if observed['status'] != 'diagnostic_only' or not observed['sides']['original']['observed']:
+                  raise SystemExit(f'Axis-1 reference not attested: {observed.get("reason")}')
+              if any(report[f'physical_sp_{side}']['outside_sram_count'] for side in ('original', 'reconstructed')):
+                  raise SystemExit(f'Axis-1 {label} physical SP outside SRAM')
+              outcomes[label] = {
+                  'status': observed['status'], 'original_sha256': measured['original_sha256'],
+                  'candidate_sha256': measured['candidate_sha256'],
+                  'reference_observed': observed['sides']['original']['observed'],
+                  'candidate_observed': observed['sides']['reconstructed']['observed'],
+                  'selected_edge_within_tolerance': observed['selected_output_edge_times_within_tolerance'],
+                  'reference_edges_s': [x['first_edge_s'] for x in observed['sides']['original']['transitions']],
+                  'candidate_edges_s': [x['first_edge_s'] for x in observed['sides']['reconstructed']['transitions']],
+                  'boundary_status': boundaries['status'],
+                  'udr_gpio_deltas': boundaries.get('candidate_minus_original'),
+                  'boundary_reason': boundaries.get('reason'),
+              }
+          (out / 'summary.json').write_text(json.dumps(outcomes, indent=2) + '\n')
+          print('Axis-1 G26 selected-output diagnostic (NOT equivalence):', outcomes)
+          PY
+          cat "$RUNNER_TEMP/g26-axis1.log"
       - name: Isolate terminal-to-GPIO contract in independent AVR firmware
         env:
           QT_QPA_PLATFORM: offscreen
@@ -2773,6 +2865,8 @@ jobs:
           path: |
             ${{ runner.temp }}/host-tests.log
             ${{ runner.temp }}/mega-stack-trial.log
+            ${{ runner.temp }}/g26-axis1.log
+            ${{ runner.temp }}/g26-axis1/**
             ${{ runner.temp }}/stack-map/diagnostic.json
             ${{ runner.temp }}/stack-map/candidate_symbols.json
             ${{ runner.temp }}/ir-attribution/attribution.json
