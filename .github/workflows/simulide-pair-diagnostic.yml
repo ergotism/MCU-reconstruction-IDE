@@ -1459,7 +1459,9 @@ jobs:
               raise SystemExit('Pinned circuit D56/A2-to-PORTF2 wiring not verified')
           plan = json.loads((root / 'terminal-gpio-contract/scenario.json').read_text())
           plan.pop('watch_flash_byte_addresses', None)
-          plan['channels'] = {pin: pin}
+          if 'mega2560-63-PORTD7' not in plan['channels']:
+              raise SystemExit('Existing axis-0 output missing from G26 scenario')
+          plan['channels'][pin] = pin
           for index, row in enumerate(plan['serial']['inputs']):
               row['text'] = f'G26 S{index} P1\n'
           scenario = out / 'scenario.json'
@@ -1502,7 +1504,17 @@ jobs:
                   raise SystemExit(f'Axis-1 reference not attested: {observed.get("reason")}')
               if any(report[f'physical_sp_{side}']['outside_sram_count'] for side in ('original', 'reconstructed')):
                   raise SystemExit(f'Axis-1 {label} physical SP outside SRAM')
+              # The second output is selected; also retain the first axis as a
+              # negative-control channel, rather than silently ignoring it.
+              cross_edges = {
+                  side: [edge for edge in report[side]['signals']['mega2560-63-PORTD7']['edges']
+                         if plan['serial']['inputs'][0]['time_s'] <= edge[0] < plan['duration_s']]
+                  for side in ('original', 'reconstructed')
+              }
+              if cross_edges['original']:
+                  raise SystemExit(f'Axis-0 negative control changed in reference: {cross_edges["original"]}')
               outcomes[label] = {
+                  'axis0_negative_control_edges': cross_edges,
                   'status': observed['status'], 'original_sha256': measured['original_sha256'],
                   'candidate_sha256': measured['candidate_sha256'],
                   'reference_observed': observed['sides']['original']['observed'],
