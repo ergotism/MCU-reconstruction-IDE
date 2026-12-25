@@ -30,10 +30,16 @@ def setup(tmp_path, monkeypatch):
         (output / 'report.json').write_text(json.dumps({
             'uart_rx_delivery_original': {'complete': True},
             'uart_rx_delivery_reconstructed': {'complete': True}, 'mismatch_count': 1,
-            'serial_original_hex': b'ACK'.hex(),
-            'serial_reconstructed_hex': b'ACK'.hex(),
-            'serial_original_time_ps': [320_000_000_000, 321_000_000_000, 322_000_000_000],
-            'serial_reconstructed_time_ps': [330_000_000_000, 331_000_000_000, 332_000_000_000]}))
+            'serial_original_hex': b'READYACK'.hex(),
+            'serial_reconstructed_hex': b'READYACK'.hex(),
+            'serial_original_time_ps': [100_000_000_000 + i * 1_000_000_000 for i in range(5)] +
+                                       [320_000_000_000, 321_000_000_000, 322_000_000_000],
+            'serial_reconstructed_time_ps': [110_000_000_000 + i * 1_000_000_000 for i in range(5)] +
+                                            [330_000_000_000, 331_000_000_000, 332_000_000_000],
+            'uart_rx_enable_original': {'truncated': False, 'events': [
+                {'module': 'USART0', 'enabled': True, 'time_ps': 90_000_000_000}]},
+            'uart_rx_enable_reconstructed': {'truncated': False, 'events': [
+                {'module': 'USART0', 'enabled': True, 'time_ps': 95_000_000_000}]}}))
         return {'status': 'mismatch', 'report_path': str(output / 'report.json')}
     monkeypatch.setattr(mod, 'compare', fake_compare)
     def fake_attested_plan(**kwargs):
@@ -73,6 +79,8 @@ def test_automatic_baseline_uses_late_probe_and_final_only_attested_schedule(set
     assert final['channels'] == frozen['channels']
     assert result['equivalence_proven'] is False
     assert Path(result['readiness_path']).is_file()
+    assert result['final_startup']['sides']['original']['marker_end_ps'] == 104_000_000_000
+    assert (setup[5] / 'final-startup.json').is_file()
 
 
 def test_opt_in_response_window_is_per_command_and_not_a_parser_cost(setup):
@@ -89,6 +97,36 @@ def test_opt_in_response_window_is_per_command_and_not_a_parser_cost(setup):
     assert json.loads((output / 'command-response-windows.json').read_text()) == evidence
 
 
+@pytest.mark.parametrize('side,change', [
+    ('original', 'missing_marker'), ('reconstructed', 'late_marker'),
+    ('original', 'missing_rxen'), ('reconstructed', 'rxen_disabled'),
+    ('original', 'rxen_history_truncated')])
+def test_final_replay_rechecks_both_startup_boundaries(setup, monkeypatch, side, change):
+    original_compare = mod.compare
+    def changed(*args):
+        result = original_compare(*args)
+        if args[-1].name == 'terminal-pair':
+            path = Path(result['report_path'])
+            report = json.loads(path.read_text())
+            if change == 'missing_marker':
+                report[f'serial_{side}_hex'] = b'NOTRDACK'.hex()
+            elif change == 'late_marker':
+                report[f'serial_{side}_time_ps'][4] = 319_000_000_000
+            elif change == 'missing_rxen':
+                report[f'uart_rx_enable_{side}']['events'] = []
+            elif change == 'rxen_history_truncated':
+                report[f'uart_rx_enable_{side}']['truncated'] = True
+            else:
+                report[f'uart_rx_enable_{side}']['events'].append(
+                    {'module': 'USART0', 'enabled': False, 'time_ps': 200_000_000_000})
+            path.write_text(json.dumps(report))
+        return result
+    monkeypatch.setattr(mod, 'compare', changed)
+    with pytest.raises(ValueError, match=f'Final replay startup {side} NOT_VERIFIED'):
+        _run(setup)
+    assert not (setup[5] / 'final-startup.json').exists()
+
+
 def test_missing_or_wrong_window_response_is_not_verified(setup, monkeypatch):
     original_compare = mod.compare
     def wrong_window(*args):
@@ -96,7 +134,7 @@ def test_missing_or_wrong_window_response_is_not_verified(setup, monkeypatch):
         if args[-1].name == 'terminal-pair':
             path = Path(result['report_path'])
             report = json.loads(path.read_text())
-            report['serial_reconstructed_time_ps'] = [300_000_000_000] * 3
+            report['serial_reconstructed_time_ps'] = report['serial_reconstructed_time_ps'][:5] + [300_000_000_000] * 3
             path.write_text(json.dumps(report))
         return result
     monkeypatch.setattr(mod, 'compare', wrong_window)
@@ -112,9 +150,9 @@ def test_duplicate_fragment_in_one_window_is_ambiguous(setup, monkeypatch):
         if args[-1].name == 'terminal-pair':
             path = Path(result['report_path'])
             report = json.loads(path.read_text())
-            report['serial_original_hex'] = b'ACKACK'.hex()
-            report['serial_original_time_ps'] = [320_000_000_000 + n * 1_000_000_000
-                                                 for n in range(6)]
+            report['serial_original_hex'] = b'READYACKACK'.hex()
+            report['serial_original_time_ps'] += [323_000_000_000 + n * 1_000_000_000
+                                                  for n in range(3)]
             path.write_text(json.dumps(report))
         return result
     monkeypatch.setattr(mod, 'compare', duplicate)

@@ -17,6 +17,38 @@ from tools.measure_uart_response_window import response_window
 from tools.probe_avr_post_startup import attested_plan
 
 
+def attest_final_startup(report: dict, marker: bytes, first_input_ps: int) -> dict:
+    """Recheck observed startup in the fresh replay, not only the baseline runs."""
+    evidence = {}
+    for side in ('original', 'reconstructed'):
+        try:
+            raw = bytes.fromhex(report[f'serial_{side}_hex'])
+            times = report[f'serial_{side}_time_ps']
+            rxen_trace = report[f'uart_rx_enable_{side}']
+            events = rxen_trace['events']
+            if (rxen_trace['truncated'] and
+                    (not events or events[-1]['time_ps'] < first_input_ps)):
+                raise ValueError('RXEN history truncated before first input')
+            index = raw.find(marker)
+            if (index < 0 or len(times) != len(raw) or
+                    type(first_input_ps) is not int or first_input_ps <= 0 or
+                    times[index + len(marker) - 1] >= first_input_ps):
+                raise ValueError('startup marker absent or not wholly before first input')
+            changes = [item for item in events if item['module'].endswith('USART0')
+                       and item['time_ps'] < first_input_ps]
+            first_enable = next((item for item in changes if item['enabled']), None)
+            if first_enable is None or not changes[-1]['enabled']:
+                raise ValueError('USART0 RXEN not enabled before first input')
+            evidence[side] = {'marker_end_ps': times[index + len(marker) - 1],
+                              'first_rxen0_ps': first_enable['time_ps']}
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            raise ValueError(f'Final replay startup {side} NOT_VERIFIED: {exc}') from exc
+    return {'status': 'diagnostic_only', 'equivalence_proven': False,
+            'first_input_ps': first_input_ps, 'sides': evidence,
+            'scope': 'Final fresh replay observed marker and RXEN0 before input; '
+                     'not universal parser/peripheral readiness'}
+
+
 def verify_terminal_draft(*, runner: Path, circuit: Path, circ_id: str, mcu: str,
                           original: Path, candidate: Path, base: dict,
                           commands: list[str], marker: str, output: Path,
@@ -25,9 +57,10 @@ def verify_terminal_draft(*, runner: Path, circuit: Path, circ_id: str, mcu: str
                           response_fragments: list[str] | None = None) -> dict:
     """Fail closed if the explicitly chosen marker is not seen before input.
 
-    The baseline sends an inert newline near the *end* of the configured
-    observation period. This is a probe boundary, never an assumption that the
-    application is ready then. The final input schedule is calculated only
+    The baseline sends a newline near the *end* of its separate observation
+    run. It need not be semantically inert for arbitrary firmware: it only
+    marks a probe boundary, never an assumption that the application is ready.
+    The fresh final replay rechecks marker and RXEN0. Its schedule is calculated only
     from observed RXEN0 and marker timestamps on both images. UART marker
     semantics belong to the user and the selected firmware, not this API.
     """
@@ -99,6 +132,9 @@ def verify_terminal_draft(*, runner: Path, circuit: Path, circ_id: str, mcu: str
     if any(report[f'uart_rx_delivery_{side}']['complete'] is not True
            for side in ('original', 'reconstructed')):
         raise ValueError('Post-startup terminal RX delivery incomplete: NOT_VERIFIED')
+    final_startup = attest_final_startup(
+        report, marker.encode('ascii'), round(plan['serial']['inputs'][0]['time_s'] * 1e12))
+    (output / 'final-startup.json').write_text(json.dumps(final_startup, indent=2) + '\n')
     response_evidence = None
     if response_fragments is not None:
         schedule = plan['serial']['inputs']
@@ -132,4 +168,5 @@ def verify_terminal_draft(*, runner: Path, circuit: Path, circ_id: str, mcu: str
     return {'report': report, 'report_path': str(report_path),
             'readiness_path': str(output / 'readiness.json'),
             'scenario_path': str(scheduled), 'equivalence_proven': False,
+            'final_startup': final_startup,
             'command_response_windows': response_evidence}
