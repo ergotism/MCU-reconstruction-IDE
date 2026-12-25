@@ -137,8 +137,16 @@ fixtures в [CI 51842092670](https://github.com/ergotism/MCU-reconstruction-IDE/
 агрегированное UART-временное**. Это отрицательный временной контроль, не
 измерение затрат реализации конкретной команды: TX-фрагмент мог возникнуть
 по иной причине, и полного покрытия схемы нет. Для более узких post-ready
-выбранных границ см. `docs/CONVEY15_VALIDATION.md`. Это также не тест
-бинарника реального устройства.
+выбранных границ см. `docs/CONVEY15_VALIDATION.md`. Повторный CI на HEAD
+[c15bad0](https://github.com/ergotism/MCU-reconstruction-IDE/commit/c15bad04)
+проверил дополнительную защиту: startup-маркер и RXEN0 повторно аттестуются
+**в свежем финальном replay**, а не только в предварительном baseline.
+Host/headless GUI [51853136096](https://github.com/ergotism/MCU-reconstruction-IDE/actions/runs/51853136096),
+независимый Arduino [51853136193](https://github.com/ergotism/MCU-reconstruction-IDE/actions/runs/51853136193)
+и reconstructed G26/I6/G5 [51853136147](https://github.com/ergotism/MCU-reconstruction-IDE/actions/runs/51853136147)
+успешны как проверки выполнения. Отрицательные временные контроли остаются
+отрицательными; ни один из этих прогонов не доказывает общую I/O-эквивалентность.
+Это также не тест бинарника реального устройства.
 
 Пример только для тестовой схемы Mega с `CircId=mega2560-63` и
 `SerialTerm-901`. Подставьте точные IDs **своей** схемы; простой копипаст не
