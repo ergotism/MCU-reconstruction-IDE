@@ -80,7 +80,7 @@ def test_automatic_baseline_uses_late_probe_and_final_only_attested_schedule(set
     assert result['equivalence_proven'] is False
     assert Path(result['readiness_path']).is_file()
     assert result['final_startup']['sides']['original']['marker_end_ps'] == 104_000_000_000
-    assert (setup[5] / 'final-startup.json').is_file()
+    assert Path(result['final_startup_path']).is_file()
 
 
 def test_opt_in_response_window_is_per_command_and_not_a_parser_cost(setup):

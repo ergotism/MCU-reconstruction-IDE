@@ -488,7 +488,9 @@ class WorkerResultsMixin:
         elif w_type == "simulide_auto_verify":
             report = res["report"]
             terminal_evidence = (f"\nРасписание после наблюдаемого маркера: {res['scenario_path']}"
-                                 f"\nBaseline и граница готовности: {res['readiness_path']}"
+                                 f"\nBaseline и граница ввода (не общая готовность): {res['readiness_path']}"
+                                 f"\nПовторная проверка маркера и RXEN0 в финальном прогоне: "
+                                 f"{res['final_startup_path']}"
                                  if res.get('terminal_draft') else '')
             if report.get('serial_timing'):
                 timing = report['serial_timing']

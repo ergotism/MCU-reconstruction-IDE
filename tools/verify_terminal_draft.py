@@ -168,6 +168,7 @@ def verify_terminal_draft(*, runner: Path, circuit: Path, circ_id: str, mcu: str
             json.dumps(response_evidence, ensure_ascii=False, indent=2) + '\n')
     return {'report': report, 'report_path': str(report_path),
             'readiness_path': str(output / 'readiness.json'),
+            'final_startup_path': str(output / 'final-startup.json'),
             'scenario_path': str(scheduled), 'equivalence_proven': False,
             'final_startup': final_startup,
             'command_response_windows': response_evidence}
