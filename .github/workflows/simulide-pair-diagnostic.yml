@@ -127,6 +127,11 @@ jobs:
           elif test -f evidence/g26-pc-slices.log; then
             echo "::error title=G26 PC-slice diagnostic NOT_VERIFIED::$(tail -n 12 evidence/g26-pc-slices.log | tr '\n' ' ' | cut -c1-2800)"
           fi
+          if test -f evidence/terminal-gpio-contract/pc-top512/summary.json; then
+            echo "::notice title=G26 candidate top-512 PC coverage (NOT costs)::$(jq -c '{candidate_sha256, commands: [.commands[] | {command, total_steps, top128_other_steps, top512_other_steps, top512_distinct_pcs, mapped_cpp_steps, top_cpp_lines: .top_cpp_lines[:4]}]}' evidence/terminal-gpio-contract/pc-top512/summary.json | cut -c1-3500)"
+          elif test -f evidence/g26-pc-top512.log; then
+            echo "::error title=G26 top-512 diagnostic NOT_VERIFIED::$(tail -n 12 evidence/g26-pc-top512.log | tr '\n' ' ' | cut -c1-2800)"
+          fi
           if test -f evidence/stack-o2-g26/pc-window-summary.json; then
             echo "::notice title=O2 G26 UDR-to-GPIO PC steps (NOT costs)::$(tr '\n' ' ' < evidence/stack-o2-g26/pc-window-summary.json | cut -c1-2800)"
           elif test -f evidence/stack-o2-pc.log; then
@@ -1655,6 +1660,89 @@ jobs:
           print('G26 candidate-only four-slice PC residual (NOT costs):', summary)
           PY
           cat "$RUNNER_TEMP/g26-pc-slices.log"
+      - name: Probe optional top-512 on attested candidate G26 PC windows
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' > "$RUNNER_TEMP/g26-pc-top512.log" 2>&1
+          import json, os
+          from pathlib import Path
+          from tools.assess_terminal_gpio_contract import write_assessment as assess_gpio
+          from tools.attribute_pc_latency_windows import attribute_window_lines
+          from tools.compare_simulide_pair import compare
+          from tools.profile_pc_latency_windows import write_assessment as assess_pcs
+          from tools.segment_terminal_gpio_latency import write_segmentation
+          from tools.summarize_simulide_baseline import summarize_run
+          root = Path(os.environ['RUNNER_TEMP'])
+          base = root / 'terminal-gpio-contract'
+          out = base / 'pc-top512'
+          out.mkdir(parents=True, exist_ok=True)
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          circuit = root / 'pair-setup/circuit.sim1'
+          original = root / 'reference/convey15.hex'
+          candidate = root / 'current-candidate/candidate.hex'
+          baseline = json.loads((base / 'rx-gpio-boundaries.json').read_text())
+          whole128 = json.loads((base / 'pc-window-histograms.json').read_text())
+          labels = [{'firmware': side, 'command_index': command}
+                    for side in ('original', 'reconstructed') for command in range(2)]
+          plan = json.loads((base / 'pc-window-scenario.json').read_text())
+          if len(plan['pc_time_windows']) != 4 or 'pc_time_top_limit' in plan:
+              raise SystemExit('Default top-128 replay scenario changed')
+          plan['pc_time_top_limit'] = 512
+          scenario = out / 'scenario.json'
+          scenario.write_text(json.dumps(plan, indent=2) + '\n')
+          manifest = compare(runner, circuit, 'mega2560-63', 'atmega2560', original,
+                             candidate, scenario, out / 'pair', timeout_s=120)
+          if manifest['status'] == 'not_verified':
+              raise SystemExit(f'G26 top-512 pair NOT_VERIFIED: {manifest.get("error")}')
+          measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                                   candidate=candidate, scenario=scenario,
+                                   manifest=out / 'pair/comparison.json')
+          report = json.loads(Path(manifest['report_path']).read_text())
+          if not report['serial_matched']:
+              raise SystemExit('G26 top-512 full captured UART differs')
+          transitions = [
+              {'input_index': 0, 'before': 0, 'after': 1, 'uart_response': 'G26: axis 0 driver=OFF'},
+              {'input_index': 1, 'before': 1, 'after': 0, 'uart_response': 'G26: axis 0 driver=ON'},
+          ]
+          gpio = assess_gpio(measured, report, out / 'gpio.json',
+                             signal='mega2560-63-PORTD7', transitions=transitions,
+                             max_latency_s=.08)
+          if (gpio['status'] != 'diagnostic_only' or
+                  not all(gpio['sides'][s]['observed'] for s in ('original', 'reconstructed')) or
+                  any(report[f'physical_sp_{s}']['outside_sram_count']
+                      for s in ('original', 'reconstructed'))):
+              raise SystemExit('G26 top-512 UART/GPIO or physical SP not observed')
+          replay = write_segmentation(measured, report, gpio, out / 'boundaries.json')
+          detail = assess_pcs(baseline, replay, labels, report,
+                              measured['original_sha256'], measured['candidate_sha256'],
+                              out / 'histograms.json')
+          if detail['status'] != 'diagnostic_only':
+              raise SystemExit(f'G26 top-512 PC windows NOT_VERIFIED: {detail.get("reason")}')
+          mapped = attribute_window_lines(candidate, root / 'current-candidate/generated.cpp',
+                                          detail, out / 'source')
+          if mapped['status'] != 'diagnostic_only':
+              raise SystemExit(f'G26 top-512 debug Flash NOT_VERIFIED: {mapped.get("reason")}')
+          prior = [r for r in whole128['rows'] if r['firmware'] == 'reconstructed']
+          current = [r for r in detail['rows'] if r['firmware'] == 'reconstructed']
+          if (whole128['candidate_sha256'] != detail['candidate_sha256'] or
+                  len(prior) != len(current) or
+                  any(a['total_steps'] != b['total_steps'] for a, b in zip(prior, current))):
+              raise SystemExit('G26 top-128 and top-512 candidate step totals differ')
+          summary = {'candidate_sha256': detail['candidate_sha256'],
+                     'commands': [{'command': i, 'total_steps': b['total_steps'],
+                                   'top128_other_steps': a['other_steps'],
+                                   'top512_other_steps': b['other_steps'],
+                                   'top512_distinct_pcs': b['distinct_pcs'],
+                                   'mapped_cpp_steps': mapped['windows'][i]['mapped_cpp_steps'],
+                                   'top_cpp_lines': mapped['windows'][i]['top_cpp_lines'][:8]}
+                                  for i, (a, b) in enumerate(zip(prior, current))]}
+          (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print('G26 top-512 candidate own-HEX coverage, NOT instruction costs:', summary)
+          PY
+          cat "$RUNNER_TEMP/g26-pc-top512.log"
       - name: Trial out-of-line O2 virtual stack on post-ready Mega G26 without changing product
         env:
           QT_QPA_PLATFORM: offscreen
@@ -3501,6 +3589,7 @@ jobs:
             ${{ runner.temp }}/io-readable-candidate/external-windows.json
             ${{ runner.temp }}/terminal-gpio-contract/**
             ${{ runner.temp }}/g26-pc-slices.log
+            ${{ runner.temp }}/g26-pc-top512.log
             ${{ runner.temp }}/stack-o2-g26/**
             ${{ runner.temp }}/terminal-gpio-fixture/**
             ${{ runner.temp }}/arduino-line-gpio/**

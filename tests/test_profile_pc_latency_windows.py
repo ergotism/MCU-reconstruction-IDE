@@ -42,6 +42,24 @@ def test_pc_windows_are_image_specific_and_attested_to_replayed_edges():
                                 'a' * 64, 'b' * 64)['status'] == 'not_verified'
 
 
+def test_explicit_top512_replay_keeps_old_top128_mode_unchanged():
+    _, baseline, plan, labels, report = _fixtures()
+    plan['pc_time_top_limit'] = 512
+    ranked = [{'pc_word': pc, 'steps': 1} for pc in range(512)]
+    for run in report['runs']:
+        for item in run['response']['bounded_pc_time_windows']['windows']:
+            item.update(total_steps=512, distinct_pcs=512, other_steps=0,
+                        top_pcs=deepcopy(ranked))
+        run['response']['bounded_pc_time_windows']['top_limit'] = 512
+    result = assess_window_replay(baseline, baseline, labels, report, 'a' * 64, 'b' * 64)
+    assert result['status'] == 'diagnostic_only'
+    assert result['rows'][2]['total_steps'] == 512
+    assert 'top 512' in result['scope']
+    report['scenario'].pop('pc_time_top_limit')
+    assert assess_window_replay(baseline, baseline, labels, report,
+                                'a' * 64, 'b' * 64)['status'] == 'not_verified'
+
+
 def test_overlap_command_boundary_is_rejected():
     scenario, bounds, _, _, _ = _fixtures()
     bounds['sides']['original'][0]['gpio_edge_s'] = .21

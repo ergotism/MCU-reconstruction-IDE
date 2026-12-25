@@ -65,22 +65,26 @@ def decode_uart_times(reply: dict, byte_count: int, duration_s: float,
     return times
 
 
-def validate_pc_time_windows(reply: dict, requested: list[dict], flash_words: int) -> dict:
+def validate_pc_time_windows(reply: dict, requested: list[dict], flash_words: int,
+                             *, top_limit: int = 128) -> dict:
     """Attest complete counters and bounded sparse PCs, not execution causality."""
     value = reply.get('bounded_pc_time_windows')
     if (not isinstance(value, dict) or value.get('requested') != requested or
+            type(top_limit) is not int or top_limit not in (128, 512) or
+            type(value.get('top_limit', 128)) is not int or
+            value.get('top_limit', 128) != top_limit or
             not isinstance(value.get('windows'), list) or len(value['windows']) != len(requested) or
             type(flash_words) is not int or not 0 < flash_words <= 262144):
         raise SimulIDEError('Runner не подтвердил окна наблюдения PC.')
     for index, entry in enumerate(value['windows']):
         if (not isinstance(entry, dict) or entry.get('index') != index or
-                not isinstance(entry.get('top_pcs'), list) or len(entry['top_pcs']) > 128):
+                not isinstance(entry.get('top_pcs'), list) or len(entry['top_pcs']) > top_limit):
             raise SimulIDEError('Runner вернул неполное окно PC.')
         total, other, distinct = (entry.get(k) for k in ('total_steps', 'other_steps', 'distinct_pcs'))
         if any(type(v) not in (int, float) or not math.isfinite(v) or int(v) != v or not 0 <= v < 2**53
                for v in (total, other, distinct)):
             raise SimulIDEError('Неверные счётчики окна PC.')
-        if distinct < len(entry['top_pcs']) or (distinct > 128) != (other > 0):
+        if distinct < len(entry['top_pcs']) or (distinct > top_limit) != (other > 0):
             raise SimulIDEError('Усечённая гистограмма PC противоречива.')
         seen = set()
         counts = []
@@ -95,8 +99,8 @@ def validate_pc_time_windows(reply: dict, requested: list[dict], flash_words: in
             seen.add(word)
             counts.append(int(count))
         if (int(total) != sum(counts) + int(other) or
-                (distinct <= 128 and distinct != len(counts)) or
-                (distinct > 128 and len(counts) != 128) or
+                (distinct <= top_limit and distinct != len(counts)) or
+                (distinct > top_limit and len(counts) != top_limit) or
                 any(a < b for a, b in zip(counts, counts[1:]))):
             raise SimulIDEError('Сумма или порядок PC-шагов неверны.')
     return value
@@ -570,7 +574,7 @@ def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
         raise SimulIDEError("Сценарий должен быть JSON-объектом.")
     # Unknown fields must fail closed: silently ignoring a requested stimulus
     # could report a false PASS for an untested command parser.
-    unsupported = set(scenario) - {"duration_s", "tolerance_s", "inputs", "channels", "serial", "watch_flash_byte_addresses", "pc_time_windows"}
+    unsupported = set(scenario) - {"duration_s", "tolerance_s", "inputs", "channels", "serial", "watch_flash_byte_addresses", "pc_time_windows", "pc_time_top_limit"}
     if unsupported:
         raise SimulIDEError("Сценарий содержит неподдерживаемые поля: "
                             + ", ".join(sorted(map(str, unsupported)))
@@ -627,6 +631,10 @@ def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
                 raise SimulIDEError('pc_time_windows: окно за пределами симуляции.')
             checked.append({'start_s': float(start), 'end_s': float(end)})
         plan['pc_time_windows'] = checked
+    if 'pc_time_top_limit' in scenario:
+        if 'pc_time_windows' not in plan or type(scenario['pc_time_top_limit']) is not int or scenario['pc_time_top_limit'] != 512:
+            raise SimulIDEError('pc_time_top_limit: только явный top-512 при запрошенных PC-окнах.')
+        plan['pc_time_top_limit'] = 512
     if "watch_flash_byte_addresses" in scenario:
         addresses = scenario["watch_flash_byte_addresses"]
         if (not isinstance(addresses, list) or not 1 <= len(addresses) <= 16 or
@@ -754,6 +762,8 @@ class SimulIDEAutomation:
             raise SimulIDEError("Runner не поддерживает наблюдение выбранных Flash PC.")
         if 'pc_time_windows' in scenario and caps.get('bounded_pc_time_windows') is not True:
             raise SimulIDEError('Runner не поддерживает ограниченные временные окна PC.')
+        if 'pc_time_top_limit' in scenario and caps.get('bounded_pc_time_windows_512') is not True:
+            raise SimulIDEError('Runner не подтвердил расширенный top-512 для PC-окон.')
         source = Path(circuit).resolve()
         inventory = inspect_circuit(source)
         plan = validate_scenario(scenario, inventory, circ_id)
@@ -793,7 +803,8 @@ class SimulIDEAutomation:
             elif "physical_sp_samples" in reply:
                 raise SimulIDEError("Runner вернул отсчёты стека без заявленной возможности.")
             if 'pc_time_windows' in plan:
-                validate_pc_time_windows(reply, plan['pc_time_windows'], reply.get('flash_size_words'))
+                validate_pc_time_windows(reply, plan['pc_time_windows'], reply.get('flash_size_words'),
+                                         top_limit=plan.get('pc_time_top_limit', 128))
             elif 'bounded_pc_time_windows' in reply:
                 raise SimulIDEError('Runner вернул незапрошенные временные окна PC.')
             if "watch_flash_byte_addresses" in plan:

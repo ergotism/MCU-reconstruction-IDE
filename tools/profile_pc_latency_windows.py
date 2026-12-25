@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 
 from core.emulator.simulide_automation import validate_pc_time_windows
+from core.emulator.simulide_controller import SimulIDEError
 
 
 def prepare_windows(scenario: dict, boundaries: dict) -> tuple[dict, list[dict]]:
@@ -49,13 +50,15 @@ def assess_window_replay(baseline: dict, replay: dict, labels: list[dict],
             # runs of the same side must have the same SHA.
             raise ValueError('HEX identity differs across baseline and replay')
         request = report['scenario']['pc_time_windows']
+        top_limit = report['scenario'].get('pc_time_top_limit', 128)
         if len(request) != len(labels) or len(request) > 8:
             raise ValueError('Missing bounded PC time windows')
         samples = {}
         for run_index, side in enumerate(('original', 'reconstructed')):
             response = report['runs'][run_index]['response']
             samples[side] = validate_pc_time_windows(response, request,
-                                                     response['flash_size_words'])['windows']
+                                                     response['flash_size_words'],
+                                                     top_limit=top_limit)['windows']
             if report['runs'][run_index]['request']['firmware_sha256'] != (
                     original_sha if side == 'original' else candidate_sha):
                 raise ValueError('PC histogram firmware SHA does not match baseline')
@@ -81,9 +84,9 @@ def assess_window_replay(baseline: dict, replay: dict, labels: list[dict],
         result.update(status='diagnostic_only', original_sha256=original_sha,
                       candidate_sha256=candidate_sha, rows=rows,
                       scope='Per-firmware selected AVR PC steps between last hardware UDR read and GPIO edge. '
-                            'Histogram is top 128 PCs plus residual, includes interrupts/background work; '
+                            f'Histogram is top {top_limit} PCs plus residual, includes interrupts/background work; '
                             'step counts are not cycles or parser costs; no cross-HEX PC correspondence or equivalence.')
-    except (KeyError, IndexError, TypeError, ValueError) as exc:
+    except (KeyError, IndexError, TypeError, ValueError, SimulIDEError) as exc:
         result['reason'] = f'{type(exc).__name__}: {exc}'[:500]
     return result
 

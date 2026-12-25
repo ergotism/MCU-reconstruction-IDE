@@ -280,7 +280,7 @@ new file mode 100644
 index 0000000..c4d86cc
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,810 @@
+@@ -0,0 +1,816 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -447,6 +447,7 @@ index 0000000..c4d86cc
 +            {"uart_rx_enable_trace", true}, {"indirect_data_pre_rxen_trace", true},
 +            {"physical_sp_samples", true}, {"flash_identity", true},
 +            {"selected_flash_pc_watch", true}, {"bounded_pc_time_windows", true},
++            {"bounded_pc_time_windows_512", true},
 +            {"mcus", QJsonArray{"atmega328p", "atmega2560"}}};
 +        std::printf("%s\n", QJsonDocument(caps).toJson(QJsonDocument::Compact).constData());
 +        return 0;
@@ -600,6 +601,10 @@ index 0000000..c4d86cc
 +    if (!windowValue.isUndefined() && (!windowValue.isArray() || windowValue.toArray().size() > 8))
 +        return fail("Invalid PC time windows");
 +    const QJsonArray timeWindowRequest = windowValue.toArray();
++    const QJsonValue topLimitValue = scenario.value("pc_time_top_limit");
++    if (!topLimitValue.isUndefined() && (timeWindowRequest.isEmpty() || !topLimitValue.isDouble()
++        || topLimitValue.toDouble() != 512)) return fail("Invalid PC window top limit");
++    const int pcTimeTopLimit = topLimitValue.isUndefined() ? 128 : 512;
 +    QVector<QPair<quint64,quint64>> timeWindowBounds;
 +    for (const auto &item : timeWindowRequest) {
 +        if (!item.isObject() || item.toObject().size() != 2) return fail("Invalid PC time window object");
@@ -1013,7 +1018,7 @@ index 0000000..c4d86cc
 +            });
 +            QJsonArray top;
 +            quint64 shown = 0;
-+            for (int j=0; j<ranked.size() && j<128; ++j) {
++            for (int j=0; j<ranked.size() && j<pcTimeTopLimit; ++j) {
 +                if (ranked[j].first >= selected->flashSize()) return fail("Window PC outside loaded Flash");
 +                top.append(QJsonObject{{"pc_word", int(ranked[j].first)},
 +                                       {"steps", double(ranked[j].second)}});
@@ -1023,9 +1028,10 @@ index 0000000..c4d86cc
 +                {"distinct_pcs", ranked.size()}, {"other_steps", double(timeWindowSteps[i] - shown)},
 +                {"top_pcs", top}});
 +        }
-+        reply.insert("bounded_pc_time_windows", QJsonObject{{"requested", timeWindowRequest},
-+            {"windows", results},
-+            {"scope", "Selected AVR PC before step, explicit simulated-time windows; top 128 PCs and residual steps. Not full path, call stack, source cost, I/O causality or equivalence"}});
++        QJsonObject windowReply{{"requested", timeWindowRequest}, {"windows", results},
++            {"scope", QString("Selected AVR PC before step, explicit simulated-time windows; top %1 PCs and residual steps. Not full path, call stack, source cost, I/O causality or equivalence").arg(pcTimeTopLimit)}};
++        if (pcTimeTopLimit == 512) windowReply.insert("top_limit", pcTimeTopLimit);
++        reply.insert("bounded_pc_time_windows", windowReply);
 +    }
 +    if (!watchRequested.isEmpty()) {
 +        QJsonArray watches;
