@@ -9,8 +9,10 @@ on:
     paths:
       - '.github/workflows/simulide-line-gpio-diagnostic.yml'
       - 'integrations/simulide_sr2/arduino_line_gpio_smoke/**'
+      - 'integrations/simulide_sr2/arduino_line_gpio_static_smoke/**'
       - 'integrations/simulide_sr2/automation.patch'
       - 'tools/probe_arduino_line_gpio.py'
+      - 'tests/test_probe_arduino_line_gpio.py'
       - 'tools/segment_terminal_gpio_latency.py'
       - 'tests/test_segment_terminal_gpio_latency.py'
       - 'tools/assess_terminal_gpio_contract.py'
@@ -38,7 +40,7 @@ jobs:
           python -m pip install -r requirements.txt pytest
           python -m pytest -q tests/test_assess_terminal_gpio_contract.py \
             tests/test_diagnose_external_windows.py tests/test_probe_avr_post_startup.py \
-            tests/test_segment_terminal_gpio_latency.py
+            tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py
       - name: Build pinned managed SR2 in separate directory
         shell: bash
         run: |
@@ -79,6 +81,17 @@ jobs:
           python tools/profile_avr_reconstruction.py --firmware "$original" \
             --mcu atmega2560 --f-cpu 16000000 \
             --output "$RUNNER_TEMP/arduino-line-gpio/reconstruction"
+          mkdir -p "$RUNNER_TEMP/arduino-line-gpio-static"
+          timeout 360s "$RUNNER_TEMP/arduino-uart/bin/arduino-cli" compile \
+            --fqbn arduino:avr:mega:cpu=atmega2560 \
+            --build-path "$RUNNER_TEMP/arduino-line-gpio-static/build" \
+            --output-dir "$RUNNER_TEMP/arduino-line-gpio-static/output" \
+            integrations/simulide_sr2/arduino_line_gpio_static_smoke
+          static="$RUNNER_TEMP/arduino-line-gpio-static/output/arduino_line_gpio_static_smoke.ino.hex"
+          test -s "$static"
+          python tools/profile_avr_reconstruction.py --firmware "$static" \
+            --mcu atmega2560 --f-cpu 16000000 \
+            --output "$RUNNER_TEMP/arduino-line-gpio-static/reconstruction"
       - name: Classify selected output after observed readiness
         shell: bash
         run: |
@@ -90,7 +103,8 @@ jobs:
           root = Path(os.environ['RUNNER_TEMP'])
           fixture(root / 'simulide-sr2', root / 'pair-setup')
           PY
-          python tools/probe_arduino_line_gpio.py --root "$RUNNER_TEMP"
+          python tools/probe_arduino_line_gpio.py --root "$RUNNER_TEMP" --fixture string
+          python tools/probe_arduino_line_gpio.py --root "$RUNNER_TEMP" --fixture static
       - name: Retain selected evidence even on failure
         if: always()
         uses: actions/upload-artifact@v4
@@ -98,5 +112,6 @@ jobs:
           name: arduino-line-to-gpio-two-hex
           path: |
             ${{ runner.temp }}/arduino-line-gpio/**
+            ${{ runner.temp }}/arduino-line-gpio-static/**
             ${{ runner.temp }}/pair-setup/circuit.sim1
           retention-days: 14

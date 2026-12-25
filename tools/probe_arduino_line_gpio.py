@@ -18,14 +18,23 @@ from tools.summarize_simulide_baseline import summarize_run
 from tools.segment_terminal_gpio_latency import write_segmentation
 
 
-def run(root: Path) -> dict:
-    out = root / 'arduino-line-gpio'
+_FIXTURES = {
+    'string': ('arduino-line-gpio', 'arduino_line_gpio_smoke.ino.hex'),
+    'static': ('arduino-line-gpio-static', 'arduino_line_gpio_static_smoke.ino.hex'),
+}
+
+
+def run(root: Path, fixture: str = 'string') -> dict:
+    if fixture not in _FIXTURES:
+        raise ValueError('Only the explicitly compiled fixture variants are supported')
+    folder, filename = _FIXTURES[fixture]
+    out = root / folder
     diag = json.loads((out / 'reconstruction/diagnostic.json').read_text())
     candidate = out / 'reconstruction/candidate.hex'
     if diag['status'] != 'candidate_unverified' or not candidate.is_file():
         raise ValueError(f'Line/heap fixture could not reconstruct: {diag.get("status")}: '
                          f'{str(diag.get("unsupported_reasons", diag.get("error")))[:350]}')
-    original = out / 'output/arduino_line_gpio_smoke.ino.hex'
+    original = out / 'output' / filename
     circuit = root / 'pair-setup/circuit.sim1'
     runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
     mcu = 'mega2560-63'
@@ -81,14 +90,15 @@ def run(root: Path) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True)
+    parser.add_argument('--fixture', choices=tuple(_FIXTURES), default='string')
     args = parser.parse_args()
     try:
-        result = run(args.root)
+        result = run(args.root, fixture=args.fixture)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f'::error title=Arduino String GPIO probe failed::{type(exc).__name__}: {exc}')
         return 2
     original, candidate = result['sides']['original'], result['sides']['reconstructed']
-    print(f'::notice title=Independent Arduino String to GPIO (not firmware equivalence)::'
+    print(f'::notice title=Independent Arduino {args.fixture} line to GPIO (not firmware equivalence)::'
           f'original={original}, candidate={candidate}, '
           f'edge-time-within-tolerance={result["selected_output_edge_times_within_tolerance"]}; '
           f'no attribution of differences to String, Arduino core or GPIO alone')
