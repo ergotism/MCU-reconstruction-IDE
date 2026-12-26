@@ -69,6 +69,8 @@ def test_unsupported_ir_does_not_create_a_candidate(tmp_path):
         callees_of=lambda entry: set(),
     )
     with (patch("tools.profile_avr_reconstruction.AVRBackend") as backend,
+          patch("tools.profile_avr_reconstruction.audit_flag_liveness",
+                return_value={"status": "static_diagnostic_only"}),
           patch("tools.profile_avr_reconstruction.build_ir_program", return_value=fake_program),
           patch("tools.profile_avr_reconstruction.emit_cpp", return_value=SimpleNamespace(
               ok=False, code=None, problems=["indirect transfer"],

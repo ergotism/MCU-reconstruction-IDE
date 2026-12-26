@@ -11,6 +11,8 @@ on:
       - 'tools/profile_avr_reconstruction.py'
       - 'tools/audit_avr_register_sharing.py'
       - 'tests/test_audit_avr_register_sharing.py'
+      - 'tools/audit_avr_flag_liveness.py'
+      - 'tests/test_audit_avr_flag_liveness.py'
       - 'core/analysis/**'
       - 'core/backends/avr_backend.py'
       - 'core/cpp_compiler.py'
@@ -59,6 +61,12 @@ jobs:
           from pathlib import Path
           report = json.loads((Path(os.environ['RUNNER_TEMP']) / 'reconstruction-diagnostic/diagnostic.json').read_text())
           print('Reconstruction diagnostic status:', report['status'])
+          flags = report.get('flag_liveness')
+          if flags:
+              print('::notice title=Static IR flag liveness (NOT cycles saved)::'
+                    f'flag-writing sites={flags["flag_writing_function_pc_sites"]}, '
+                    f'no-live-written-flags sites={flags["no_live_written_flags_sites"]}; '
+                    'no code change or runtime timing inference')
           sharing = report.get('register_sharing')
           if sharing:
               print('::notice title=IR register sharing (NOT safe locals)::'
