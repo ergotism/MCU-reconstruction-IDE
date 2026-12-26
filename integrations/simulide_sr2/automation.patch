@@ -277,10 +277,10 @@ index d7b8571..ee35201 100644
  
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..132d864
+index 0000000..09763d4
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,910 @@
+@@ -0,0 +1,948 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -450,6 +450,7 @@ index 0000000..132d864
 +            {"bounded_pc_time_windows_512", true}, {"bounded_pc_time_windows_2048", true},
 +            {"bounded_pc_time_windows_16384", true},
 +            {"bounded_pc_irq_partition", true},
++            {"bounded_pc_branch_watch", true},
 +            {"mcus", QJsonArray{"atmega328p", "atmega2560"}}};
 +        std::printf("%s\n", QJsonDocument(caps).toJson(QJsonDocument::Compact).constData());
 +        return 0;
@@ -614,6 +615,23 @@ index 0000000..132d864
 +        || !irqPartitionValue.toBool() || timeWindowRequest.isEmpty()
 +        || timeWindowRequest.size() > 4)) return fail("Invalid bounded IRQ partition request");
 +    const bool irqPartition = irqPartitionValue.toBool(false);
++    const QJsonValue branchValue = scenario.value("pc_time_branch_words");
++    if (!branchValue.isUndefined() && (!branchValue.isArray() || timeWindowRequest.isEmpty()
++        || timeWindowRequest.size() > 4 || branchValue.toArray().isEmpty()
++        || branchValue.toArray().size() > 64)) return fail("Invalid bounded branch watch request");
++    const QJsonArray branchRequested = branchValue.toArray();
++    QSet<quint32> branchWords;
++    for (const auto &item : branchRequested) {
++        if (!item.isDouble() || item.toDouble() < 0 || item.toDouble() != std::floor(item.toDouble())
++            || item.toDouble() >= selected->flashSize()) return fail("Invalid branch PC address");
++        const quint32 pc = quint32(item.toDouble());
++        const quint16 opcode = selected->getFlashValue(pc);
++        // AVR BRBS/BRBC are single-word branches. A zero relative offset
++        // has the same next PC when taken and is therefore ambiguous.
++        if (branchWords.contains(pc) || (opcode & 0xF800) != 0xF000
++            || ((opcode >> 3) & 0x7F) == 0) return fail("PC is not an unambiguous AVR BRxx");
++        branchWords.insert(pc);
++    }
 +    const int pcTimeTopLimit = topLimitValue.isUndefined() ? 128 : int(topLimitValue.toDouble());
 +    QVector<QPair<quint64,quint64>> timeWindowBounds;
 +    for (const auto &item : timeWindowRequest) {
@@ -630,6 +648,7 @@ index 0000000..132d864
 +    QVector<QHash<quint32,quint64>> timeWindowPcCycles(timeWindowBounds.size());
 +    QVector<quint64> timeWindowSteps(timeWindowBounds.size(), 0);
 +    QVector<quint64> timeWindowCycles(timeWindowBounds.size(), 0);
++    QVector<QHash<quint32, QPair<quint64, quint64>>> timeWindowBranchCounts(timeWindowBounds.size());
 +    // The existing Interrupt::execute/exitInt callbacks bracket ISR execution.
 +    // A step with a dispatch or RETI transition is intentionally separate:
 +    // cyclesDone can include entry cost charged to the preceding instruction.
@@ -792,6 +811,11 @@ index 0000000..132d864
 +                    const quint64 cycles = quint64(qMax(1, selected->cyclesDone));
 +                    timeWindowCycles[i] += cycles;
 +                    timeWindowPcCycles[i][previousPcWord] += cycles;
++                    if (branchWords.contains(previousPcWord)) {
++                        auto &bucket = timeWindowBranchCounts[i][previousPcWord];
++                        if (pcAfterInstruction == previousPcWord + 1) ++bucket.second; // fallthrough
++                        else ++bucket.first; // taken; before interrupt dispatch
++                    }
 +                    if (irqPartition) {
 +                        if (!stepIrqEvents.isEmpty()) {
 +                            ++transitionSteps[i];
@@ -1120,11 +1144,25 @@ index 0000000..132d864
 +                    {"entries", double(irqEntryCounts[i])}, {"exits", double(irqExitCounts[i])},
 +                    {"irq_interior", irqBodies}});
 +            }
++            if (!branchWords.isEmpty()) {
++                QJsonArray choices;
++                for (const auto &requested : branchRequested) {
++                    const quint32 pc = quint32(requested.toInt());
++                    const auto bucket = timeWindowBranchCounts[i].value(pc);
++                    if (bucket.first + bucket.second != timeWindowPcs[i].value(pc))
++                        return fail("Selected branch PC decisions do not balance steps");
++                    choices.append(QJsonObject{{"pc_word", int(pc)},
++                        {"opcode_word", int(selected->getFlashValue(pc))},
++                        {"taken", double(bucket.first)}, {"fallthrough", double(bucket.second)}});
++                }
++                row.insert("branch_watch", choices);
++            }
 +            results.append(row);
 +        }
 +        QJsonObject windowReply{{"requested", timeWindowRequest}, {"windows", results},
 +            {"scope", QString("Selected AVR PC before step, explicit simulated-time windows; top %1 PCs and residual steps. Not full path, call stack, source cost, I/O causality or equivalence").arg(pcTimeTopLimit)}};
 +        if (pcTimeTopLimit != 128) windowReply.insert("top_limit", pcTimeTopLimit);
++        if (!branchWords.isEmpty()) windowReply.insert("branch_words", branchRequested);
 +        reply.insert("bounded_pc_time_windows", windowReply);
 +    }
 +    if (!watchRequested.isEmpty()) {

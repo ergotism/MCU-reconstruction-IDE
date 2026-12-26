@@ -164,6 +164,11 @@ jobs:
           elif test -f evidence/mem-read-o2-trial.log; then
             echo "::error title=I6/G5 mem_read O2 NOT_VERIFIED::$(tail -n 12 evidence/mem-read-o2-trial.log | tr '\n' ' ' | cut -c1-2400)"
           fi
+          if test -f evidence/uart-command-pc/full/branch-replay/summary.json; then
+            echo "::notice title=I6/G5 exact-Flash helper BRxx decisions (NOT memory regions/costs)::$(jq -c '{candidate_sha256,same_hex_exact_repeat,rows: [.rows[] | {command,total_steps,helper_brxx}]}' evidence/uart-command-pc/full/branch-replay/summary.json | cut -c1-2300)"
+          elif test -f evidence/uart-helper-branch-paths.log; then
+            echo "::error title=I6/G5 helper BRxx path probe NOT_VERIFIED::$(tail -n 13 evidence/uart-helper-branch-paths.log | tr '\n' ' ' | cut -c1-2600)"
+          fi
           if test -f evidence/uart-command-pc/full/helper-entry-pcs.json; then
             echo "::notice title=I6/G5 helper symbol entry-PC visits (NOT calls)::$(jq -c '{candidate_sha256,rows}' evidence/uart-command-pc/full/helper-entry-pcs.json | cut -c1-2100)"
           elif test -f evidence/uart-helper-entry-pcs.log; then
@@ -1703,6 +1708,17 @@ jobs:
           print(json.dumps(result))
           PY
           echo "::notice title=I6/G5 exact-Flash helper entry PC visits (NOT calls or costs)::$(jq -c '{candidate_sha256,rows}' "$RUNNER_TEMP/uart-command-pc/full/helper-entry-pcs.json" | cut -c1-2100)"
+      - name: Replay bounded virtual-memory BRxx outcomes on identical candidate HEX
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! timeout 240s python -m tools.profile_avr_helper_branch_paths > "$RUNNER_TEMP/uart-helper-branch-paths.log" 2>&1; then
+            echo "::error title=I6/G5 exact-Flash helper BRxx paths NOT_VERIFIED::$(tail -n 17 "$RUNNER_TEMP/uart-helper-branch-paths.log" | tr '\n' ' ' | cut -c1-3200)"
+            exit 1
+          fi
+          echo "::notice title=I6/G5 selected mem_read/write BRxx decisions (NOT memory regions or costs)::$(jq -c '{candidate_sha256,same_hex_exact_repeat,rows: [.rows[] | {command,total_steps,helper_brxx}]}' "$RUNNER_TEMP/uart-command-pc/full/branch-replay/summary.json" | cut -c1-2300)"
       - name: Probe isolated out-of-line mem_read O2 on post-ready I6/G5
         env:
           QT_QPA_PLATFORM: offscreen
@@ -4687,6 +4703,7 @@ jobs:
             ${{ runner.temp }}/uart-command-pc-full.log
             ${{ runner.temp }}/uart-command-pc-full-source.log
             ${{ runner.temp }}/uart-helper-entry-pcs.log
+            ${{ runner.temp }}/uart-helper-branch-paths.log
             ${{ runner.temp }}/mem-read-o2-trial.log
             ${{ runner.temp }}/mem-read-o2-g26.log
             ${{ runner.temp }}/mem-read-o2-trial/**

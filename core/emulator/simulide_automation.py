@@ -216,6 +216,36 @@ def validate_pc_irq_partition(reply: dict, requested: list[dict], flash_words: i
     return value
 
 
+def validate_pc_branch_watch(reply: dict, requested: list[dict], flash_words: int,
+                             branches: list[int], *, top_limit: int = 128) -> dict:
+    """Validate BRBS/BRBC decisions against a full PC histogram, not source cost."""
+    value = validate_pc_irq_partition(reply, requested, flash_words, top_limit=top_limit)
+    observed = value.get('branch_words')
+    if (not isinstance(branches, list) or not 1 <= len(branches) <= 64 or
+            len(requested) > 4 or any(type(pc) is not int or not 0 <= pc < flash_words
+                                      for pc in branches) or len(set(branches)) != len(branches) or
+            observed != branches):
+        raise SimulIDEError('Неверные или изменённые адреса условных ветвлений.')
+    for row in value['windows']:
+        choices = row.get('branch_watch')
+        if (not isinstance(choices, list) or len(choices) != len(branches) or
+                row['other_steps'] or row['other_scheduled_cycles']):
+            raise SimulIDEError('Требуется полное PC-окно и все ветви.')
+        counts = {p['pc_word']: p['steps'] for p in row['top_pcs']}
+        for pc, item in zip(branches, choices):
+            if not isinstance(item, dict) or set(item) != {'pc_word', 'opcode_word', 'taken', 'fallthrough'}:
+                raise SimulIDEError('Неверное наблюдение условной ветви.')
+            op = item['opcode_word']
+            taken, fallthrough = item['taken'], item['fallthrough']
+            if (item['pc_word'] != pc or type(op) is not int or not 0 <= op < 65536 or
+                    (op & 0xF800) != 0xF000 or ((op >> 3) & 0x7f) == 0 or
+                    any(type(v) not in (int, float) or not math.isfinite(v) or
+                        int(v) != v or not 0 <= v < 2**53 for v in (taken, fallthrough)) or
+                    int(taken + fallthrough) != counts.get(pc, 0)):
+                raise SimulIDEError('Решения BRxx не сохраняют число исполнений PC.')
+    return value
+
+
 def validate_flash_pc_watch(reply: dict, addresses: list[int], duration_s: float,
                             serial_inputs: list[dict]) -> dict:
     """Attest bounded per-HEX PC samples, not dynamic function-call identity."""
@@ -684,7 +714,7 @@ def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
         raise SimulIDEError("Сценарий должен быть JSON-объектом.")
     # Unknown fields must fail closed: silently ignoring a requested stimulus
     # could report a false PASS for an untested command parser.
-    unsupported = set(scenario) - {"duration_s", "tolerance_s", "inputs", "channels", "serial", "watch_flash_byte_addresses", "pc_time_windows", "pc_time_top_limit", "pc_time_irq_partition"}
+    unsupported = set(scenario) - {"duration_s", "tolerance_s", "inputs", "channels", "serial", "watch_flash_byte_addresses", "pc_time_windows", "pc_time_top_limit", "pc_time_irq_partition", "pc_time_branch_words"}
     if unsupported:
         raise SimulIDEError("Сценарий содержит неподдерживаемые поля: "
                             + ", ".join(sorted(map(str, unsupported)))
@@ -752,6 +782,14 @@ def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
                 'pc_time_windows' not in plan or len(plan['pc_time_windows']) > 4):
             raise SimulIDEError('pc_time_irq_partition: только true и 1..4 PC-окна.')
         plan['pc_time_irq_partition'] = True
+    if 'pc_time_branch_words' in scenario:
+        words = scenario['pc_time_branch_words']
+        if (plan.get('pc_time_irq_partition') is not True or
+                not isinstance(words, list) or not 1 <= len(words) <= 64 or
+                any(type(pc) is not int or not 0 <= pc < 262144 for pc in words) or
+                len(set(words)) != len(words)):
+            raise SimulIDEError('pc_time_branch_words: нужны 1..64 разных PC и IRQ-разбиение.')
+        plan['pc_time_branch_words'] = words[:]
     if "watch_flash_byte_addresses" in scenario:
         addresses = scenario["watch_flash_byte_addresses"]
         if (not isinstance(addresses, list) or not 1 <= len(addresses) <= 16 or
@@ -900,6 +938,8 @@ class SimulIDEAutomation:
             raise SimulIDEError('Runner не подтвердил расширенный PC-лимит для окон.')
         if 'pc_time_irq_partition' in scenario and caps.get('bounded_pc_irq_partition') is not True:
             raise SimulIDEError('Runner не подтвердил IRQ-разбиение выбранных PC-окон.')
+        if 'pc_time_branch_words' in scenario and caps.get('bounded_pc_branch_watch') is not True:
+            raise SimulIDEError('Runner не подтвердил ограниченные BRxx-счётчики.')
         source = Path(circuit).resolve()
         inventory = inspect_circuit(source)
         plan = validate_scenario(scenario, inventory, circ_id)
@@ -939,10 +979,18 @@ class SimulIDEAutomation:
             elif "physical_sp_samples" in reply:
                 raise SimulIDEError("Runner вернул отсчёты стека без заявленной возможности.")
             if 'pc_time_windows' in plan:
-                validator = (validate_pc_irq_partition if plan.get('pc_time_irq_partition')
+                validator = (validate_pc_branch_watch if 'pc_time_branch_words' in plan
+                             else validate_pc_irq_partition if plan.get('pc_time_irq_partition')
                              else validate_pc_time_windows)
-                validator(reply, plan['pc_time_windows'], reply.get('flash_size_words'),
-                          top_limit=plan.get('pc_time_top_limit', 128))
+                if 'pc_time_branch_words' in plan:
+                    validator(reply, plan['pc_time_windows'], reply.get('flash_size_words'),
+                              plan['pc_time_branch_words'], top_limit=plan.get('pc_time_top_limit', 128))
+                else:
+                    validator(reply, plan['pc_time_windows'], reply.get('flash_size_words'),
+                              top_limit=plan.get('pc_time_top_limit', 128))
+                    if ('branch_words' in reply['bounded_pc_time_windows'] or any(
+                            'branch_watch' in row for row in reply['bounded_pc_time_windows']['windows'])):
+                        raise SimulIDEError('Runner вернул незапрошенные BRxx-счётчики.')
                 if not plan.get('pc_time_irq_partition') and any(
                         'irq_partition' in row for row in reply['bounded_pc_time_windows']['windows']):
                     raise SimulIDEError('Runner вернул незапрошенное IRQ-разбиение.')

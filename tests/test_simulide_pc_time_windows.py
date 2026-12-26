@@ -5,7 +5,7 @@ import pytest
 
 from core.emulator.simulide_automation import (validate_pc_time_windows,
                                               validate_pc_scheduled_cycles, validate_pc_irq_partition,
-                                              validate_scenario)
+                                              validate_pc_branch_watch, validate_scenario)
 from core.emulator.simulide_controller import SimulIDEError
 
 
@@ -62,6 +62,32 @@ def test_irq_partition_balances_every_observed_step_and_model_cycle():
             validate_pc_irq_partition(invalid, req, 1024)
     with pytest.raises(SimulIDEError):
         validate_pc_irq_partition(value, req * 5, 1024)
+
+
+def test_branch_watch_requires_full_pc_coverage_and_exact_decision_sum():
+    req = [{'start_s': .1, 'end_s': .2}]
+    sample = _reply()
+    row = sample['bounded_pc_time_windows']['windows'][0]
+    row.update(total_scheduled_cycles=16, top_pc_scheduled_cycles=[12, 4],
+               other_scheduled_cycles=0,
+               irq_partition={'foreground_steps': 10, 'foreground_scheduled_cycles': 16,
+                              'transition_steps': 0, 'transition_scheduled_cycles': 0,
+                              'entries': 0, 'exits': 0, 'irq_interior': []},
+               branch_watch=[{'pc_word': 4, 'opcode_word': 0xF409,
+                              'taken': 3, 'fallthrough': 5}])
+    sample['bounded_pc_time_windows']['branch_words'] = [4]
+    assert validate_pc_branch_watch(sample, req, 1024, [4])['windows'][0]['branch_watch'][0]['taken'] == 3
+    for mutation in (
+            lambda x: x['bounded_pc_time_windows']['windows'][0]['branch_watch'][0].update(taken=4),
+            lambda x: x['bounded_pc_time_windows']['windows'][0]['branch_watch'][0].update(opcode_word=0),
+            lambda x: x['bounded_pc_time_windows']['windows'][0]['branch_watch'][0].update(opcode_word=0xF001),
+            lambda x: x['bounded_pc_time_windows']['windows'][0].update(other_steps=1),
+            lambda x: x['bounded_pc_time_windows'].update(branch_words=[5]),
+    ):
+        changed = deepcopy(sample)
+        mutation(changed)
+        with pytest.raises(SimulIDEError):
+            validate_pc_branch_watch(changed, req, 1024, [4])
 
 
 def test_sparse_pc_histogram_contract():
@@ -148,6 +174,13 @@ def test_scenario_windows_are_optional_and_fail_closed():
     extended = validate_scenario({**base, 'pc_time_windows': [{'start_s': .1, 'end_s': .2}],
                                   'pc_time_top_limit': 512}, inventory, 'mcu')
     assert extended['pc_time_top_limit'] == 512
+    branch = validate_scenario({**base, 'pc_time_windows': [{'start_s': .1, 'end_s': .2}],
+                                'pc_time_irq_partition': True, 'pc_time_branch_words': [4]}, inventory, 'mcu')
+    assert branch['pc_time_branch_words'] == [4]
+    for values in ([], [True], [4, 4], ['4'], list(range(65))):
+        with pytest.raises(SimulIDEError, match='pc_time_branch_words'):
+            validate_scenario({**base, 'pc_time_windows': [{'start_s': .1, 'end_s': .2}],
+                               'pc_time_irq_partition': True, 'pc_time_branch_words': values}, inventory, 'mcu')
     assert validate_scenario({**base, 'pc_time_windows': [{'start_s': .1, 'end_s': .2}],
                               'pc_time_irq_partition': True}, inventory, 'mcu')['pc_time_irq_partition'] is True
     for invalid in (False, 1, 'true'):
