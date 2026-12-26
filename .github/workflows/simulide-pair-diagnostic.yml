@@ -154,6 +154,11 @@ jobs:
           if test -f evidence/uart-command-pc/deep/cycle-delta-audit.json; then
             echo "::notice title=I6/G5 scheduled cycle/time differential accounting (NOT physical calibration)::$(jq -c '{status,common_offset_cycles,differences,reason}' evidence/uart-command-pc/deep/cycle-delta-audit.json | cut -c1-1900)"
           fi
+          if test -f evidence/uart-command-pc/full/source-summary.json; then
+            echo "::notice title=I6/G5 full-PC exact-Flash source associations (NOT costs)::$(jq -c '{status,rows: [.rows[] | {command,total_scheduled_cycles,mapped_cpp_scheduled_cycles,unmapped_scheduled_cycles,top_cpp_scheduled_cycle_associations: .top_cpp_scheduled_cycle_associations[:5]}]}' evidence/uart-command-pc/full/source-summary.json | cut -c1-2700)"
+          elif test -f evidence/uart-command-pc-full-source.log; then
+            echo "::error title=I6/G5 full-PC C++ mapping NOT_VERIFIED::$(tail -n 12 evidence/uart-command-pc-full-source.log | tr '\n' ' ' | cut -c1-2100)"
+          fi
           if test -f evidence/uart-command-pc/full/summary.json; then
             echo "::notice title=I6/G5 complete bounded PC attempt (NOT source cost)::$(jq -c '{status,candidate_pc_coverage_complete,rows,reason}' evidence/uart-command-pc/full/summary.json | cut -c1-2300)"
           elif test -f evidence/uart-command-pc-full.log; then
@@ -1616,6 +1621,49 @@ jobs:
                 json.dumps({'candidate_pc_coverage_complete': result['candidate_pc_coverage_complete'],
                             'rows': result['rows']}, separators=(',', ':'))[:2400])
           PY
+      - name: Associate fully observed candidate PCs with exact-Flash debug lines, not function cost
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' > "$RUNNER_TEMP/uart-command-pc-full-source.log" 2>&1
+          import json, os
+          from pathlib import Path
+          from tools.attribute_pc_latency_windows import attribute_window_lines
+          root = Path(os.environ['RUNNER_TEMP'])
+          out = root / 'uart-command-pc/full'
+          summary = json.loads((out / 'summary.json').read_text())
+          if summary['status'] != 'diagnostic_only' or not summary['candidate_pc_coverage_complete']:
+              raise SystemExit('Full candidate PC/cycle coverage required before source association')
+          result = attribute_window_lines(root / 'current-candidate/candidate.hex',
+                                          root / 'current-candidate/generated.cpp',
+                                          json.loads((out / 'pc-windows.json').read_text()),
+                                          out / 'source', max_pcs=32768)
+          if result['status'] != 'diagnostic_only':
+              raise SystemExit('Full PC debug-Flash mapping NOT_VERIFIED: ' + str(result.get('reason')))
+          rows = []
+          if len(result['windows']) != 2:
+              raise SystemExit('Expected exactly two candidate source-association rows')
+          for index, (row, source) in enumerate(zip(summary['rows'][2:], result['windows'])):
+              cycles = source.get('scheduled_cycle_associations') or {}
+              if (source['command_index'] != index or
+                      source['total_steps'] != row['total_steps'] or
+                      cycles.get('ranked_scheduled_cycles') != row['total_scheduled_cycles'] or
+                      source['other_steps_not_in_ranked_list'] != 0):
+                  raise SystemExit('Full source mapping lost PC/cycle coverage or ordering')
+              rows.append({'command': row['command'], 'total_scheduled_cycles': row['total_scheduled_cycles'],
+                           'mapped_cpp_scheduled_cycles': cycles['mapped_cpp_scheduled_cycles'],
+                           'unmapped_scheduled_cycles': cycles['unmapped_ranked_scheduled_cycles'],
+                           'top_cpp_scheduled_cycle_associations': cycles['top_cpp_scheduled_cycle_associations'][:8]})
+          finding = {'status': 'diagnostic_only', 'equivalence_proven': False,
+                     'candidate_sha256': summary['candidate_sha256'],
+                     'source_sha256': result['source_sha256'], 'debug_flash_identical': True,
+                     'rows': rows, 'scope': 'Complete selected candidate PC coverage with bounded DWARF '
+                       'associations; interrupt entry can be charged to previous PC, unmapped lines explicit; '
+                       'not exclusive function costs, physical timing or all-I/O equivalence.'}
+          (out / 'source-summary.json').write_text(json.dumps(finding, indent=2) + '\n')
+          print('Full I6/G5 source association (NOT function costs):', finding)
+          PY
+          echo "::notice title=I6/G5 full-PC source associations (NOT exclusive costs)::$(jq -c '{candidate_sha256,rows: [.rows[] | {command,total_scheduled_cycles,mapped_cpp_scheduled_cycles,unmapped_scheduled_cycles,top_cpp_scheduled_cycle_associations: .top_cpp_scheduled_cycle_associations[:6]}]}' "$RUNNER_TEMP/uart-command-pc/full/source-summary.json" | cut -c1-3300)"
       - name: Probe terminal command and selected connected GPIO output
         env:
           QT_QPA_PLATFORM: offscreen
@@ -4570,6 +4618,7 @@ jobs:
             ${{ runner.temp }}/uart-command-pc.log
             ${{ runner.temp }}/uart-command-pc-deep.log
             ${{ runner.temp }}/uart-command-pc-full.log
+            ${{ runner.temp }}/uart-command-pc-full-source.log
             ${{ runner.temp }}/uart-command-pc/**
             ${{ runner.temp }}/mega-stack-trial.log
             ${{ runner.temp }}/stack-o2-pc.log

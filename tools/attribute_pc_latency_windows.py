@@ -17,7 +17,7 @@ from tools.attribute_avr_startup import attribute_lines, identical_flash
 
 def attribute_window_lines(candidate: Path, source: Path, windows: dict, output: Path,
                            *, compiler: str = 'avr-g++', objcopy: str = 'avr-objcopy',
-                           addr2line: str = 'avr-addr2line') -> dict:
+                           addr2line: str = 'avr-addr2line', max_pcs: int = 4096) -> dict:
     output.mkdir(parents=True, exist_ok=True)
     report = {'status': 'unavailable', 'equivalence_proven': False}
     try:
@@ -36,15 +36,19 @@ def attribute_window_lines(candidate: Path, source: Path, windows: dict, output:
         if not identical_flash(candidate, extracted):
             raise ValueError('Separately compiled debug ELF Flash differs from observed HEX')
         pcs = sorted({entry['pc_word'] for row in rows for entry in row['top_pcs']})
-        if (not pcs or len(pcs) > 4096 or any(type(pc) is not int or pc < 0 for pc in pcs)):
+        if (max_pcs not in (4096, 32768) or not pcs or len(pcs) > max_pcs or
+                any(type(pc) is not int or pc < 0 for pc in pcs)):
             raise ValueError('Unbounded or invalid candidate PC list')
-        response = subprocess.run([addr2line, '-f', '-C', '-e', str(elf),
-                                   *(f'0x{pc * 2:x}' for pc in pcs)],
-                                  capture_output=True, text=True, check=True, timeout=120)
-        lines = response.stdout.splitlines()
-        if len(lines) != len(pcs) * 2:
-            raise ValueError('addr2line did not return a function/location for each PC')
-        locations = dict(zip(pcs, lines[1::2]))
+        locations = {}
+        for offset in range(0, len(pcs), 1024):
+            batch = pcs[offset:offset + 1024]
+            response = subprocess.run([addr2line, '-f', '-C', '-e', str(elf),
+                                       *(f'0x{pc * 2:x}' for pc in batch)],
+                                      capture_output=True, text=True, check=True, timeout=120)
+            lines = response.stdout.splitlines()
+            if len(lines) != len(batch) * 2:
+                raise ValueError('addr2line did not return a function/location for each PC batch')
+            locations.update(zip(batch, lines[1::2]))
         source_text = source.read_text(encoding='utf-8')
         selected = []
         for row in rows:

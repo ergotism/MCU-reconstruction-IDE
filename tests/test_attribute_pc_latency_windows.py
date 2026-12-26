@@ -38,6 +38,30 @@ def test_additional_pc_ranks_get_separate_exact_flash_line_associations(tmp_path
 
 
 
+def test_large_exact_flash_pc_mapping_is_batched_and_bounded(tmp_path, monkeypatch):
+    candidate, source, windows = _inputs(tmp_path)
+    row = windows['rows'][0]
+    row['top_pcs'] = [{'pc_word': i, 'steps': 1} for i in range(1025)]
+    row.update(total_steps=1025, other_steps=0,
+               top_pc_scheduled_cycles=[2] * 1025,
+               total_scheduled_cycles=2050, other_scheduled_cycles=0)
+    monkeypatch.setattr(mod, 'identical_flash', lambda a, b: True)
+    calls = []
+    def fake(args, **_):
+        if args[0] == 'avr-addr2line':
+            calls.append(len(args) - 5)
+            return SimpleNamespace(stdout=(f'f\n{source}:2\n' * (len(args) - 5)))
+        return SimpleNamespace(stdout='')
+    monkeypatch.setattr(mod.subprocess, 'run', fake)
+    mapped = mod.attribute_window_lines(candidate, source, windows, tmp_path / 'batched',
+                                        max_pcs=32768)
+    assert mapped['status'] == 'diagnostic_only'
+    assert calls == [1024, 1]
+    assert mapped['windows'][0]['scheduled_cycle_associations']['mapped_cpp_scheduled_cycles'] == 2050
+    assert mod.attribute_window_lines(candidate, source, windows, tmp_path / 'invalid',
+                                      max_pcs=32769)['status'] == 'unavailable'
+
+
 def test_bounded_scheduled_cycles_associate_only_with_exact_debug_flash(tmp_path, monkeypatch):
     candidate, source, windows = _inputs(tmp_path)
     row = windows['rows'][0]
