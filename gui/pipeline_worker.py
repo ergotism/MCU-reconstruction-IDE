@@ -246,6 +246,19 @@ class PipelineWorker(QThread):
                     self.kwargs["scenario"], self.kwargs["output_dir"])
                 self.result_ready.emit({"type": "simulide_auto_verify", "result": res})
 
+            elif self.action_name == "simulide_auto_verify_terminal":
+                import uuid
+                from tools.verify_terminal_draft import verify_terminal_draft
+                res = verify_terminal_draft(
+                    runner=self.kwargs["runner"], circuit=self.kwargs["circuit"],
+                    circ_id=self.kwargs["circ_id"], mcu=self.kwargs["mcu_type"],
+                    original=self.kwargs["original_hex"], candidate=self.kwargs["reconstructed_hex"],
+                    base=self.kwargs["scenario"], commands=self.kwargs["commands"],
+                    marker=self.kwargs["marker"],
+                    output=Path(self.kwargs["output_dir"]) / ('terminal-' + uuid.uuid4().hex[:12]))
+                res["terminal_draft"] = True
+                self.result_ready.emit({"type": "simulide_auto_verify", "result": res})
+
             elif self.action_name == "simulide_vcd_compare":
                 import json
                 import os

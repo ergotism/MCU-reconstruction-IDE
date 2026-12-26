@@ -19,14 +19,17 @@ def run(source_tree: Path, executable: Path, firmware: Path, output: Path) -> di
     scenario = {"duration_s": .09, "tolerance_s": .00002, "inputs": [],
                 "channels": {f"{MCU}-PORTE1": f"{MCU}-PORTE1"},
                 "serial": {"terminal_id": TERM, "baudrate": 115200, "capture_from_s": .012,
+                           "timing_tolerance_s": 0,
                            "inputs": [{"time_s": .025, "text": "I6\n"},
                                       {"time_s": .05, "text": "G5 S1000\n"}],
                            "required_outputs": ["convey15 v2.4.0", "G5: speed=1000"]}}
     result = SimulIDEAutomation(executable, timeout_s=120).verify(
         circuit, MCU, "atmega2560", firmware, firmware, scenario, output / "identical")
     report = result["report"]
-    if not report["matched_observations"] or not report.get("serial_matched"):
-        raise AssertionError("two runs of the same convey15 reference did not match")
+    if (not report["matched_observations"] or not report.get("serial_matched") or
+            report["serial_timing"]["matched"] is not True or
+            report["serial_timing"]["max_delta_ps"] != 0):
+        raise AssertionError("two runs of the same convey15 reference differed in exact TX time")
     received = bytes.fromhex(report["serial_original_hex"])
     if received.count(b"convey15 v2.4.0") != 1 or received.count(b"G5: speed=1000") != 1:
         raise AssertionError("expected responses were missing or duplicated")
@@ -49,13 +52,16 @@ def run(source_tree: Path, executable: Path, firmware: Path, output: Path) -> di
     sweep = {"duration_s": .19, "tolerance_s": .00002, "inputs": [],
              "channels": {f"{MCU}-PORTE1": f"{MCU}-PORTE1"},
              "serial": {"terminal_id": TERM, "baudrate": 115200, "capture_from_s": .01,
+                        "timing_tolerance_s": 0,
                         "inputs": [{"time_s": round(.02 + .013 * i, 6), "text": command}
                                    for i, (command, _) in enumerate(commands)],
                         "required_outputs": [response for _, response in commands]}}
     broader = SimulIDEAutomation(executable, timeout_s=120).verify(
         circuit, MCU, "atmega2560", firmware, firmware, sweep, output / "config-commands")
-    if not broader["report"]["matched_observations"]:
-        raise AssertionError("configuration command sweep differed between identical runs")
+    if (not broader["report"]["matched_observations"] or
+            broader["report"]["serial_timing"]["matched"] is not True or
+            broader["report"]["serial_timing"]["max_delta_ps"] != 0):
+        raise AssertionError("configuration command sweep differed in exact TX time")
     return {"report_path": result["report_path"], "config_report_path": broader["report_path"],
             "commands_exercised": ["I6", "G5"] + [text.strip() for text, _ in commands],
             "scope": "reference HEX versus itself; parser/config UART tests on a minimal Mega jig, "

@@ -25,6 +25,8 @@ from core.analysis.ir_program import build_ir_program
 from core.backends.avr_backend import AVRBackend
 from core.cpp_compiler import CppCompiler
 from core.toolchain_finder import find_tool
+from tools.audit_avr_register_sharing import audit_register_sharing
+from tools.audit_avr_flag_liveness import audit_flag_liveness
 
 
 def parse_avr_text_symbols(text: str) -> list[dict]:
@@ -124,6 +126,8 @@ def profile(firmware: Path, mcu: str, f_cpu: int, output: Path, *,
         report["reachable_instructions"] = len(program.records)
         report["function_count"] = len(program.functions)
         report["possible_call_cycles"] = possible_call_cycles(program)
+        report["register_sharing"] = audit_register_sharing(program)
+        report["flag_liveness"] = audit_flag_liveness(program)
         report["ir_problems"] = program.problems[:20]
         report["ir_problem_count"] = len(program.problems)
         report["unresolved_transfers"] = len(program.report.unresolved_transfers)

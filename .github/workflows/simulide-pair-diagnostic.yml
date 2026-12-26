@@ -23,8 +23,17 @@ on:
       - 'tests/test_probe_avr_stack_inline.py'
       - 'tools/probe_gpio_quiet.py'
       - 'tests/test_probe_gpio_quiet.py'
+      - 'tools/verify_terminal_draft.py'
+      - 'tests/test_verify_terminal_draft.py'
+      - 'tests/test_simulide_uart_timing.py'
       - 'tools/measure_uart_response_window.py'
       - 'tests/test_measure_uart_response_window.py'
+      - 'tools/segment_uart_tx_path.py'
+      - 'tests/test_segment_uart_tx_path.py'
+      - 'tools/measure_uart_rx_irq_window.py'
+      - 'tests/test_measure_uart_rx_irq_window.py'
+      - 'tools/probe_avr_dead_sreg_capture.py'
+      - 'tests/test_probe_avr_dead_sreg_capture.py'
       - 'tests/test_simulide_pc_time_windows.py'
       - 'integrations/simulide_sr2/convey15_flash_watch.json'
       - 'tools/compare_indirect_startup.py'
@@ -51,6 +60,10 @@ on:
       - 'tests/test_probe_avr_copy_block_cpp.py'
       - 'tools/probe_avr_post_startup.py'
       - 'core/analysis/ir_behavioral_cpp.py'
+      - 'core/analysis/ir_io_access_audit.py'
+      - 'core/analysis/ir_cpp_emitter.py'
+      - 'tests/test_ir_io_access_audit.py'
+      - 'tests/test_ir_standalone_contract.py'
       - 'core/analysis/ir_structured_loops.py'
       - 'core/analysis/ir_pointer_provenance.py'
       - 'tests/test_ir_pointer_provenance.py'
@@ -77,6 +90,13 @@ on:
       - 'tests/test_terminal_scenarios.py'
       - 'core/analysis/ir_cpp_runtime.py'
       - 'tools/profile_avr_reconstruction.py'
+      - 'tools/audit_avr_register_sharing.py'
+      - 'tests/test_audit_avr_register_sharing.py'
+      - 'tools/audit_avr_flag_liveness.py'
+      - 'tests/test_audit_avr_flag_liveness.py'
+      - 'tools/verify_generated_build.py'
+      - 'tests/test_verify_generated_build.py'
+      - 'core/cpp_compiler.py'
       - 'tests/test_probe_avr_memory_native.py'
       - 'tests/test_probe_avr_memory_fastpath.py'
       - 'integrations/simulide_sr2/uart_irq_smoke.c'
@@ -132,6 +152,44 @@ jobs:
           elif test -f evidence/g26-pc-top512.log; then
             echo "::error title=G26 top-512 diagnostic NOT_VERIFIED::$(tail -n 12 evidence/g26-pc-top512.log | tr '\n' ' ' | cut -c1-2800)"
           fi
+          if test -f evidence/g26-terminal-draft/rx-irq-window.json; then
+            echo "::notice title=G26 selected RX ISR overlap UDR-to-TX (NOT GPIO cause)::$(jq -c . evidence/g26-terminal-draft/rx-irq-window.json | cut -c1-2200)"
+          fi
+          if test -f evidence/g26-terminal-draft/summary.json; then
+            echo "::notice title=Post-marker G26 typed terminal and UART timing (NOT equivalence)::$(jq -c . evidence/g26-terminal-draft/summary.json | cut -c1-3400)"
+          elif test -f evidence/g26-terminal-draft.log; then
+            echo "::error title=Post-marker G26 typed terminal NOT_VERIFIED::$(tail -n 12 evidence/g26-terminal-draft.log | tr '\n' ' ' | cut -c1-2500)"
+          fi
+          if test -f evidence/info-speed-terminal-draft/rx-irq-window.json; then
+            echo "::notice title=I6/G5 RX ISR overlap during UDR-to-TX (NOT other IRQ)::$(jq -c . evidence/info-speed-terminal-draft/rx-irq-window.json | cut -c1-2200)"
+          fi
+          if test -f evidence/info-speed-terminal-draft/summary.json; then
+            echo "::notice title=Post-marker I6/G5 response windows (NOT parser costs)::$(jq -c '{first_input_s,uart_bytes_match,full_uart_timing,post_input_uart_timing,command_response_windows,uart_path_candidate_minus_original_ps,mismatch_count}' evidence/info-speed-terminal-draft/summary.json | cut -c1-4000)"
+          elif test -f evidence/info-speed-terminal-draft.log; then
+            echo "::error title=Post-marker I6/G5 terminal NOT_VERIFIED::$(tail -n 12 evidence/info-speed-terminal-draft.log | tr '\n' ' ' | cut -c1-2600)"
+          fi
+          if test -f evidence/dead-sreg-trial/summary.json; then
+            echo "::notice title=Isolated dead-SREG capture trial (NOT product PASS)::$(jq -c . evidence/dead-sreg-trial/summary.json | cut -c1-2400)"
+            echo "::notice title=Dead-SREG trial active G26 GPIO (NOT full I/O)::$(jq -c '.g26_active_output // {status:"not_verified"}' evidence/dead-sreg-trial/summary.json | cut -c1-1400)"
+          fi
+          if test -f evidence/candidate-repeatability/summary.json; then
+            echo "::notice title=Same reconstructed HEX exact timing control (selected scenario)::$(jq -c . evidence/candidate-repeatability/summary.json | cut -c1-1900)"
+          fi
+          if test -f evidence/candidate-repeatability/active-g26.json; then
+            echo "::notice title=Same reconstructed HEX active G26 I/O repeatability::$(jq -c . evidence/candidate-repeatability/active-g26.json | cut -c1-1500)"
+          elif test -f evidence/candidate-repeatability.log; then
+            echo "::error title=Reconstructed HEX repeatability NOT_VERIFIED::$(tail -n 12 evidence/candidate-repeatability.log | tr '\n' ' ' | cut -c1-2500)"
+          fi
+          if test -f evidence/paced-info-speed/summary.json; then
+            echo "::notice title=I6/G5 longer-gap control (NOT parser costs)::$(jq -c '{gaps_s,first_input_s,full_uart_match,first_response_shift_ps,second_response_shift_ps,second_udr_to_tx_write_shift_ps,relative_to_short_gap_ps}' evidence/paced-info-speed/summary.json | cut -c1-2700)"
+          elif test -f evidence/paced-info-speed.log; then
+            echo "::error title=I6/G5 longer-gap NOT_VERIFIED::$(tail -n 12 evidence/paced-info-speed.log | tr '\n' ' ' | cut -c1-2500)"
+          fi
+          if test -f evidence/g5-alone-terminal/summary.json; then
+            echo "::notice title=Post-marker G5 alone vs dual control (NOT parser costs)::$(jq -c . evidence/g5-alone-terminal/summary.json | cut -c1-2400)"
+          elif test -f evidence/g5-alone-terminal.log; then
+            echo "::error title=G5-alone control NOT_VERIFIED::$(tail -n 12 evidence/g5-alone-terminal.log | tr '\n' ' ' | cut -c1-2500)"
+          fi
           if test -f evidence/terminal-gpio-contract/pc-top2048/summary.json; then
             echo "::notice title=G26 candidate top-2048 PC coverage (NOT costs)::$(jq -c '{candidate_sha256, commands: [.commands[] | {command, total_steps, top512_other_steps, top2048_other_steps, top2048_distinct_pcs, mapped_cpp_steps, rank_513_2048: {ranked_pc_steps: .rank_513_2048.ranked_pc_steps, mapped_cpp_steps: .rank_513_2048.mapped_cpp_steps, top_cpp_lines: .rank_513_2048.top_cpp_lines[:5]}}]}' evidence/terminal-gpio-contract/pc-top2048/summary.json | cut -c1-3500)"
           elif test -f evidence/g26-pc-top2048.log; then
@@ -141,6 +199,11 @@ jobs:
             echo "::notice title=Mega pop24-only O2 trial (NOT cause or PASS)::$(jq -c . evidence/return-pop-o2-g26/summary.json | cut -c1-2500)"
           elif test -f evidence/mega-return-pop-trial.log; then
             echo "::error title=Mega pop24-only O2 trial NOT_VERIFIED::$(tail -n 10 evidence/mega-return-pop-trial.log | tr '\n' ' ' | cut -c1-2500)"
+          fi
+          if test -f evidence/return-pop-o2-g26/post-ready-uart/summary.json; then
+            echo "::notice title=Return-pop I6/G5 cross-command UART check (NOT cause)::$(jq -c . evidence/return-pop-o2-g26/post-ready-uart/summary.json | cut -c1-2400)"
+          elif test -f evidence/return-pop-uart.log; then
+            echo "::error title=Return-pop I6/G5 NOT_VERIFIED::$(tail -n 10 evidence/return-pop-uart.log | tr '\n' ' ' | cut -c1-2000)"
           fi
           if test -f evidence/stack-o2-g26/pc-window-summary.json; then
             echo "::notice title=O2 G26 UDR-to-GPIO PC steps (NOT costs)::$(tr '\n' ' ' < evidence/stack-o2-g26/pc-window-summary.json | cut -c1-2800)"
@@ -182,7 +245,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_profile_pc_latency_windows.py tests/test_subdivide_pc_latency_windows.py tests/test_attribute_pc_latency_windows.py tests/test_probe_avr_stack_inline.py tests/test_probe_gpio_quiet.py tests/test_measure_uart_response_window.py tests/test_simulide_pc_time_windows.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
+          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_profile_avr_reconstruction.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_profile_pc_latency_windows.py tests/test_subdivide_pc_latency_windows.py tests/test_attribute_pc_latency_windows.py tests/test_probe_avr_stack_inline.py tests/test_probe_gpio_quiet.py tests/test_measure_uart_response_window.py tests/test_segment_uart_tx_path.py tests/test_measure_uart_rx_irq_window.py tests/test_probe_avr_dead_sreg_capture.py tests/test_verify_generated_build.py tests/test_cpp_build_freshness_contract.py tests/test_simulide_pc_time_windows.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_audit_avr_register_sharing.py tests/test_audit_avr_flag_liveness.py tests/test_ir_io_access_audit.py tests/test_ir_standalone_contract.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
             tail -n 110 "$RUNNER_TEMP/host-tests.log"
             echo "::error title=Host tests failed::$(tail -n 45 "$RUNNER_TEMP/host-tests.log" | tr '\n' ' ' | cut -c1-3800)"
             exit 1
@@ -249,11 +312,27 @@ jobs:
                      == frozen_sha)
           if not matches or summary.get('diagnostic_runtime_order') != 'legacy_control':
               raise SystemExit('Historical candidate HEX cannot be reproduced exactly')
-          current = json.loads((root / 'current-candidate/diagnostic.json').read_text())
-          if (current.get('status') != 'candidate_unverified' or
-                  current.get('diagnostic_runtime_order') != 'current' or
-                  not (root / 'current-candidate/candidate.hex').is_file()):
-              raise SystemExit('Current product generator failed to produce an independent candidate')
+          from tools.verify_generated_build import attest_generated_build
+          attestation = attest_generated_build(root / 'reference/convey15.hex',
+                                               root / 'current-candidate',
+                                               mcu='atmega2560', f_cpu=16000000)
+          (root / 'current-candidate/attestation.json').write_text(
+              json.dumps(attestation, indent=2) + '\n')
+          print(f'::notice title=Fresh product build identity (NOT equivalence)::'
+                f'{json.dumps(attestation, sort_keys=True)}')
+          sharing = json.loads((root / 'current-candidate/diagnostic.json').read_text())['register_sharing']
+          if sharing['status'] != 'static_diagnostic_only':
+              raise SystemExit('Register-sharing report missing or invalid')
+          print(f'::notice title=Virtual-register locality warning (NOT optimization)::'
+                f'multi-function={sharing["registers_touched_in_multiple_functions"]}; '
+                f'reset+ISR={sharing["registers_touched_on_reset_and_isr_paths"]}; '
+                'no safe-local or cost inference')
+          flags = json.loads((root / 'current-candidate/diagnostic.json').read_text())['flag_liveness']
+          if flags['status'] != 'static_diagnostic_only':
+              raise SystemExit('Flag-liveness report missing or invalid')
+          print(f'::notice title=Flag liveness in product IR (NOT cycles saved)::'
+                f'sites={flags["flag_writing_function_pc_sites"]}, '
+                f'no-live-written-flags={flags["no_live_written_flags_sites"]}')
           print(f'::notice title=Stack map identity::same HEX={matches}, '
                 f'status={summary["status"]}, symbols={summary.get("candidate_symbol_count")}, '
                 f'candidate static SRAM end excl={summary.get("ram_static_end_exclusive")}, '
@@ -1534,6 +1613,507 @@ jobs:
                 f'output-edge-time-within-tolerance={result["selected_output_edge_times_within_tolerance"]}; '
                 f'only one wired GPIO plus requested UART responses, no universal PASS')
           PY
+      - name: Gate user-terminal G26 inputs on reconstructed-HEX startup and compare UART timing
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' > "$RUNNER_TEMP/g26-terminal-draft.log" 2>&1
+          import json, os
+          from pathlib import Path
+          from tools.assess_terminal_gpio_contract import write_assessment
+          from tools.summarize_simulide_baseline import summarize_run
+          from tools.segment_uart_tx_path import write_segmentation
+          from tools.measure_uart_rx_irq_window import write_rx_irq_window
+          from tools.verify_terminal_draft import verify_terminal_draft
+          root = Path(os.environ['RUNNER_TEMP'])
+          out = root / 'g26-terminal-draft'
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          circuit = root / 'pair-setup/circuit.sim1'
+          original = root / 'reference/convey15.hex'
+          candidate = root / 'current-candidate/candidate.hex'
+          prior = json.loads((root / 'terminal-gpio-contract/scenario.json').read_text())
+          prior.pop('watch_flash_byte_addresses', None)  # old original-only Flash addresses
+          prior['duration_s'] = .6  # baseline observation, not assumed boot readiness
+          prior['serial']['required_outputs'] = [
+              'convey15 v2.4.0', 'G26: axis 0 driver=OFF', 'G26: axis 0 driver=ON']
+          result = verify_terminal_draft(
+              runner=runner, circuit=circuit, circ_id='mega2560-63', mcu='atmega2560',
+              original=original, candidate=candidate, base=prior,
+              commands=['G26 S0 P0\n', 'G26 S1 P0\n'], marker='convey15 v2.4.0',
+              response_fragments=['G26: axis 0 driver=OFF', 'G26: axis 0 driver=ON'],
+              output=out)
+          report = result['report']
+          if (not report['serial_matched'] or report['serial_timing']['matched'] is not False):
+              raise SystemExit('G26 captured UART or TX timing did not match expected negative control')
+          measured = summarize_run(
+              runner=runner, circuit=circuit, original=original, candidate=candidate,
+              scenario=Path(result['scenario_path']), manifest=out / 'terminal-pair/comparison.json')
+          expected = [
+              {'input_index': 0, 'before': 0, 'after': 1,
+               'uart_response': 'G26: axis 0 driver=OFF'},
+              {'input_index': 1, 'before': 1, 'after': 0,
+               'uart_response': 'G26: axis 0 driver=ON'}]
+          finding = write_assessment(measured, report, out / 'assessment.json',
+                                     signal='mega2560-63-PORTD7', transitions=expected,
+                                     max_latency_s=.08)
+          if (finding['status'] != 'diagnostic_only' or
+                  not all(finding['sides'][side]['observed'] for side in ('original', 'reconstructed'))):
+              raise SystemExit('G26 selected UART/GPIO after measured startup not observed')
+          path = write_segmentation(measured, report, result['command_response_windows'],
+                                    out / 'uart-path.json')
+          if path['status'] != 'diagnostic_only':
+              raise SystemExit(f'G26 RX/read/TX-write/terminal boundaries NOT_VERIFIED: {path.get("reason")}')
+          irq_window = write_rx_irq_window(measured, report, result['command_response_windows'],
+                                           out / 'rx-irq-window.json')
+          print(f'::notice title=G26 bounded RX ISR overlap (NOT GPIO latency cause)::'
+                f'{json.dumps(irq_window, separators=(",", ":"))[:2400]}')
+          readiness = json.loads(Path(result['readiness_path']).read_text())
+          final = json.loads(Path(result['scenario_path']).read_text())
+          if (not round(final['serial']['inputs'][0]['time_s'] * 1e12) > readiness['threshold_ps'] or
+                  finding['selected_output_edge_times_within_tolerance']):
+              raise SystemExit('G26 readiness or expected negative timing control changed')
+          summary = {'status': 'diagnostic_only', 'equivalence_proven': False,
+                     'candidate_sha256': measured['candidate_sha256'],
+                     'first_input_s': readiness['first_input_s'],
+                     'uart_bytes_match': report['serial_matched'],
+                     'uart_timing': report['serial_timing'],
+                     'post_input_uart_timing_diagnostic': report['serial_post_boundary_timing'],
+                     'uart_path_candidate_minus_original_ps': path['candidate_minus_original_ps'],
+                     'vcd_mismatch_count': measured['vcd_mismatch_count'],
+                     'selected_gpio_edge_times_within_tolerance':
+                         finding['selected_output_edge_times_within_tolerance'],
+                     'scope': 'Selected reconstructed-HEX post-marker G26, not full firmware equivalence'}
+          (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print('G26 terminal draft on reconstructed HEX, NOT equivalence:', summary)
+          PY
+          cat "$RUNNER_TEMP/g26-terminal-draft.log"
+      - name: Gate post-marker I6 and G5 terminal responses on reconstructed HEX
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' > "$RUNNER_TEMP/info-speed-terminal-draft.log" 2>&1
+          import json, os
+          from pathlib import Path
+          from tools.summarize_simulide_baseline import summarize_run
+          from tools.segment_uart_tx_path import write_segmentation
+          from tools.measure_uart_rx_irq_window import write_rx_irq_window
+          from tools.verify_terminal_draft import verify_terminal_draft
+          root = Path(os.environ['RUNNER_TEMP'])
+          out = root / 'info-speed-terminal-draft'
+          prior = json.loads((root / 'terminal-gpio-contract/scenario.json').read_text())
+          prior.pop('watch_flash_byte_addresses', None)  # unrelated reference-only Flash PCs
+          prior['duration_s'] = .6  # observation period, NOT an assumed ready time
+          prior['serial']['required_outputs'] = [
+              'convey15 v2.4.0', 'convey15 v2.4.0', 'G5: speed=1000']
+          result = verify_terminal_draft(
+              runner=root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide',
+              circuit=root / 'pair-setup/circuit.sim1', circ_id='mega2560-63',
+              mcu='atmega2560', original=root / 'reference/convey15.hex',
+              candidate=root / 'current-candidate/candidate.hex', base=prior,
+              commands=['I6\n', 'G5 S1000\n'], marker='convey15 v2.4.0',
+              response_fragments=['convey15 v2.4.0', 'G5: speed=1000'], output=out,
+              gap_s=.15)
+          report = result['report']
+          windows = result['command_response_windows']
+          measured = summarize_run(
+              runner=root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide',
+              circuit=root / 'pair-setup/circuit.sim1', original=root / 'reference/convey15.hex',
+              candidate=root / 'current-candidate/candidate.hex',
+              scenario=Path(result['scenario_path']),
+              manifest=out / 'terminal-pair/comparison.json')
+          path = write_segmentation(measured, report, windows, out / 'uart-path.json')
+          if path['status'] != 'diagnostic_only':
+              raise SystemExit(f'I6/G5 RX/read/TX-write/terminal boundaries NOT_VERIFIED: {path.get("reason")}')
+          irq_window = write_rx_irq_window(measured, report, windows, out / 'rx-irq-window.json')
+          print(f'::notice title=I6/G5 bounded RX ISR overlap (NOT parser cost)::'
+                f'{json.dumps(irq_window, separators=(",", ":"))[:2400]}')
+          readiness = json.loads(Path(result['readiness_path']).read_text())
+          scheduled = json.loads(Path(result['scenario_path']).read_text())
+          if (report['serial_matched'] is not True or
+                  report['serial_timing']['matched'] is not False or
+                  len(windows['rows']) != 2 or
+                  not round(scheduled['serial']['inputs'][0]['time_s'] * 1e12) > readiness['threshold_ps']):
+              raise SystemExit('I6/G5 post-marker response or expected negative timing control changed')
+          summary = {'status': 'diagnostic_only', 'equivalence_proven': False,
+                     'first_input_s': readiness['first_input_s'],
+                     'uart_bytes_match': report['serial_matched'],
+                     'full_uart_timing': report['serial_timing'],
+                     'post_input_uart_timing': report['serial_post_boundary_timing'],
+                     'command_response_windows': windows['rows'],
+                     'uart_path_candidate_minus_original_ps': path['candidate_minus_original_ps'],
+                     'mismatch_count': report['mismatch_count'],
+                     'scope': 'Selected response fragments in input windows and selected VCD; '
+                              'not RX causality, parser timing, all I/O or firmware equivalence'}
+          (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print('I6/G5 terminal draft on reconstructed HEX, NOT equivalence:', summary)
+          PY
+          cat "$RUNNER_TEMP/info-speed-terminal-draft.log"
+      - name: Trial dead SREG capture on selected no-live ALU sites without changing product
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' > "$RUNNER_TEMP/dead-sreg-trial.log" 2>&1
+          import hashlib, json, os
+          from pathlib import Path
+          from core.emulator.simulide_automation import SimulIDEAutomation
+          from tools.assess_terminal_gpio_contract import write_assessment
+          from tools.compare_simulide_pair import compare
+          from tools.measure_uart_response_window import response_window
+          from tools.probe_avr_dead_sreg_capture import omit_dead_sreg_capture
+          from tools.probe_avr_memory_fastpath import build as build_variant
+          from tools.summarize_simulide_baseline import summarize_run
+          root = Path(os.environ['RUNNER_TEMP'])
+          out = root / 'dead-sreg-trial'
+          product = root / 'current-candidate/candidate.hex'
+          candidate = build_variant(root / 'current-candidate/generated.cpp', product,
+                                    root / 'io-readable-candidate/io_candidate.hex', out,
+                                    transform=omit_dead_sreg_capture,
+                                    change='Binary ALU only: omit SREG read at exact 0x00 live mask sites; separate HEX',
+                                    retain_source=True)
+          summary = {'status': 'not_verified', 'equivalence_proven': False,
+                     'product_sha256': hashlib.sha256(product.read_bytes()).hexdigest(),
+                     'trial': candidate,
+                     'scope': 'Separate build and selected I6/G5 scenario; not full behavior or compiler-cycle proof'}
+          if candidate['status'] == 'built_unverified':
+              runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+              circuit = root / 'pair-setup/circuit.sim1'
+              original = root / 'reference/convey15.hex'
+              variant = Path(candidate['variant_hex'])
+              plan = json.loads((root / 'info-speed-terminal-draft/scenario.json').read_text())
+              (out / 'scenario.json').write_text(json.dumps(plan, indent=2) + '\n')
+              manifest = compare(runner, circuit, 'mega2560-63', 'atmega2560', original,
+                                 variant, out / 'scenario.json', out / 'pair', timeout_s=120)
+              if manifest['status'] != 'not_verified':
+                  measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                                           candidate=variant, scenario=out / 'scenario.json',
+                                           manifest=out / 'pair/comparison.json')
+                  report = json.loads(Path(manifest['report_path']).read_text())
+                  first = round(plan['serial']['inputs'][0]['time_s'] * 1e12)
+                  second = round(plan['serial']['inputs'][1]['time_s'] * 1e12)
+                  marker = b'convey15 v2.4.0'
+                  raw = bytes.fromhex(report['serial_reconstructed_hex'])
+                  times = report['serial_reconstructed_time_ps']
+                  start = raw.find(marker)
+                  if (report['serial_matched'] is True and
+                          measured['sides']['original']['input_at_decoder'] is True and
+                          measured['sides']['reconstructed']['input_at_decoder'] is True and
+                          all(measured['sides'][side]['rxen0_time_ps'] < first
+                              for side in ('original', 'reconstructed')) and
+                          start >= 0 and times[start + len(marker) - 1] < first):
+                      selections = []
+                      for frag, begin, end in ((marker, first, second),
+                                               (b'G5: speed=1000', second,
+                                                round(plan['duration_s'] * 1e12))):
+                          selections.append({side: response_window(
+                              bytes.fromhex(report[f'serial_{side}_hex']),
+                              report[f'serial_{side}_time_ps'], frag, begin, end)
+                              for side in ('original', 'reconstructed')})
+                      baseline = json.loads((root / 'info-speed-terminal-draft/summary.json').read_text())
+                      summary.update(status='diagnostic_only',
+                                     variant_sha256=candidate['variant_sha256'],
+                                     full_uart_text_match=True,
+                                     full_uart_timing=report['serial_timing'],
+                                     vcd_mismatch_count=measured['vcd_mismatch_count'],
+                                     first_response_shift_ps=[r['reconstructed']['start_ps'] -
+                                                              r['original']['start_ps'] for r in selections],
+                                     product_first_response_shift_ps=[r['candidate_minus_reference_start_ps']
+                                                                      for r in baseline['command_response_windows']])
+                      same = SimulIDEAutomation(runner, timeout_s=120).verify(
+                          circuit, 'mega2560-63', 'atmega2560', variant, variant,
+                          plan, out / 'identical')
+                      same_report = same['report']
+                      timing = same_report.get('serial_timing', {})
+                      exact_tx = (same_report.get('serial_matched') is True and
+                                  timing.get('matched') is True and
+                                  timing.get('max_delta_ps') == 0 and
+                                  same_report.get('serial_original_time_ps') ==
+                                  same_report.get('serial_reconstructed_time_ps'))
+                      summary['same_variant_exact_tx_repeatable'] = exact_tx
+                      summary['same_variant_vcd_inconclusive'] = same_report['inconclusive']
+                      if not exact_tx:
+                          summary['status'] = 'not_verified'
+                          summary['reason'] = 'Same variant HEX exact TX repeatability failed'
+                      else:
+                          g26 = json.loads((root / 'g26-terminal-draft/scenario.json').read_text())
+                          (out / 'g26-scenario.json').write_text(json.dumps(g26, indent=2) + '\n')
+                          gp = compare(runner, circuit, 'mega2560-63', 'atmega2560', original,
+                                       variant, out / 'g26-scenario.json', out / 'g26-pair', timeout_s=120)
+                          if gp['status'] != 'not_verified':
+                              gm = summarize_run(runner=runner, circuit=circuit,
+                                                 original=original, candidate=variant,
+                                                 scenario=out / 'g26-scenario.json',
+                                                 manifest=out / 'g26-pair/comparison.json')
+                              gr = json.loads(Path(gp['report_path']).read_text())
+                              gpio = write_assessment(gm, gr, out / 'g26-assessment.json',
+                                  signal='mega2560-63-PORTD7', transitions=[
+                                      {'input_index': 0, 'before': 0, 'after': 1,
+                                       'uart_response': 'G26: axis 0 driver=OFF'},
+                                      {'input_index': 1, 'before': 1, 'after': 0,
+                                       'uart_response': 'G26: axis 0 driver=ON'}],
+                                  max_latency_s=.08)
+                              gfirst = round(g26['serial']['inputs'][0]['time_s'] * 1e12)
+                              gt = gr['serial_reconstructed_time_ps']
+                              gb = bytes.fromhex(gr['serial_reconstructed_hex'])
+                              gstart = gb.find(marker)
+                              ready = (gstart >= 0 and gt[gstart + len(marker) - 1] < gfirst and
+                                       all(gm['sides'][side]['rxen0_time_ps'] < gfirst and
+                                           gm['sides'][side]['input_at_decoder'] is True
+                                           for side in ('original', 'reconstructed')))
+                              if (ready and gr['serial_matched'] is True and
+                                      gpio['status'] == 'diagnostic_only' and
+                                      all(gpio['sides'][side]['observed']
+                                          for side in ('original', 'reconstructed'))):
+                                  product_gpio = json.loads((root / 'g26-terminal-draft/assessment.json').read_text())
+                                  variant_edges = [x['first_edge_s'] for x in
+                                                   gpio['sides']['reconstructed']['transitions']]
+                                  product_edges = [x['first_edge_s'] for x in
+                                                   product_gpio['sides']['reconstructed']['transitions']]
+                                  summary['g26_active_output'] = {
+                                      'status': 'diagnostic_only',
+                                      'full_uart_timing': gr['serial_timing'],
+                                      'vcd_mismatch_count': gm['vcd_mismatch_count'],
+                                      'selected_gpio_edge_times_within_tolerance':
+                                          gpio['selected_output_edge_times_within_tolerance'],
+                                      'variant_minus_product_edge_s': [a-b for a,b in
+                                                                       zip(variant_edges, product_edges)]}
+                                  active = SimulIDEAutomation(runner, timeout_s=120).verify(
+                                      circuit, 'mega2560-63', 'atmega2560', variant, variant,
+                                      g26, out / 'identical-active-g26')
+                                  active_report = active['report']
+                                  active_timing = active_report.get('serial_timing', {})
+                                  exact_active = (active_report['matched_observations'] is True and
+                                                  active_timing.get('matched') is True and
+                                                  active_timing.get('max_delta_ps') == 0 and
+                                                  not active_report['inconclusive'])
+                                  summary['g26_active_output']['same_variant_active_repeatable'] = exact_active
+                                  summary['g26_active_output']['same_variant_uart_bytes'] = active_timing.get('compared_bytes')
+                                  if not exact_active:
+                                      summary['g26_active_output']['status'] = 'not_verified'
+                                      summary['g26_active_output']['reason'] = 'Selected active same-HEX repeatability failed'
+                              else:
+                                  summary['g26_active_output'] = {'status': 'not_verified',
+                                                                  'reason': 'Post-ready UART/GPIO not fully observed'}
+                          else:
+                              summary['g26_active_output'] = {'status': 'not_verified',
+                                                              'reason': str(gp.get('error'))[:300]}
+                  else:
+                      summary['reason'] = 'Variant lacked post-ready complete RX or matching UART text'
+              else:
+                  summary['reason'] = 'Variant pair NOT_VERIFIED: ' + str(manifest.get('error'))[:300]
+          else:
+              summary['reason'] = candidate.get('reason', 'No independently compiled candidate')
+          (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print('::notice title=Bounded dead-SREG-read trial (NOT product optimization)::'
+                + json.dumps(summary, separators=(',', ':'))[:2500])
+          if 'g26_active_output' in summary:
+              print('::notice title=Dead-SREG variant active G26 GPIO (NOT full I/O)::'
+                    + json.dumps(summary['g26_active_output'], separators=(',', ':'))[:1300])
+          PY
+          cat "$RUNNER_TEMP/dead-sreg-trial.log"
+      - name: Repeat identical reconstructed HEX under the selected I6 and G5 scenario
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' > "$RUNNER_TEMP/candidate-repeatability.log" 2>&1
+          import hashlib, json, os
+          from pathlib import Path
+          from core.emulator.simulide_automation import SimulIDEAutomation
+          root = Path(os.environ['RUNNER_TEMP'])
+          out = root / 'candidate-repeatability'
+          scenario = json.loads((root / 'info-speed-terminal-draft/scenario.json').read_text())
+          candidate = root / 'current-candidate/candidate.hex'
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          result = SimulIDEAutomation(runner, timeout_s=120).verify(
+              root / 'pair-setup/circuit.sim1', 'mega2560-63', 'atmega2560',
+              candidate, candidate, scenario, out / 'identical')
+          report = result['report']
+          timing = report.get('serial_timing', {})
+          exact_tx = (report['serial_matched'] is True and
+                      timing.get('matched') is True and timing.get('max_delta_ps') == 0 and
+                      report['serial_original_time_ps'] == report['serial_reconstructed_time_ps'])
+          same_vcd = (None if report['inconclusive'] else report['mismatch_count'] == 0)
+          status = ('selected_repeatability_mismatch'
+                    if not exact_tx or report['mismatch_count'] else
+                    'exact_tx_repeatable_vcd_inconclusive'
+                    if report['inconclusive'] else 'exact_repeatable_selected')
+          summary = {'status': status,
+                     'equivalence_proven': False,
+                     'candidate_sha256': hashlib.sha256(candidate.read_bytes()).hexdigest(),
+                     'same_hex_uart_bytes': timing.get('compared_bytes'),
+                     'serial_bytes_match': report['serial_matched'],
+                     'uart_timing': timing,
+                     'exact_tx_repeatable': exact_tx,
+                     'selected_vcd_repeatable': same_vcd,
+                     'vcd_inconclusive': report['inconclusive'],
+                     'inconclusive_channels': report.get('inconclusive_channels', []),
+                     'vcd_mismatch_count': sum(x.get('signal') in scenario['channels']
+                                               for x in report['mismatches']),
+                     'first_mismatches': report['mismatches'][:4],
+                     'selected_observations_match': report['matched_observations'],
+                     'scope': 'Same HEX twice and one selected simulator scenario; '
+                              'not cross-HEX equivalence, physical timing or proof of all schedules'}
+          out.mkdir(parents=True, exist_ok=True)
+          (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          if summary['status'] == 'selected_repeatability_mismatch':
+              print('::warning title=Same reconstructed HEX selected repeatability differs::'
+                    + json.dumps(summary, separators=(',', ':'))[:1800])
+          elif summary['status'] == 'exact_tx_repeatable_vcd_inconclusive':
+              print('::notice title=Exact TX repeatable, selected VCD inconclusive::'
+                    + json.dumps(summary, separators=(',', ':'))[:1500])
+          print('Same reconstructed HEX selected repeatability (NOT cross-HEX PASS):', summary)
+          # I6/G5 leaves the selected D38 output quiet. Run a separate
+          # G26 same-image control so its active GPIO edges are actually tested.
+          g26 = json.loads((root / 'g26-terminal-draft/scenario.json').read_text())
+          active = SimulIDEAutomation(runner, timeout_s=120).verify(
+              root / 'pair-setup/circuit.sim1', 'mega2560-63', 'atmega2560',
+              candidate, candidate, g26, out / 'active-g26')
+          active_report = active['report']
+          active_timing = active_report.get('serial_timing', {})
+          active_result = {
+              'status': 'exact_repeatable_selected' if
+                  (active_report['matched_observations'] is True and
+                   active_timing.get('matched') is True and
+                   active_timing.get('max_delta_ps') == 0) else 'not_verified',
+              'equivalence_proven': False,
+              'same_hex_uart_bytes': active_timing.get('compared_bytes'),
+              'exact_tx_max_delta_ps': active_timing.get('max_delta_ps'),
+              'selected_vcd_mismatches': sum(
+                  item.get('signal') in g26['channels'] for item in active_report['mismatches']),
+              'inconclusive_channels': active_report.get('inconclusive_channels', []),
+              'scope': 'Same reconstructed HEX twice with active G26 D38 edges; '
+                       'not cross-HEX equivalence or physical repeatability'}
+          (out / 'active-g26.json').write_text(json.dumps(active_result, indent=2) + '\n')
+          if active_result['status'] != 'exact_repeatable_selected':
+              print('::warning title=Same reconstructed G26 exact selected repeatability differs::'
+                    + json.dumps(active_result, separators=(',', ':'))[:1300])
+          print('Same reconstructed HEX G26 active I/O repeatability:', active_result)
+          PY
+          cat "$RUNNER_TEMP/candidate-repeatability.log"
+      - name: Pace I6 and G5 inputs farther apart with the same two attested HEXs
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' > "$RUNNER_TEMP/paced-info-speed.log" 2>&1
+          import json, os
+          from pathlib import Path
+          from tools.summarize_simulide_baseline import summarize_run
+          from tools.segment_uart_tx_path import write_segmentation
+          from tools.verify_terminal_draft import verify_terminal_draft
+          root = Path(os.environ['RUNNER_TEMP'])
+          out = root / 'paced-info-speed'
+          baseline = json.loads((root / 'info-speed-terminal-draft/summary.json').read_text())
+          prior = json.loads((root / 'terminal-gpio-contract/scenario.json').read_text())
+          prior.pop('watch_flash_byte_addresses', None)
+          prior['duration_s'] = .6
+          prior['serial']['required_outputs'] = [
+              'convey15 v2.4.0', 'convey15 v2.4.0', 'G5: speed=1000']
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          circuit = root / 'pair-setup/circuit.sim1'
+          original = root / 'reference/convey15.hex'
+          candidate = root / 'current-candidate/candidate.hex'
+          result = verify_terminal_draft(
+              runner=runner, circuit=circuit, circ_id='mega2560-63', mcu='atmega2560',
+              original=original, candidate=candidate, base=prior,
+              commands=['I6\n', 'G5 S1000\n'], marker='convey15 v2.4.0',
+              response_fragments=['convey15 v2.4.0', 'G5: speed=1000'],
+              gap_s=.4, output=out)
+          measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                                   candidate=candidate, scenario=Path(result['scenario_path']),
+                                   manifest=out / 'terminal-pair/comparison.json')
+          path = write_segmentation(measured, result['report'], result['command_response_windows'],
+                                    out / 'uart-path.json')
+          scheduled = json.loads(Path(result['scenario_path']).read_text())
+          actual_gap = (scheduled['serial']['inputs'][1]['time_s'] -
+                        scheduled['serial']['inputs'][0]['time_s'])
+          old = baseline['uart_path_candidate_minus_original_ps']
+          new = path.get('candidate_minus_original_ps', [])
+          if (path['status'] != 'diagnostic_only' or
+                  result['report']['serial_matched'] is not True or
+                  round(actual_gap, 6) != .4 or
+                  len(new) != 2 or len(old) != 2 or
+                  baseline['first_input_s'] != json.loads(Path(result['readiness_path']).read_text())['first_input_s'] or
+                  measured['candidate_sha256'] != path['candidate_sha256']):
+              raise SystemExit(f'Paced I6/G5 NOT_VERIFIED or changed negative control: {path.get("reason")}')
+          summary = {'status': 'diagnostic_only', 'equivalence_proven': False,
+                     'gaps_s': {'short': .15, 'paced': actual_gap},
+                     'first_input_s': baseline['first_input_s'],
+                     'full_uart_match': result['report']['serial_matched'],
+                     'first_response_shift_ps': new[0]['first_fragment_tx_write_ps'],
+                     'second_response_shift_ps': new[1]['first_fragment_tx_write_ps'],
+                     'second_udr_to_tx_write_shift_ps': new[1]['udr_read_to_tx_write_ps'],
+                     'relative_to_short_gap_ps': [
+                         new[i]['udr_read_to_tx_write_ps'] - old[i]['udr_read_to_tx_write_ps']
+                         for i in range(2)],
+                     'scope': 'Changed inter-command spacing on same HEXs; '
+                              'does not isolate parser, ISR or source-code cost'}
+          (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print('I6/G5 paced independent runs, NOT equivalence:', summary)
+          PY
+          cat "$RUNNER_TEMP/paced-info-speed.log"
+      - name: Replay G5 by itself after observed startup without preceding I6
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' > "$RUNNER_TEMP/g5-alone-terminal.log" 2>&1
+          import json, os
+          from pathlib import Path
+          from tools.summarize_simulide_baseline import summarize_run
+          from tools.segment_uart_tx_path import write_segmentation
+          from tools.verify_terminal_draft import verify_terminal_draft
+          root = Path(os.environ['RUNNER_TEMP'])
+          out = root / 'g5-alone-terminal'
+          dual = json.loads((root / 'info-speed-terminal-draft/summary.json').read_text())
+          prior = json.loads((root / 'terminal-gpio-contract/scenario.json').read_text())
+          prior.pop('watch_flash_byte_addresses', None)
+          prior['duration_s'] = .6
+          prior['serial']['required_outputs'] = ['convey15 v2.4.0', 'G5: speed=1000']
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          circuit = root / 'pair-setup/circuit.sim1'
+          original = root / 'reference/convey15.hex'
+          candidate = root / 'current-candidate/candidate.hex'
+          result = verify_terminal_draft(
+              runner=runner, circuit=circuit, circ_id='mega2560-63', mcu='atmega2560',
+              original=original, candidate=candidate, base=prior,
+              commands=['G5 S1000\n'], marker='convey15 v2.4.0',
+              response_fragments=['G5: speed=1000'], output=out)
+          measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                                   candidate=candidate, scenario=Path(result['scenario_path']),
+                                   manifest=out / 'terminal-pair/comparison.json')
+          path = write_segmentation(measured, result['report'], result['command_response_windows'],
+                                    out / 'uart-path.json')
+          baseline = dual['uart_path_candidate_minus_original_ps']
+          observed = path.get('candidate_minus_original_ps', [])
+          readiness = json.loads(Path(result['readiness_path']).read_text())
+          if (path['status'] != 'diagnostic_only' or
+                  result['report']['serial_matched'] is not True or
+                  len(observed) != 1 or len(baseline) != 2 or
+                  readiness['first_input_s'] != dual['first_input_s']):
+              raise SystemExit(f'G5-alone response or RX-to-TX path NOT_VERIFIED: {path.get("reason")}')
+          summary = {'status': 'diagnostic_only', 'equivalence_proven': False,
+                     'first_input_s': readiness['first_input_s'],
+                     'full_uart_match': result['report']['serial_matched'],
+                     'g5_alone_udr_to_tx_write_shift_ps': observed[0]['udr_read_to_tx_write_ps'],
+                     'g5_after_i6_udr_to_tx_write_shift_ps': baseline[1]['udr_read_to_tx_write_ps'],
+                     'alone_minus_after_i6_ps': observed[0]['udr_read_to_tx_write_ps'] -
+                                                baseline[1]['udr_read_to_tx_write_ps'],
+                     'scope': 'Single post-marker G5 vs a separate I6/G5 run on the same HEXs; '
+                              'not a parser cost, independent command causality or whole-firmware equivalence'}
+          (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print('G5 alone post-marker, NOT equivalence:', summary)
+          PY
+          cat "$RUNNER_TEMP/g5-alone-terminal.log"
       - name: Replay attested G26 UART-to-GPIO windows with per-image bounded PC histograms
         env:
           QT_QPA_PLATFORM: offscreen
@@ -2028,6 +2608,107 @@ jobs:
           }, indent=2) + '\n')
           PY
           cat "$RUNNER_TEMP/mega-return-pop-trial.log"
+      - name: Cross-check pop24-only trial on post-ready I6 and G5 UART responses
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'echo "::error title=Return-pop I6/G5 NOT_VERIFIED::$(tail -n 14 "$RUNNER_TEMP/return-pop-uart.log" | tr "\n" " " | cut -c1-2800)"' ERR
+          python - <<'PY' > "$RUNNER_TEMP/return-pop-uart.log" 2>&1
+          import json, os
+          from pathlib import Path
+          from core.emulator.simulide_automation import validate_uart_rx_trace
+          from tools.compare_simulide_pair import compare
+          from tools.measure_uart_response_window import response_window
+          from tools.summarize_simulide_baseline import summarize_run
+          root = Path(os.environ['RUNNER_TEMP'])
+          out = root / 'return-pop-o2-g26' / 'post-ready-uart'
+          out.mkdir(parents=True, exist_ok=True)
+          scenario = root / 'io-readable-candidate/post-startup-scenario.json'
+          plan = json.loads(scenario.read_text())
+          inputs = plan['serial']['inputs']
+          if [x['text'] for x in inputs] != ['I6\n', 'G5 S1000\n']:
+              raise SystemExit('Selected terminal workload changed')
+          runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+          circuit = root / 'pair-setup/circuit.sim1'
+          original = root / 'reference/convey15.hex'
+          variant = root / 'return-pop-o2-g26/fastpath.hex'
+          product = root / 'current-candidate/candidate.hex'
+          prior = json.loads((root / 'uart-command-latency/summary.json').read_text())['product']
+          trial = json.loads((root / 'return-pop-o2-g26/experiment.json').read_text())
+          if trial['status'] != 'built_unverified' or not variant.is_file():
+              raise SystemExit('No separately compiled pop24-only HEX')
+          run = compare(runner, circuit, 'mega2560-63', 'atmega2560', original,
+                        variant, scenario, out / 'pair', timeout_s=120)
+          if run['status'] == 'not_verified':
+              raise SystemExit(f'Pop24 I6/G5 pair NOT_VERIFIED: {run.get("error")}')
+          measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                                   candidate=variant, scenario=scenario,
+                                   manifest=out / 'pair/comparison.json')
+          report = json.loads(Path(run['report_path']).read_text())
+          if (measured['original_sha256'] != prior['original_sha256'] or
+                  measured['candidate_sha256'] != trial['variant_sha256'] or
+                  prior['candidate_sha256'] != trial['baseline_sha256'] or
+                  not report['serial_matched'] or
+                  any(report[f'physical_sp_{side}']['outside_sram_count']
+                      for side in ('original', 'reconstructed'))):
+              raise SystemExit('I6/G5 HEX/UART/SP attestation failed')
+          starts = [round(x['time_s'] * 1e12) for x in inputs]
+          ends = starts[1:] + [round(plan['duration_s'] * 1e12)]
+          fragments = (('I6', b'convey15 v2.4.0'), ('G5 S1000', b'G5: speed=1000'))
+          rows = {}
+          for index, side in enumerate(('original', 'reconstructed')):
+              raw = bytes.fromhex(report[f'serial_{side}_hex'])
+              times = report[f'serial_{side}_time_ps']
+              marker = raw.find(b'convey15 v2.4.0')
+              observed = measured['sides'][side]
+              if (marker < 0 or times[marker + len(b'convey15 v2.4.0') - 1] >= starts[0] or
+                      observed['rxen0_time_ps'] >= starts[0] or not observed['input_at_decoder']):
+                  raise SystemExit(f'Pop24 I6/G5 {side}: startup marker/RX not observed before commands')
+              trace = validate_uart_rx_trace(report['runs'][index]['response'], plan['duration_s'])
+              if trace != report[f'uart_rx_{side}'] or trace['truncated'] or trace['overrun_count']:
+                  raise SystemExit(f'Pop24 I6/G5 {side}: RX trace incomplete')
+              expected = b''.join(x['text'].encode('ascii') for x in inputs)
+              decoded = [x for x in trace['events'] if x['module'].endswith('USART0Rx') and x['event'] == 'decoded']
+              reads = [x for x in trace['events'] if x['module'].endswith('USART0Rx') and x['event'] == 'read']
+              if bytes(x['byte'] for x in decoded) != expected or bytes(x['byte'] for x in reads) != expected:
+                  raise SystemExit(f'Pop24 I6/G5 {side}: terminal RX bytes differ')
+              rows[side] = {}
+              offset = 0
+              for command, (label, fragment) in enumerate(fragments):
+                  offset += len(inputs[command]['text'].encode('ascii'))
+                  tx = response_window(raw, times, fragment, starts[command], ends[command])
+                  last_decoded = decoded[offset - 1]['time_ps']
+                  last_read = reads[offset - 1]['time_ps']
+                  if not starts[command] <= last_decoded <= last_read < tx['start_ps']:
+                      raise SystemExit(f'Pop24 I6/G5 {side}: RX-to-TX order changed')
+                  rows[side][label] = {**tx, 'last_decoded_ps': last_decoded,
+                                       'last_hardware_udr_read_ps': last_read}
+          for label, _ in fragments:
+              if rows['original'][label] != {k: prior['sides']['original'][label][k]
+                                              for k in rows['original'][label]}:
+                  raise SystemExit('Reference I6/G5 UART/RX anchors moved between runs')
+          summary = {'status': 'diagnostic_only', 'equivalence_proven': False,
+                     'variant_sha256': trial['variant_sha256'],
+                     'full_uart_match': report['serial_matched'],
+                     'vcd_mismatch_count': report['mismatch_count'],
+                     'commands': {label: {
+                         'response_start_minus_product_s':
+                             (rows['reconstructed'][label]['start_ps'] -
+                              prior['sides']['reconstructed'][label]['start_ps']) * 1e-12,
+                         'response_start_minus_reference_s':
+                             (rows['reconstructed'][label]['start_ps'] -
+                              rows['original'][label]['start_ps']) * 1e-12,
+                         'last_udr_read_minus_product_s':
+                             (rows['reconstructed'][label]['last_hardware_udr_read_ps'] -
+                              prior['sides']['reconstructed'][label]['last_hardware_udr_read_ps']) * 1e-12}
+                         for label, _ in fragments},
+                     'scope': 'Selected UART boundaries after observed marker; no parser-line cost or equivalence'}
+          (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print('Pop24-only I6/G5 observation (NOT source cost or equivalence):', summary)
+          PY
+          cat "$RUNNER_TEMP/return-pop-uart.log"
       - name: Attribute residual O2 G26 latency by separately attested PC windows
         env:
           QT_QPA_PLATFORM: offscreen
@@ -3760,6 +4441,7 @@ jobs:
             ${{ runner.temp }}/g26-invalid/**
             ${{ runner.temp }}/stack-map/diagnostic.json
             ${{ runner.temp }}/stack-map/candidate_symbols.json
+            ${{ runner.temp }}/current-candidate/attestation.json
             ${{ runner.temp }}/ir-attribution/attribution.json
             ${{ runner.temp }}/mem-fastpath/experiment.json
             ${{ runner.temp }}/mem-fastpath/early/**
@@ -3785,8 +4467,21 @@ jobs:
             ${{ runner.temp }}/g26-pc-slices.log
             ${{ runner.temp }}/g26-pc-top512.log
             ${{ runner.temp }}/g26-pc-top2048.log
+            ${{ runner.temp }}/g26-terminal-draft.log
+            ${{ runner.temp }}/g26-terminal-draft/**
+            ${{ runner.temp }}/info-speed-terminal-draft.log
+            ${{ runner.temp }}/info-speed-terminal-draft/**
+            ${{ runner.temp }}/candidate-repeatability.log
+            ${{ runner.temp }}/candidate-repeatability/**
+            ${{ runner.temp }}/dead-sreg-trial.log
+            ${{ runner.temp }}/dead-sreg-trial/**
+            ${{ runner.temp }}/paced-info-speed.log
+            ${{ runner.temp }}/paced-info-speed/**
+            ${{ runner.temp }}/g5-alone-terminal.log
+            ${{ runner.temp }}/g5-alone-terminal/**
             ${{ runner.temp }}/return-pop-o2-g26/**
             ${{ runner.temp }}/mega-return-pop-trial.log
+            ${{ runner.temp }}/return-pop-uart.log
             ${{ runner.temp }}/stack-o2-g26/**
             ${{ runner.temp }}/terminal-gpio-fixture/**
             ${{ runner.temp }}/arduino-line-gpio/**

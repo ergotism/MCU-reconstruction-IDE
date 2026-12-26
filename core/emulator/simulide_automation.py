@@ -65,6 +65,41 @@ def decode_uart_times(reply: dict, byte_count: int, duration_s: float,
     return times
 
 
+def compare_uart_byte_times(original: list[int], reconstructed: list[int], tolerance_s: float) -> dict:
+    """Compare attested same-index TX byte times, not inferred response/command costs."""
+    if (not original or len(original) != len(reconstructed) or len(original) > 65536 or
+            type(tolerance_s) not in (int, float) or not math.isfinite(tolerance_s) or
+            not 0 <= tolerance_s <= 60 or
+            any(type(t) is not int or t < 0 for times in (original, reconstructed) for t in times)):
+        raise SimulIDEError('Сравнение UART-времени требует двух полных одинаковых потоков байтов.')
+    tolerance_ps = round(tolerance_s * 1e12)
+    deltas = [abs(a - b) for a, b in zip(original, reconstructed)]
+    bad = [i for i, delta in enumerate(deltas) if delta > tolerance_ps]
+    return {'matched': not bad, 'tolerance_ps': tolerance_ps, 'compared_bytes': len(deltas),
+            'outside_tolerance_count': len(bad), 'first_outside_index': bad[0] if bad else None,
+            'first_outside_delta_ps': deltas[bad[0]] if bad else None,
+            'max_delta_ps': max(deltas)}
+
+
+def diagnose_uart_after_boundary(original: list[int], reconstructed: list[int],
+                                 tolerance_s: float, boundary_s: float) -> dict:
+    """Extra bounded TX observation; never replaces full-stream timing verdict."""
+    if (type(boundary_s) not in (int, float) or not math.isfinite(boundary_s) or
+            boundary_s < 0 or len(original) != len(reconstructed)):
+        raise SimulIDEError('Некорректная граница диагностического окна UART.')
+    cutoff = round(boundary_s * 1e12)
+    pairs = [(a, b) for a, b in zip(original, reconstructed) if a >= cutoff and b >= cutoff]
+    crossing = sum((a >= cutoff) != (b >= cutoff) for a, b in zip(original, reconstructed))
+    if not pairs:
+        return {'available': False, 'boundary_ps': cutoff, 'crossing_pairs': crossing,
+                'reason': 'No paired TX bytes after selected boundary; full verdict unchanged'}
+    assessed = compare_uart_byte_times([a for a, _ in pairs], [b for _, b in pairs], tolerance_s)
+    return {'available': True, 'boundary_ps': cutoff, 'crossing_pairs': crossing,
+            'excluded_before_count': len(original) - len(pairs) - crossing,
+            **assessed, 'scope': 'Paired TX bytes after selected simulated-time boundary; '
+                                  'full-stream UART timing still determines mismatch; no RX causality'}
+
+
 def validate_pc_time_windows(reply: dict, requested: list[dict], flash_words: int,
                              *, top_limit: int = 128) -> dict:
     """Attest complete counters and bounded sparse PCs, not execution causality."""
@@ -644,7 +679,7 @@ def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
         plan["watch_flash_byte_addresses"] = addresses[:]
     if "serial" in scenario:
         serial = scenario["serial"]
-        if not isinstance(serial, dict) or set(serial) - {"terminal_id", "baudrate", "inputs", "capture_from_s", "required_outputs"}:
+        if not isinstance(serial, dict) or set(serial) - {"terminal_id", "baudrate", "inputs", "capture_from_s", "required_outputs", "timing_tolerance_s", "timing_diagnostic_from_s"}:
             raise SimulIDEError("serial: неизвестные поля или неверный формат.")
         terminal_id = serial.get("terminal_id")
         terminal = next((c for c in inventory["components"] if c["id"] == terminal_id), None)
@@ -702,6 +737,19 @@ def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
         plan["serial"] = {"terminal_id": terminal_id, "baudrate": baud,
                           "capture_from_s": capture_from, "inputs": cleaned,
                           "required_outputs": required}
+        if 'timing_tolerance_s' in serial:
+            tx_tolerance = serial['timing_tolerance_s']
+            if (type(tx_tolerance) not in (int, float) or
+                    not math.isfinite(tx_tolerance) or not 0 <= tx_tolerance <= 60):
+                raise SimulIDEError('serial.timing_tolerance_s: нужен конечный допуск [0, 60] секунд.')
+            plan['serial']['timing_tolerance_s'] = float(tx_tolerance)
+        if 'timing_diagnostic_from_s' in serial:
+            cutoff = serial['timing_diagnostic_from_s']
+            if (type(cutoff) not in (int, float) or not math.isfinite(cutoff) or
+                    'timing_tolerance_s' not in plan['serial'] or
+                    not capture_from <= cutoff < duration):
+                raise SimulIDEError('serial.timing_diagnostic_from_s: нужна граница внутри UART-захвата с допуском.')
+            plan['serial']['timing_diagnostic_from_s'] = float(cutoff)
     return plan
 
 
@@ -758,6 +806,10 @@ class SimulIDEAutomation:
             raise SimulIDEError("Runner не подтвердил UART-подачу и захват байтов.")
         if "serial" in scenario and caps.get("uart_rx_trace") is not True:
             raise SimulIDEError("Runner не подтверждает доставку UART-входов до приёмника выбранного MCU.")
+        if (isinstance(scenario.get('serial'), dict) and
+                'timing_tolerance_s' in scenario['serial'] and
+                caps.get('serial_timestamps') is not True):
+            raise SimulIDEError('Runner не подтвердил временные метки UART для запрошенного допуска.')
         if "watch_flash_byte_addresses" in scenario and caps.get("selected_flash_pc_watch") is not True:
             raise SimulIDEError("Runner не поддерживает наблюдение выбранных Flash PC.")
         if 'pc_time_windows' in scenario and caps.get('bounded_pc_time_windows') is not True:
@@ -914,10 +966,26 @@ class SimulIDEAutomation:
             if uart_times:
                 result["serial_original_time_ps"] = uart_times[0]
                 result["serial_reconstructed_time_ps"] = uart_times[1]
-                # Per-byte timing is diagnostic, not an automatic timing PASS:
-                # no UART timing tolerance is specified by this scenario.
                 result["serial_timing_note"] = ("Decoded TX byte times in simulated ps; "
-                                                "temporal order alone does not prove RX causality.")
+                                                "same-index comparison cannot prove command or RX causality.")
+            if 'timing_tolerance_s' in plan['serial']:
+                if not uart_times:
+                    raise SimulIDEError('Запрошенный допуск UART требует аттестованных временных меток.')
+                if left == right:
+                    timing = compare_uart_byte_times(uart_times[0], uart_times[1],
+                                                     plan['serial']['timing_tolerance_s'])
+                    result['serial_timing'] = timing
+                    if 'timing_diagnostic_from_s' in plan['serial']:
+                        result['serial_post_boundary_timing'] = diagnose_uart_after_boundary(
+                            uart_times[0], uart_times[1], plan['serial']['timing_tolerance_s'],
+                            plan['serial']['timing_diagnostic_from_s'])
+                    if not timing['matched']:
+                        result['mismatches'].append({'signal': 'UART_TX', 'field': 'byte_time', **timing})
+                        result['mismatch_count'] += 1
+                        result['matched_observations'] = False
+                else:
+                    result['serial_timing'] = {'matched': None,
+                                               'reason': 'Different UART bytes: no same-index timing comparison'}
             if left != right:
                 first_difference = next((i for i, (a, b) in enumerate(zip(left, right)) if a != b),
                                         min(len(left), len(right)))

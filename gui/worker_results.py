@@ -487,15 +487,34 @@ class WorkerResultsMixin:
 
         elif w_type == "simulide_auto_verify":
             report = res["report"]
+            terminal_evidence = (f"\nРасписание после наблюдаемого маркера: {res['scenario_path']}"
+                                 f"\nBaseline и граница ввода (не общая готовность): {res['readiness_path']}"
+                                 f"\nПовторная проверка маркера и RXEN0 в финальном прогоне: "
+                                 f"{res['final_startup_path']}"
+                                 if res.get('terminal_draft') else '')
+            if report.get('serial_timing'):
+                timing = report['serial_timing']
+                terminal_evidence += (f"\nUART TX: {timing['outside_tolerance_count']} байт вне допуска; "
+                                      f"максимальная разница {timing['max_delta_ps']} пс "
+                                      f"(допуск {timing['tolerance_ps']} пс)"
+                                      if timing['matched'] is not None else
+                                      "\nUART TX: байты различаются, времена по индексам не сопоставляются")
+            post_input = report.get('serial_post_boundary_timing')
+            if post_input:
+                terminal_evidence += (f"\nПосле первого ввода: {post_input['outside_tolerance_count']} из "
+                                      f"{post_input['compared_bytes']} пар вне допуска "
+                                      f"(доп. диагностика, полный UART уже оценён)"
+                                      if post_input['available'] else
+                                      "\nПосле первого ввода нет сопоставимых UART TX-байтов")
             if report["mismatch_count"]:
                 title = f"SimulIDE I/O: различия ({report['mismatch_count']})"
                 QMessageBox.warning(self, title,
                     json.dumps(report["mismatches"][:12], ensure_ascii=False, indent=2)
-                    + f"\n\nОтчёт: {res['report_path']}")
+                    + f"\n\nОтчёт: {res['report_path']}" + terminal_evidence)
             elif report["inconclusive"]:
                 title = "SimulIDE I/O: неопределённо"
                 QMessageBox.warning(self, title, "Недостаточно наблюдений/есть неопределённые каналы.\n"
-                                    + f"Отчёт: {res['report_path']}")
+                                    + f"Отчёт: {res['report_path']}" + terminal_evidence)
             else:
                 title = "SimulIDE I/O: выбранные наблюдения совпали"
                 observations = ("выбранные цифровые каналы и UART-ответы"
@@ -503,7 +522,7 @@ class WorkerResultsMixin:
                 QMessageBox.information(self, title,
                     f"Два изолированных запуска выполнили один сценарий; совпали {observations}. "
                     "Это не доказательство полной эквивалентности.\n"
-                    + f"Отчёт: {res['report_path']}")
+                    + f"Отчёт: {res['report_path']}" + terminal_evidence)
             self.statusBar().showMessage(title)
 
         elif w_type == "simulide_vcd_compare":

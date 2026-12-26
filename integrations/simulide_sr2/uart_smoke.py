@@ -52,12 +52,15 @@ def run(source_tree: Path, executable: Path, normal: Path, inverse: Path, output
     scenario = {"duration_s": .05, "tolerance_s": .00002, "inputs": [],
                 "channels": {f"{MCU}-PORTE1": f"{MCU}-PORTE1"},
                 "serial": {"terminal_id": TERM, "baudrate": 115200, "capture_from_s": 0,
+                           "timing_tolerance_s": 0,
                            "inputs": [{"time_s": .003, "text": "G5 S1000\n"}],
                            "required_outputs": ["G5 S1000\n!"]}}
     runner = SimulIDEAutomation(executable, timeout_s=120)
     same = runner.verify(circuit, MCU, "atmega2560", normal, normal, scenario, output / "same")
-    if not same["report"]["matched_observations"] or not same["report"].get("serial_matched"):
-        raise AssertionError("identical UART firmware runs differed")
+    if (not same["report"]["matched_observations"] or not same["report"].get("serial_matched") or
+            same["report"]["serial_timing"]["matched"] is not True or
+            same["report"]["serial_timing"]["max_delta_ps"] != 0):
+        raise AssertionError("identical UART firmware runs differed in bytes, VCD or exact TX time")
     if bytes.fromhex(same["report"]["serial_original_hex"]) != b"G5 S1000\n!":
         raise AssertionError("UART did not echo the full command + acknowledgement")
     scenario["serial"]["required_outputs"] = []
