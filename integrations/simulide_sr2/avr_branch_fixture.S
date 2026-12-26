@@ -5,6 +5,8 @@
 .global main
 .type main, @function
 main:
+    cbi 0x05, 0  /* PORTB0 low before enabling output on this test jig */
+    sbi 0x04, 0  /* DDRB0 output; never leave the captured pin floating */
     ldi r16, 0
 .Lloop:
     inc r16

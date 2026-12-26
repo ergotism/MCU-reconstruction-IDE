@@ -33,7 +33,9 @@ def run(runner: Path, circuit: Path, firmware: Path, elf: Path, output: Path) ->
         circuit, 'mega328-109', 'atmega328p', firmware, firmware, scenario, output)
     report = result['report']
     if not report['matched_observations']:
-        raise ValueError('Independent BRxx same-HEX VCD output not repeatable')
+        raise ValueError('Independent BRxx same-HEX VCD output not repeatable: '
+                         f'mismatches={report.get("mismatches", [])[:3]} '
+                         f'count={report.get("mismatch_count")}; report={result["report_path"]}')
     decisions = []
     for side in report['runs']:
         raw = side['response']
