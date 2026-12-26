@@ -15,6 +15,8 @@ on:
       - 'tests/test_relate_flash_watch_to_io.py'
       - 'tools/profile_pc_latency_windows.py'
       - 'tests/test_profile_pc_latency_windows.py'
+      - 'tools/profile_uart_pc_depth.py'
+      - 'tests/test_profile_uart_pc_depth.py'
       - 'tools/subdivide_pc_latency_windows.py'
       - 'tests/test_subdivide_pc_latency_windows.py'
       - 'tools/attribute_pc_latency_windows.py'
@@ -145,6 +147,11 @@ jobs:
           elif test -f evidence/uart-command-latency.log; then
             echo "::error title=I6/G5 UART boundaries NOT_VERIFIED::$(tail -n 12 evidence/uart-command-latency.log | tr '\n' ' ' | cut -c1-2800)"
           fi
+          if test -f evidence/uart-command-pc/deep/summary.json; then
+            echo "::notice title=I6/G5 top-2048 own-HEX PC coverage (NOT cycles)::$(jq -c '{status,rows: [.rows[] | {firmware,command,total_steps,top128_other_steps,top2048_other_steps,distinct_pcs,mapped_cpp_ranked_steps}],reason}' evidence/uart-command-pc/deep/summary.json | cut -c1-2200)"
+          elif test -f evidence/uart-command-pc-deep.log; then
+            echo "::error title=I6/G5 top-2048 PC NOT_VERIFIED::$(tail -n 12 evidence/uart-command-pc-deep.log | tr '\n' ' ' | cut -c1-2400)"
+          fi
           if test -f evidence/uart-command-pc/summary.json; then
             echo "::notice title=I6/G5 own-HEX UDR-to-TX PC windows (NOT costs)::$(jq -c '{windows, candidate_source: [.candidate_source[] | {command_index, mapped_cpp_steps, other_steps_not_in_top_128, top_cpp_lines: .top_cpp_lines[:5]}]}' evidence/uart-command-pc/summary.json | cut -c1-3300)"
           elif test -f evidence/uart-command-pc.log; then
@@ -258,7 +265,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_profile_avr_reconstruction.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_profile_pc_latency_windows.py tests/test_subdivide_pc_latency_windows.py tests/test_attribute_pc_latency_windows.py tests/test_probe_avr_stack_inline.py tests/test_probe_gpio_quiet.py tests/test_measure_uart_response_window.py tests/test_segment_uart_tx_path.py tests/test_measure_uart_rx_irq_window.py tests/test_probe_avr_dead_sreg_capture.py tests/test_avr_hypothesis_evidence.py tests/test_verify_generated_build.py tests/test_cpp_build_freshness_contract.py tests/test_simulide_pc_time_windows.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_audit_avr_register_sharing.py tests/test_audit_avr_flag_liveness.py tests/test_ir_io_access_audit.py tests/test_ir_standalone_contract.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
+          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_profile_avr_reconstruction.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_profile_pc_latency_windows.py tests/test_profile_uart_pc_depth.py tests/test_subdivide_pc_latency_windows.py tests/test_attribute_pc_latency_windows.py tests/test_probe_avr_stack_inline.py tests/test_probe_gpio_quiet.py tests/test_measure_uart_response_window.py tests/test_segment_uart_tx_path.py tests/test_measure_uart_rx_irq_window.py tests/test_probe_avr_dead_sreg_capture.py tests/test_avr_hypothesis_evidence.py tests/test_verify_generated_build.py tests/test_cpp_build_freshness_contract.py tests/test_simulide_pc_time_windows.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_audit_avr_register_sharing.py tests/test_audit_avr_flag_liveness.py tests/test_ir_io_access_audit.py tests/test_ir_standalone_contract.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
             tail -n 110 "$RUNNER_TEMP/host-tests.log"
             echo "::error title=Host tests failed::$(tail -n 45 "$RUNNER_TEMP/host-tests.log" | tr '\n' ' ' | cut -c1-3800)"
             exit 1
@@ -1543,6 +1550,24 @@ jobs:
           print('I6/G5 own-HEX UDR-to-TX PC histograms (NOT costs):', summary)
           PY
           cat "$RUNNER_TEMP/uart-command-pc.log"
+      - name: Expand attested I6/G5 UDR-to-TX PC coverage to top-2048 without claiming cost
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m tools.profile_uart_pc_depth > "$RUNNER_TEMP/uart-command-pc-deep.log" 2>&1
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          summary = json.loads((Path(os.environ['RUNNER_TEMP']) / 'uart-command-pc/deep/summary.json').read_text())
+          if summary['status'] != 'diagnostic_only':
+              raise SystemExit('I6/G5 top-2048 PC replay NOT_VERIFIED: ' + str(summary.get('reason')))
+          print('::notice title=I6/G5 extended PC coverage (NOT cycle costs)::' +
+                json.dumps([{k: x[k] for k in ('firmware', 'command', 'total_steps',
+                           'top128_other_steps', 'top2048_other_steps', 'distinct_pcs')}
+                           for x in summary['rows']], separators=(',', ':'))[:2400])
+          PY
       - name: Probe terminal command and selected connected GPIO output
         env:
           QT_QPA_PLATFORM: offscreen
@@ -4495,6 +4520,7 @@ jobs:
             ${{ runner.temp }}/uart-command-latency.log
             ${{ runner.temp }}/uart-command-latency/**
             ${{ runner.temp }}/uart-command-pc.log
+            ${{ runner.temp }}/uart-command-pc-deep.log
             ${{ runner.temp }}/uart-command-pc/**
             ${{ runner.temp }}/mega-stack-trial.log
             ${{ runner.temp }}/stack-o2-pc.log
