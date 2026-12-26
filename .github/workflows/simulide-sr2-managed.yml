@@ -148,6 +148,7 @@ jobs:
             --firmware "$RUNNER_TEMP/avr-smoke/normal.hex" \
             --output "$RUNNER_TEMP/pc-cycle-smoke/328p" \
             --mcu atmega328p --circ-id mega328-109 --channel mega328-109-PORTB0 \
+            --source-pin "Voltage Source-900-outPin" \
             > "$RUNNER_TEMP/pc-cycle-smoke/328p.log" 2>&1; then
             echo "::error title=Independent 328P scheduled PC cycles NOT_VERIFIED::$(tail -n 15 "$RUNNER_TEMP/pc-cycle-smoke/328p.log" | tr '\n' ' ' | cut -c1-2500)"
             exit 1

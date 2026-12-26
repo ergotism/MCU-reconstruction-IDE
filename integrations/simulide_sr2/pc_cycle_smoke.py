@@ -15,10 +15,13 @@ from core.emulator.simulide_automation import SimulIDEAutomation, validate_pc_sc
 
 
 def probe(runner: Path, circuit: Path, firmware: Path, output: Path, *,
-          mcu: str, circ_id: str, channel: str, serial: dict | None = None) -> dict:
+          mcu: str, circ_id: str, channel: str, serial: dict | None = None,
+          source_pin: str | None = None) -> dict:
     output.mkdir(parents=True, exist_ok=True)
     scenario = {'duration_s': .012 if serial else .006, 'tolerance_s': .00002,
-                'inputs': [], 'channels': {channel: channel},
+                'inputs': ([{'time_s': t, 'pinid': source_pin, 'value': v}
+                            for t, v in ((0, 0), (.002, 1), (.004, 0))]
+                           if source_pin else []), 'channels': {channel: channel},
                 'pc_time_windows': [{'start_s': .004, 'end_s': .006} if serial
                                     else {'start_s': .0022, 'end_s': .0032}]}
     if serial:
@@ -27,7 +30,10 @@ def probe(runner: Path, circuit: Path, firmware: Path, output: Path, *,
         circuit, circ_id, mcu, firmware, firmware, scenario, output)
     report = result['report']
     if not report['matched_observations'] or (serial and not report['serial_matched']):
-        raise ValueError(f'{mcu} same-HEX I/O not repeatable in cycle smoke')
+        raise ValueError(f'{mcu} same-HEX I/O not repeatable in cycle smoke: '
+                         f'mismatch_count={report.get("mismatch_count")}, '
+                         f'serial_matched={report.get("serial_matched")}, '
+                         f'report={result["report_path"]}')
     samples = []
     for run in report['runs']:
         reply = run['response']
@@ -61,6 +67,7 @@ def main() -> None:
     for key in ('mcu', 'circ-id', 'channel'):
         p.add_argument('--' + key, required=True)
     p.add_argument('--serial-terminal-id')
+    p.add_argument('--source-pin')
     args = p.parse_args()
     serial = {'terminal_id': args.serial_terminal_id, 'baudrate': 115200,
               'capture_from_s': 0, 'timing_tolerance_s': 0,
@@ -68,7 +75,7 @@ def main() -> None:
               'required_outputs': []} if args.serial_terminal_id else None
     print(json.dumps(probe(args.runner, args.circuit, args.firmware, args.output,
                            mcu=args.mcu, circ_id=args.circ_id, channel=args.channel,
-                           serial=serial), indent=2))
+                           serial=serial, source_pin=args.source_pin), indent=2))
 
 
 if __name__ == '__main__':
