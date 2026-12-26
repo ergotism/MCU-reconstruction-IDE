@@ -191,6 +191,27 @@ jobs:
               exit 1
             }
           echo "::notice title=Independent synthetic 328P active-IRQ same-HEX partition (NOT general firmware equivalence)::$(jq -c '{firmware_sha256,total_steps,total_scheduled_cycles,irq_partition}' "$RUNNER_TEMP/pc-cycle-smoke/irq328p/cycle-smoke.json" | cut -c1-1800)"
+      - name: Exercise both outcomes of an independent 328P BRxx decision
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          avr-gcc -mmcu=atmega328p -o "$RUNNER_TEMP/pc-cycle-smoke/branch328p.elf" \
+            integrations/simulide_sr2/avr_branch_fixture.S
+          avr-objcopy -O ihex -R .eeprom "$RUNNER_TEMP/pc-cycle-smoke/branch328p.elf" \
+            "$RUNNER_TEMP/pc-cycle-smoke/branch328p.hex"
+          if ! python integrations/simulide_sr2/branch_decision_smoke.py \
+            --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+            --circuit "$RUNNER_TEMP/avr-smoke/circuit.sim1" \
+            --firmware "$RUNNER_TEMP/pc-cycle-smoke/branch328p.hex" \
+            --elf "$RUNNER_TEMP/pc-cycle-smoke/branch328p.elf" \
+            --output "$RUNNER_TEMP/pc-cycle-smoke/branch328p" \
+            > "$RUNNER_TEMP/pc-cycle-smoke/branch328p.log" 2>&1; then
+            echo "::error title=Independent 328P BRxx decisions NOT_VERIFIED::$(tail -n 15 "$RUNNER_TEMP/pc-cycle-smoke/branch328p.log" | tr '\n' ' ' | cut -c1-2600)"
+            exit 1
+          fi
+          echo "::notice title=Independent 328P both BRxx paths and same-HEX repeat (NOT C++ helper semantics)::$(jq -c '{firmware_sha256,decision,same_hex_repeat}' "$RUNNER_TEMP/pc-cycle-smoke/branch328p/branch-smoke.json" | cut -c1-1400)"
       - name: Fetch pinned convey15 reference HEX from successful source-build job
         uses: actions/download-artifact@v4
         with:
