@@ -29,8 +29,10 @@ def same_hex_control(*, runner: Path, circuit: Path, firmware: Path,
     if (repeated['runner_binary_sha256'] != earlier['runner_binary_sha256'] or
             repeated['circuit_source_sha256'] != earlier['circuit_source_sha256'] or
             not repeated['matched_observations'] or not repeated['serial_matched'] or
-            repeated['serial_timing']['matched'] is not True or
-            repeated['serial_timing']['max_delta_ps'] != 0 or
+            repeated.get('serial_timestamps_available') is not True or
+            ('serial_timing' in repeated and
+             (repeated['serial_timing'].get('matched') is not True or
+              repeated['serial_timing'].get('max_delta_ps') != 0)) or
             any(row['request']['firmware_sha256'] != expected_sha256 for row in repeated['runs'])):
         raise ValueError('Variant same-HEX runner/circuit/UART/VCD repeatability NOT_VERIFIED')
     for side in ('original', 'reconstructed'):

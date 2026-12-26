@@ -10,7 +10,7 @@ def _report(sha):
     signals = {'selected': {'edges': [[0.1, 1]], 'initial_level': 0}}
     report = {'runner_binary_sha256': 'r', 'circuit_source_sha256': 'c',
               'matched_observations': True, 'serial_matched': True,
-              'serial_timing': {'matched': True, 'max_delta_ps': 0},
+              'serial_timestamps_available': True,
               'serial_original_hex': '6162', 'serial_reconstructed_hex': '6162',
               'serial_original_time_ps': [1, 2], 'serial_reconstructed_time_ps': [1, 2],
               'original': {'signals': signals}, 'reconstructed': {'signals': signals},
@@ -35,7 +35,8 @@ def test_variant_replay_checks_prior_image_timestamps_gpio_and_identity(tmp_path
             lambda r: r['serial_original_time_ps'].__setitem__(0, 2),
             lambda r: r['original']['signals']['selected']['edges'].append([0.2, 0]),
             lambda r: r['runs'][1]['request'].update(firmware_sha256='b' * 64),
-            lambda r: r['serial_timing'].update(max_delta_ps=1),
+            lambda r: r.update(serial_timestamps_available=False),
+            lambda r: r.update(serial_timing={'matched': False, 'max_delta_ps': 1}),
             lambda r: r.update(circuit_source_sha256='other'),
         ):
             changed = deepcopy(_report(sha))
