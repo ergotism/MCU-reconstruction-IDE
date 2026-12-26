@@ -14,6 +14,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from core.analysis.avr_hardware_defs import get_hardware_defs
 from core.analysis.dataflow import parse_disp_operand, parse_imm, parse_ptr_operand, parse_reg
 from core.analysis.ir_cpp_runtime import ALU_RUNTIME, core_runtime
+from core.analysis.ir_io_access_audit import audit_direct_io_accesses
 from core.analysis.ir_program import (
     CALL_MNEMS,
     INDIRECT_MNEMS,
@@ -909,4 +910,8 @@ def emit_cpp(program: IRProgram) -> CppEmitResult:
         "}",
         "",
     ]
-    return CppEmitResult("\n".join(lines))
+    source = "\n".join(lines)
+    io_errors = audit_direct_io_accesses(program, source, translator.ram_start)
+    if io_errors:
+        return CppEmitResult(None, list(io_errors))
+    return CppEmitResult(source)
