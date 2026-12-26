@@ -148,6 +148,9 @@ jobs:
           elif test -f evidence/g26-pc-top512.log; then
             echo "::error title=G26 top-512 diagnostic NOT_VERIFIED::$(tail -n 12 evidence/g26-pc-top512.log | tr '\n' ' ' | cut -c1-2800)"
           fi
+          if test -f evidence/g26-terminal-draft/rx-irq-window.json; then
+            echo "::notice title=G26 selected RX ISR overlap UDR-to-TX (NOT GPIO cause)::$(jq -c . evidence/g26-terminal-draft/rx-irq-window.json | cut -c1-2200)"
+          fi
           if test -f evidence/g26-terminal-draft/summary.json; then
             echo "::notice title=Post-marker G26 typed terminal and UART timing (NOT equivalence)::$(jq -c . evidence/g26-terminal-draft/summary.json | cut -c1-3400)"
           elif test -f evidence/g26-terminal-draft.log; then
@@ -1608,6 +1611,7 @@ jobs:
           from tools.assess_terminal_gpio_contract import write_assessment
           from tools.summarize_simulide_baseline import summarize_run
           from tools.segment_uart_tx_path import write_segmentation
+          from tools.measure_uart_rx_irq_window import write_rx_irq_window
           from tools.verify_terminal_draft import verify_terminal_draft
           root = Path(os.environ['RUNNER_TEMP'])
           out = root / 'g26-terminal-draft'
@@ -1647,6 +1651,10 @@ jobs:
                                     out / 'uart-path.json')
           if path['status'] != 'diagnostic_only':
               raise SystemExit(f'G26 RX/read/TX-write/terminal boundaries NOT_VERIFIED: {path.get("reason")}')
+          irq_window = write_rx_irq_window(measured, report, result['command_response_windows'],
+                                           out / 'rx-irq-window.json')
+          print(f'::notice title=G26 bounded RX ISR overlap (NOT GPIO latency cause)::'
+                f'{json.dumps(irq_window, separators=(",", ":"))[:2400]}')
           readiness = json.loads(Path(result['readiness_path']).read_text())
           final = json.loads(Path(result['scenario_path']).read_text())
           if (not round(final['serial']['inputs'][0]['time_s'] * 1e12) > readiness['threshold_ps'] or
