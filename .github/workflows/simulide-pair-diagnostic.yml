@@ -149,6 +149,9 @@ jobs:
           fi
           if test -f evidence/candidate-repeatability/summary.json; then
             echo "::notice title=Same reconstructed HEX exact timing control (selected scenario)::$(jq -c . evidence/candidate-repeatability/summary.json | cut -c1-1900)"
+          fi
+          if test -f evidence/candidate-repeatability/active-g26.json; then
+            echo "::notice title=Same reconstructed HEX active G26 I/O repeatability::$(jq -c . evidence/candidate-repeatability/active-g26.json | cut -c1-1500)"
           elif test -f evidence/candidate-repeatability.log; then
             echo "::error title=Reconstructed HEX repeatability NOT_VERIFIED::$(tail -n 12 evidence/candidate-repeatability.log | tr '\n' ' ' | cut -c1-2500)"
           fi
@@ -1752,6 +1755,32 @@ jobs:
               print('::notice title=Exact TX repeatable, selected VCD inconclusive::'
                     + json.dumps(summary, separators=(',', ':'))[:1500])
           print('Same reconstructed HEX selected repeatability (NOT cross-HEX PASS):', summary)
+          # I6/G5 leaves the selected D38 output quiet. Run a separate
+          # G26 same-image control so its active GPIO edges are actually tested.
+          g26 = json.loads((root / 'g26-terminal-draft/scenario.json').read_text())
+          active = SimulIDEAutomation(runner, timeout_s=120).verify(
+              root / 'pair-setup/circuit.sim1', 'mega2560-63', 'atmega2560',
+              candidate, candidate, g26, out / 'active-g26')
+          active_report = active['report']
+          active_timing = active_report.get('serial_timing', {})
+          active_result = {
+              'status': 'exact_repeatable_selected' if
+                  (active_report['matched_observations'] is True and
+                   active_timing.get('matched') is True and
+                   active_timing.get('max_delta_ps') == 0) else 'not_verified',
+              'equivalence_proven': False,
+              'same_hex_uart_bytes': active_timing.get('compared_bytes'),
+              'exact_tx_max_delta_ps': active_timing.get('max_delta_ps'),
+              'selected_vcd_mismatches': sum(
+                  item.get('signal') in g26['channels'] for item in active_report['mismatches']),
+              'inconclusive_channels': active_report.get('inconclusive_channels', []),
+              'scope': 'Same reconstructed HEX twice with active G26 D38 edges; '
+                       'not cross-HEX equivalence or physical repeatability'}
+          (out / 'active-g26.json').write_text(json.dumps(active_result, indent=2) + '\n')
+          if active_result['status'] != 'exact_repeatable_selected':
+              print('::warning title=Same reconstructed G26 exact selected repeatability differs::'
+                    + json.dumps(active_result, separators=(',', ':'))[:1300])
+          print('Same reconstructed HEX G26 active I/O repeatability:', active_result)
           PY
           cat "$RUNNER_TEMP/candidate-repeatability.log"
       - name: Pace I6 and G5 inputs farther apart with the same two attested HEXs
