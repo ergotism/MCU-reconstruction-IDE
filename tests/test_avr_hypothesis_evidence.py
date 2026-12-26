@@ -1,5 +1,7 @@
 import hashlib
 import json
+import shutil
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -7,6 +9,23 @@ import pytest
 
 from tools.collect_avr_hypothesis_evidence import collect, HYPOTHESES
 from tools.verify_asm_before_cpp_io import verify, observe_existing
+
+
+@pytest.mark.parametrize('mcu', ['atmega328p', 'atmega2560'])
+def test_real_cross_mcu_asm_gate_fixture(tmp_path, mcu):
+    if not all(shutil.which(tool) for tool in ('avr-gcc', 'avr-objcopy', 'avr-objdump')):
+        pytest.skip('AVR toolchain runs this test in CI')
+    source = tmp_path / 'fixture.c'
+    source.write_text('#include <avr/io.h>\nint main(void) { DDRB |= _BV(PB0); '
+                      'for (;;) { PORTB ^= _BV(PB0); } }\n')
+    elf = tmp_path / 'fixture.elf'
+    original = tmp_path / 'fixture.hex'
+    subprocess.run(['avr-gcc', '-mmcu=' + mcu, '-Os', str(source), '-o', str(elf)], check=True)
+    subprocess.run(['avr-objcopy', '-O', 'ihex', '-R', '.eeprom', str(elf), str(original)], check=True)
+    result = verify(original, tmp_path / 'asm-gate', mcu=mcu)
+    assert result['status'] == 'exact_loaded_image', result.get('reason')
+    assert result['image_bit_exact'] is True
+    assert result['equivalence_proven'] is False
 
 
 def test_missing_and_malformed_evidence_do_not_create_a_pass(tmp_path):

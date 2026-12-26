@@ -130,6 +130,16 @@ jobs:
       - name: Show isolated G26 trial failure if present
         shell: bash
         run: |
+          if test -f evidence/asm-roundtrip/summary.json; then
+            echo "::notice title=Independent ASM before C++ I/O gate (NOT equivalence)::$(jq -c '{status,image_bit_exact,asm_vs_original_io,cpp_vs_original_io,original_sha256,asm_source_sha256,reassembled_hex_sha256,reason}' evidence/asm-roundtrip/summary.json | cut -c1-1700)"
+          else
+            echo '::warning title=ASM round trip NOT_VERIFIED::No summary in retained artifact'
+          fi
+          if test -f evidence/hypothesis-evidence/index.json; then
+            echo "::notice title=Multi-hypothesis evidence index (NOT hypothesis proofs)::$(jq -c '{revision,recorded: [.hypotheses | to_entries[] | select(.value.state == "recorded") | .key],not_verified: [.hypotheses | to_entries[] | select(.value.state != "recorded") | .key]}' evidence/hypothesis-evidence/index.json | cut -c1-3300)"
+          else
+            echo '::warning title=Multi-hypothesis evidence NOT_VERIFIED::No index in retained artifact'
+          fi
           if test -f evidence/uart-command-latency/summary.json; then
             echo "::notice title=Attested I6 and G5 UART boundaries (NOT parser costs)::$(jq -c 'with_entries(.value |= {original_sha256, candidate_sha256, full_uart_match, vcd_mismatch_count, candidate_minus_reference_s})' evidence/uart-command-latency/summary.json | cut -c1-3200)"
           elif test -f evidence/uart-command-latency.log; then
