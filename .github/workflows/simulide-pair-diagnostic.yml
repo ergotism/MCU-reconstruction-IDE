@@ -154,6 +154,11 @@ jobs:
           if test -f evidence/uart-command-pc/deep/cycle-delta-audit.json; then
             echo "::notice title=I6/G5 scheduled cycle/time differential accounting (NOT physical calibration)::$(jq -c '{status,common_offset_cycles,differences,reason}' evidence/uart-command-pc/deep/cycle-delta-audit.json | cut -c1-1900)"
           fi
+          if test -f evidence/mem-read-o2-trial/active-gpio/summary.json; then
+            echo "::notice title=Isolated mem_read O2 selected G26 GPIO (NOT full I/O)::$(jq -c '{baseline_sha256,variant_sha256,selected_gpio_within_tolerance,variant_minus_product_selected_edges_s,variant_minus_reference}' evidence/mem-read-o2-trial/active-gpio/summary.json | cut -c1-2500)"
+          elif test -f evidence/mem-read-o2-g26.log; then
+            echo "::error title=mem_read O2 active G26 NOT_VERIFIED::$(tail -n 12 evidence/mem-read-o2-g26.log | tr '\n' ' ' | cut -c1-2400)"
+          fi
           if test -f evidence/mem-read-o2-trial/summary.json; then
             echo "::notice title=I6/G5 isolated mem_read O2 trial (NOT all-I/O PASS)::$(jq -c '{baseline_sha256,variant_sha256,full_captured_uart_match,vcd_mismatch_count,commands}' evidence/mem-read-o2-trial/summary.json | cut -c1-2300)"
           elif test -f evidence/mem-read-o2-trial.log; then
@@ -1810,6 +1815,23 @@ jobs:
                 f'output-edge-time-within-tolerance={result["selected_output_edge_times_within_tolerance"]}; '
                 f'only one wired GPIO plus requested UART responses, no universal PASS')
           PY
+      - name: Cross-check isolated mem_read O2 on active post-ready G26 output
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! python - <<'PY' > "$RUNNER_TEMP/mem-read-o2-g26.log" 2>&1
+          import json, os
+          from pathlib import Path
+          from tools.probe_avr_mem_read_o2_trial import run_g26
+          print(json.dumps(run_g26(Path(os.environ['RUNNER_TEMP']))))
+          PY
+          then
+            echo "::error title=Isolated mem_read O2 active G26 NOT_VERIFIED::$(tail -n 15 "$RUNNER_TEMP/mem-read-o2-g26.log" | tr '\n' ' ' | cut -c1-2800)"
+            exit 1
+          fi
+          echo "::notice title=Isolated mem_read O2 selected G26 GPIO (NOT full I/O)::$(jq -c '{baseline_sha256,variant_sha256,selected_gpio_within_tolerance,variant_minus_product_selected_edges_s,variant_minus_reference}' "$RUNNER_TEMP/mem-read-o2-trial/active-gpio/summary.json" | cut -c1-2500)"
       - name: Gate user-terminal G26 inputs on reconstructed-HEX startup and compare UART timing
         env:
           QT_QPA_PLATFORM: offscreen
@@ -4666,6 +4688,7 @@ jobs:
             ${{ runner.temp }}/uart-command-pc-full-source.log
             ${{ runner.temp }}/uart-helper-entry-pcs.log
             ${{ runner.temp }}/mem-read-o2-trial.log
+            ${{ runner.temp }}/mem-read-o2-g26.log
             ${{ runner.temp }}/mem-read-o2-trial/**
             ${{ runner.temp }}/uart-command-pc/**
             ${{ runner.temp }}/mega-stack-trial.log

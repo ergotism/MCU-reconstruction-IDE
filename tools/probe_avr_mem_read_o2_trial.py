@@ -107,3 +107,78 @@ def run(root: Path) -> dict:
 
 if __name__ == '__main__':
     print(json.dumps(run(Path(os.environ['RUNNER_TEMP'])), ensure_ascii=False))
+
+
+def run_g26(root: Path) -> dict:
+    """Cross-check the same distinct HEX on the active workload GPIO scenario."""
+    from tools.assess_terminal_gpio_contract import write_assessment
+    from tools.segment_terminal_gpio_latency import write_segmentation
+
+    out = root / 'mem-read-o2-trial' / 'active-gpio'
+    out.mkdir(parents=True, exist_ok=True)
+    trial = json.loads((root / 'mem-read-o2-trial/experiment.json').read_text())
+    if trial['status'] != 'built_unverified' or not (root / 'mem-read-o2-trial/summary.json').is_file():
+        raise ValueError('Verified I6/G5 O2 HEX must precede active GPIO cross-check')
+    variant = Path(trial['variant_hex'])
+    product = json.loads((root / 'terminal-gpio-contract/assessment.json').read_text())
+    plan = json.loads((root / 'terminal-gpio-contract/scenario.json').read_text())
+    plan.pop('watch_flash_byte_addresses', None)  # observed reference-only PC positions
+    if [x['text'] for x in plan['serial']['inputs']] != ['G26 S0 P0\n', 'G26 S1 P0\n']:
+        raise ValueError('Selected active terminal workload changed')
+    scenario = out / 'scenario.json'
+    scenario.write_text(json.dumps(plan, indent=2) + '\n')
+    runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+    circuit = root / 'pair-setup/circuit.sim1'
+    original = root / 'reference/convey15.hex'
+    manifest = compare(runner, circuit, 'mega2560-63', 'atmega2560', original,
+                       variant, scenario, out / 'pair', timeout_s=120)
+    if manifest['status'] == 'not_verified':
+        raise ValueError('O2 active GPIO pair NOT_VERIFIED: ' + str(manifest.get('error')))
+    measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                             candidate=variant, scenario=scenario,
+                             manifest=out / 'pair/comparison.json')
+    report = json.loads(Path(manifest['report_path']).read_text())
+    marker = b'convey15 v2.4.0'
+    raw = bytes.fromhex(report['serial_reconstructed_hex'])
+    ready = raw.find(marker)
+    start_ps = round(plan['serial']['inputs'][0]['time_s'] * 1e12)
+    if (ready < 0 or report['serial_reconstructed_time_ps'][ready + len(marker) - 1] >= start_ps or
+            measured['sides']['reconstructed']['rxen0_time_ps'] >= start_ps or
+            measured['candidate_sha256'] != trial['variant_sha256'] or
+            measured['original_sha256'] != product['original_sha256'] or
+            product['candidate_sha256'] != trial['baseline_sha256'] or
+            not report['serial_matched'] or
+            any(report[f'physical_sp_{side}']['outside_sram_count']
+                for side in ('original', 'reconstructed'))):
+        raise ValueError('O2 active GPIO HEX/startup/UART/SP attestation failed')
+    expected = b''.join(x['text'].encode('ascii') for x in plan['serial']['inputs'])
+    for index, side in enumerate(('original', 'reconstructed')):
+        trace = validate_uart_rx_trace(report['runs'][index]['response'], plan['duration_s'])
+        if trace != report[f'uart_rx_{side}'] or trace['truncated'] or trace['overrun_count'] or \
+                bytes(x['byte'] for x in trace['events'] if x['module'].endswith('USART0Rx')
+                      and x['event'] == 'read') != expected:
+            raise ValueError(f'{side}: active GPIO command RX read not attested')
+    transitions = [
+        {'input_index': 0, 'before': 0, 'after': 1, 'uart_response': 'G26: axis 0 driver=OFF'},
+        {'input_index': 1, 'before': 1, 'after': 0, 'uart_response': 'G26: axis 0 driver=ON'},
+    ]
+    finding = write_assessment(measured, report, out / 'assessment.json',
+                               signal='mega2560-63-PORTD7', transitions=transitions,
+                               max_latency_s=.08)
+    boundaries = write_segmentation(measured, report, finding, out / 'rx-gpio-boundaries.json')
+    if (finding['status'] != 'diagnostic_only' or boundaries['status'] != 'diagnostic_only' or
+            not all(finding['sides'][s]['observed'] for s in ('original', 'reconstructed'))):
+        raise ValueError('O2 selected G26 GPIO/UART contract NOT_VERIFIED: '
+                         + str(finding.get('reason', boundaries.get('reason'))))
+    edges = [row['first_edge_s'] for row in finding['sides']['reconstructed']['transitions']]
+    old = [row['first_edge_s'] for row in product['sides']['reconstructed']['transitions']]
+    summary = {'status': 'diagnostic_only', 'equivalence_proven': False,
+               'baseline_sha256': trial['baseline_sha256'], 'variant_sha256': trial['variant_sha256'],
+               'full_captured_uart_match': True,
+               'selected_gpio_within_tolerance': finding['selected_output_edge_times_within_tolerance'],
+               'variant_minus_product_selected_edges_s': [a - b for a, b in zip(edges, old)],
+               'variant_minus_reference': boundaries['candidate_minus_original'],
+               'scope': 'Only selected active G26 output, two post-ready terminal inputs, identical '
+                        'captured UART and checked SRAM SP; not full I/O or firmware equivalence.'}
+    (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+    return summary

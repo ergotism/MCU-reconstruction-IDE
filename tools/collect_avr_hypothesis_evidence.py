@@ -44,7 +44,8 @@ HYPOTHESES = {
                              'uart-command-pc/full/summary.json',
                              'uart-command-pc/full/source-summary.json',
                              'uart-command-pc/full/helper-entry-pcs.json',
-                             'mem-read-o2-trial/summary.json'),
+                             'mem-read-o2-trial/summary.json',
+                             'mem-read-o2-trial/active-gpio/summary.json'),
 }
 
 
