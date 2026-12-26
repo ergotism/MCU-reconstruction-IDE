@@ -32,6 +32,8 @@ on:
       - 'tests/test_segment_uart_tx_path.py'
       - 'tools/measure_uart_rx_irq_window.py'
       - 'tests/test_measure_uart_rx_irq_window.py'
+      - 'tools/probe_avr_dead_sreg_capture.py'
+      - 'tests/test_probe_avr_dead_sreg_capture.py'
       - 'tests/test_simulide_pc_time_windows.py'
       - 'integrations/simulide_sr2/convey15_flash_watch.json'
       - 'tools/compare_indirect_startup.py'
@@ -166,6 +168,9 @@ jobs:
           elif test -f evidence/info-speed-terminal-draft.log; then
             echo "::error title=Post-marker I6/G5 terminal NOT_VERIFIED::$(tail -n 12 evidence/info-speed-terminal-draft.log | tr '\n' ' ' | cut -c1-2600)"
           fi
+          if test -f evidence/dead-sreg-trial/summary.json; then
+            echo "::notice title=Isolated dead-SREG capture trial (NOT product PASS)::$(jq -c . evidence/dead-sreg-trial/summary.json | cut -c1-2400)"
+          fi
           if test -f evidence/candidate-repeatability/summary.json; then
             echo "::notice title=Same reconstructed HEX exact timing control (selected scenario)::$(jq -c . evidence/candidate-repeatability/summary.json | cut -c1-1900)"
           fi
@@ -239,7 +244,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_profile_avr_reconstruction.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_profile_pc_latency_windows.py tests/test_subdivide_pc_latency_windows.py tests/test_attribute_pc_latency_windows.py tests/test_probe_avr_stack_inline.py tests/test_probe_gpio_quiet.py tests/test_measure_uart_response_window.py tests/test_segment_uart_tx_path.py tests/test_measure_uart_rx_irq_window.py tests/test_verify_generated_build.py tests/test_cpp_build_freshness_contract.py tests/test_simulide_pc_time_windows.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_audit_avr_register_sharing.py tests/test_audit_avr_flag_liveness.py tests/test_ir_io_access_audit.py tests/test_ir_standalone_contract.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
+          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_profile_avr_reconstruction.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_profile_pc_latency_windows.py tests/test_subdivide_pc_latency_windows.py tests/test_attribute_pc_latency_windows.py tests/test_probe_avr_stack_inline.py tests/test_probe_gpio_quiet.py tests/test_measure_uart_response_window.py tests/test_segment_uart_tx_path.py tests/test_measure_uart_rx_irq_window.py tests/test_probe_avr_dead_sreg_capture.py tests/test_verify_generated_build.py tests/test_cpp_build_freshness_contract.py tests/test_simulide_pc_time_windows.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_audit_avr_register_sharing.py tests/test_audit_avr_flag_liveness.py tests/test_ir_io_access_audit.py tests/test_ir_standalone_contract.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
             tail -n 110 "$RUNNER_TEMP/host-tests.log"
             echo "::error title=Host tests failed::$(tail -n 45 "$RUNNER_TEMP/host-tests.log" | tr '\n' ' ' | cut -c1-3800)"
             exit 1
@@ -1746,6 +1751,87 @@ jobs:
           print('I6/G5 terminal draft on reconstructed HEX, NOT equivalence:', summary)
           PY
           cat "$RUNNER_TEMP/info-speed-terminal-draft.log"
+      - name: Trial dead SREG capture on selected no-live ALU sites without changing product
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' > "$RUNNER_TEMP/dead-sreg-trial.log" 2>&1
+          import hashlib, json, os
+          from pathlib import Path
+          from tools.compare_simulide_pair import compare
+          from tools.measure_uart_response_window import response_window
+          from tools.probe_avr_dead_sreg_capture import omit_dead_sreg_capture
+          from tools.probe_avr_memory_fastpath import build as build_variant
+          from tools.summarize_simulide_baseline import summarize_run
+          root = Path(os.environ['RUNNER_TEMP'])
+          out = root / 'dead-sreg-trial'
+          product = root / 'current-candidate/candidate.hex'
+          candidate = build_variant(root / 'current-candidate/generated.cpp', product,
+                                    root / 'io-readable-candidate/io_candidate.hex', out,
+                                    transform=omit_dead_sreg_capture,
+                                    change='Binary ALU only: omit SREG read at exact 0x00 live mask sites; separate HEX',
+                                    retain_source=True)
+          summary = {'status': 'not_verified', 'equivalence_proven': False,
+                     'product_sha256': hashlib.sha256(product.read_bytes()).hexdigest(),
+                     'trial': candidate,
+                     'scope': 'Separate build and selected I6/G5 scenario; not full behavior or compiler-cycle proof'}
+          if candidate['status'] == 'built_unverified':
+              runner = root / 'simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide'
+              circuit = root / 'pair-setup/circuit.sim1'
+              original = root / 'reference/convey15.hex'
+              variant = Path(candidate['variant_hex'])
+              plan = json.loads((root / 'info-speed-terminal-draft/scenario.json').read_text())
+              (out / 'scenario.json').write_text(json.dumps(plan, indent=2) + '\n')
+              manifest = compare(runner, circuit, 'mega2560-63', 'atmega2560', original,
+                                 variant, out / 'scenario.json', out / 'pair', timeout_s=120)
+              if manifest['status'] != 'not_verified':
+                  measured = summarize_run(runner=runner, circuit=circuit, original=original,
+                                           candidate=variant, scenario=out / 'scenario.json',
+                                           manifest=out / 'pair/comparison.json')
+                  report = json.loads(Path(manifest['report_path']).read_text())
+                  first = round(plan['serial']['inputs'][0]['time_s'] * 1e12)
+                  second = round(plan['serial']['inputs'][1]['time_s'] * 1e12)
+                  marker = b'convey15 v2.4.0'
+                  raw = bytes.fromhex(report['serial_reconstructed_hex'])
+                  times = report['serial_reconstructed_time_ps']
+                  start = raw.find(marker)
+                  if (report['serial_matched'] is True and
+                          measured['sides']['original']['input_at_decoder'] is True and
+                          measured['sides']['reconstructed']['input_at_decoder'] is True and
+                          all(measured['sides'][side]['rxen0_time_ps'] < first
+                              for side in ('original', 'reconstructed')) and
+                          start >= 0 and times[start + len(marker) - 1] < first):
+                      selections = []
+                      for frag, begin, end in ((marker, first, second),
+                                               (b'G5: speed=1000', second,
+                                                round(plan['duration_s'] * 1e12))):
+                          selections.append({side: response_window(
+                              bytes.fromhex(report[f'serial_{side}_hex']),
+                              report[f'serial_{side}_time_ps'], frag, begin, end)
+                              for side in ('original', 'reconstructed')})
+                      baseline = json.loads((root / 'info-speed-terminal-draft/summary.json').read_text())
+                      summary.update(status='diagnostic_only',
+                                     variant_sha256=candidate['variant_sha256'],
+                                     full_uart_text_match=True,
+                                     full_uart_timing=report['serial_timing'],
+                                     vcd_mismatch_count=measured['vcd_mismatch_count'],
+                                     first_response_shift_ps=[r['reconstructed']['start_ps'] -
+                                                              r['original']['start_ps'] for r in selections],
+                                     product_first_response_shift_ps=[r['candidate_minus_reference_start_ps']
+                                                                      for r in baseline['command_response_windows']])
+                  else:
+                      summary['reason'] = 'Variant lacked post-ready complete RX or matching UART text'
+              else:
+                  summary['reason'] = 'Variant pair NOT_VERIFIED: ' + str(manifest.get('error'))[:300]
+          else:
+              summary['reason'] = candidate.get('reason', 'No independently compiled candidate')
+          (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print('::notice title=Bounded dead-SREG-read trial (NOT product optimization)::'
+                + json.dumps(summary, separators=(',', ':'))[:2500])
+          PY
+          cat "$RUNNER_TEMP/dead-sreg-trial.log"
       - name: Repeat identical reconstructed HEX under the selected I6 and G5 scenario
         env:
           QT_QPA_PLATFORM: offscreen
@@ -4303,6 +4389,8 @@ jobs:
             ${{ runner.temp }}/info-speed-terminal-draft/**
             ${{ runner.temp }}/candidate-repeatability.log
             ${{ runner.temp }}/candidate-repeatability/**
+            ${{ runner.temp }}/dead-sreg-trial.log
+            ${{ runner.temp }}/dead-sreg-trial/**
             ${{ runner.temp }}/paced-info-speed.log
             ${{ runner.temp }}/paced-info-speed/**
             ${{ runner.temp }}/g5-alone-terminal.log
