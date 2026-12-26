@@ -105,7 +105,8 @@ def validate_pc_time_windows(reply: dict, requested: list[dict], flash_words: in
     """Attest complete counters and bounded sparse PCs, not execution causality."""
     value = reply.get('bounded_pc_time_windows')
     if (not isinstance(value, dict) or value.get('requested') != requested or
-            type(top_limit) is not int or top_limit not in (128, 512, 2048) or
+            type(top_limit) is not int or top_limit not in (128, 512, 2048, 16384) or
+            (top_limit == 16384 and len(requested) > 4) or
             type(value.get('top_limit', 128)) is not int or
             value.get('top_limit', 128) != top_limit or
             not isinstance(value.get('windows'), list) or len(value['windows']) != len(requested) or
@@ -691,8 +692,10 @@ def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
             checked.append({'start_s': float(start), 'end_s': float(end)})
         plan['pc_time_windows'] = checked
     if 'pc_time_top_limit' in scenario:
-        if 'pc_time_windows' not in plan or type(scenario['pc_time_top_limit']) is not int or scenario['pc_time_top_limit'] not in (512, 2048):
-            raise SimulIDEError('pc_time_top_limit: только явный top-512/2048 при запрошенных PC-окнах.')
+        if ('pc_time_windows' not in plan or type(scenario['pc_time_top_limit']) is not int or
+                scenario['pc_time_top_limit'] not in (512, 2048, 16384) or
+                scenario['pc_time_top_limit'] == 16384 and len(plan['pc_time_windows']) > 4):
+            raise SimulIDEError('pc_time_top_limit: только явный top-512/2048 или top-16384 для 1..4 PC-окон.')
         plan['pc_time_top_limit'] = scenario['pc_time_top_limit']
     if "watch_flash_byte_addresses" in scenario:
         addresses = scenario["watch_flash_byte_addresses"]

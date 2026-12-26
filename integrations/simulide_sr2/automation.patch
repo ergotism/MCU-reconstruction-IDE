@@ -277,10 +277,10 @@ index d7b8571..ee35201 100644
  
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..f93f106
+index 0000000..82d468d
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,830 @@
+@@ -0,0 +1,834 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -448,6 +448,7 @@ index 0000000..f93f106
 +            {"physical_sp_samples", true}, {"flash_identity", true},
 +            {"selected_flash_pc_watch", true}, {"bounded_pc_time_windows", true},
 +            {"bounded_pc_time_windows_512", true}, {"bounded_pc_time_windows_2048", true},
++            {"bounded_pc_time_windows_16384", true},
 +            {"mcus", QJsonArray{"atmega328p", "atmega2560"}}};
 +        std::printf("%s\n", QJsonDocument(caps).toJson(QJsonDocument::Compact).constData());
 +        return 0;
@@ -603,7 +604,10 @@ index 0000000..f93f106
 +    const QJsonArray timeWindowRequest = windowValue.toArray();
 +    const QJsonValue topLimitValue = scenario.value("pc_time_top_limit");
 +    if (!topLimitValue.isUndefined() && (timeWindowRequest.isEmpty() || !topLimitValue.isDouble()
-+        || (topLimitValue.toDouble() != 512 && topLimitValue.toDouble() != 2048))) return fail("Invalid PC window top limit");
++        || (topLimitValue.toDouble() != 512 && topLimitValue.toDouble() != 2048
++            && topLimitValue.toDouble() != 16384))) return fail("Invalid PC window top limit");
++    if (!topLimitValue.isUndefined() && topLimitValue.toDouble() == 16384
++        && timeWindowRequest.size() > 4) return fail("Deep PC window count exceeded");
 +    const int pcTimeTopLimit = topLimitValue.isUndefined() ? 128 : int(topLimitValue.toDouble());
 +    QVector<QPair<quint64,quint64>> timeWindowBounds;
 +    for (const auto &item : timeWindowRequest) {

@@ -40,7 +40,8 @@ HYPOTHESES = {
                                   'g26-invalid/summary.json'),
     'pc_coverage_not_cost': ('terminal-gpio-contract/pc-slices/summary.json',
                              'uart-command-pc/deep/summary.json',
-                             'uart-command-pc/deep/cycle-delta-audit.json'),
+                             'uart-command-pc/deep/cycle-delta-audit.json',
+                             'uart-command-pc/full/summary.json'),
 }
 
 

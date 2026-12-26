@@ -94,6 +94,21 @@ def test_explicit_top2048_is_attested_and_cannot_be_confused_with_top512():
             validate_pc_time_windows(changed, req, 4096, top_limit=2048)
 
 
+def test_explicit_top16384_can_prove_complete_small_window_but_limits_window_count():
+    req = [{'start_s': .1, 'end_s': .2}]
+    row = {'index': 0, 'total_steps': 3, 'total_scheduled_cycles': 5,
+           'other_steps': 0, 'other_scheduled_cycles': 0, 'distinct_pcs': 2,
+           'top_pcs': [{'pc_word': 10, 'steps': 2}, {'pc_word': 11, 'steps': 1}],
+           'top_pc_scheduled_cycles': [3, 2]}
+    reply = {'bounded_pc_time_windows': {'requested': req, 'top_limit': 16384,
+                                        'windows': [row]}}
+    assert validate_pc_scheduled_cycles(reply, req, 1024, top_limit=16384)['windows'][0]['other_steps'] == 0
+    with pytest.raises(SimulIDEError):
+        validate_pc_scheduled_cycles(reply, req, 1024, top_limit=2048)
+    with pytest.raises(SimulIDEError):
+        validate_pc_time_windows(reply, req * 5, 1024, top_limit=16384)
+
+
 def test_scenario_windows_are_optional_and_fail_closed():
     base = {'duration_s': .4, 'channels': {'pin': 'pin'}, 'inputs': []}
     inventory = {'mcus': [{'CircId': 'mcu'}], 'nets': []}
@@ -105,7 +120,12 @@ def test_scenario_windows_are_optional_and_fail_closed():
     assert extended['pc_time_top_limit'] == 512
     assert validate_scenario({**base, 'pc_time_windows': [{'start_s': .1, 'end_s': .2}],
                               'pc_time_top_limit': 2048}, inventory, 'mcu')['pc_time_top_limit'] == 2048
-    for top in (128, 0, True, '512', 513):
+    assert validate_scenario({**base, 'pc_time_windows': [{'start_s': .1, 'end_s': .2}],
+                              'pc_time_top_limit': 16384}, inventory, 'mcu')['pc_time_top_limit'] == 16384
+    with pytest.raises(SimulIDEError, match='pc_time_top_limit'):
+        validate_scenario({**base, 'pc_time_windows': [{'start_s': .1, 'end_s': .2}] * 5,
+                           'pc_time_top_limit': 16384}, inventory, 'mcu')
+    for top in (128, 0, True, '512', 513, 16385):
         with pytest.raises(SimulIDEError, match='pc_time_top_limit'):
             validate_scenario({**base, 'pc_time_windows': [{'start_s': .1, 'end_s': .2}],
                                'pc_time_top_limit': top}, inventory, 'mcu')
