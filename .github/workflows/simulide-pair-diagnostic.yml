@@ -170,6 +170,7 @@ jobs:
           fi
           if test -f evidence/dead-sreg-trial/summary.json; then
             echo "::notice title=Isolated dead-SREG capture trial (NOT product PASS)::$(jq -c . evidence/dead-sreg-trial/summary.json | cut -c1-2400)"
+            echo "::notice title=Dead-SREG trial active G26 GPIO (NOT full I/O)::$(jq -c '.g26_active_output // {status:"not_verified"}' evidence/dead-sreg-trial/summary.json | cut -c1-1400)"
           fi
           if test -f evidence/candidate-repeatability/summary.json; then
             echo "::notice title=Same reconstructed HEX exact timing control (selected scenario)::$(jq -c . evidence/candidate-repeatability/summary.json | cut -c1-1900)"
@@ -1761,6 +1762,7 @@ jobs:
           import hashlib, json, os
           from pathlib import Path
           from core.emulator.simulide_automation import SimulIDEAutomation
+          from tools.assess_terminal_gpio_contract import write_assessment
           from tools.compare_simulide_pair import compare
           from tools.measure_uart_response_window import response_window
           from tools.probe_avr_dead_sreg_capture import omit_dead_sreg_capture
@@ -1837,6 +1839,55 @@ jobs:
                       if not exact_tx:
                           summary['status'] = 'not_verified'
                           summary['reason'] = 'Same variant HEX exact TX repeatability failed'
+                      else:
+                          g26 = json.loads((root / 'g26-terminal-draft/scenario.json').read_text())
+                          (out / 'g26-scenario.json').write_text(json.dumps(g26, indent=2) + '\n')
+                          gp = compare(runner, circuit, 'mega2560-63', 'atmega2560', original,
+                                       variant, out / 'g26-scenario.json', out / 'g26-pair', timeout_s=120)
+                          if gp['status'] != 'not_verified':
+                              gm = summarize_run(runner=runner, circuit=circuit,
+                                                 original=original, candidate=variant,
+                                                 scenario=out / 'g26-scenario.json',
+                                                 manifest=out / 'g26-pair/comparison.json')
+                              gr = json.loads(Path(gp['report_path']).read_text())
+                              gpio = write_assessment(gm, gr, out / 'g26-assessment.json',
+                                  signal='mega2560-63-PORTD7', transitions=[
+                                      {'input_index': 0, 'before': 0, 'after': 1,
+                                       'uart_response': 'G26: axis 0 driver=OFF'},
+                                      {'input_index': 1, 'before': 1, 'after': 0,
+                                       'uart_response': 'G26: axis 0 driver=ON'}],
+                                  max_latency_s=.08)
+                              gfirst = round(g26['serial']['inputs'][0]['time_s'] * 1e12)
+                              gt = gr['serial_reconstructed_time_ps']
+                              gb = bytes.fromhex(gr['serial_reconstructed_hex'])
+                              gstart = gb.find(marker)
+                              ready = (gstart >= 0 and gt[gstart + len(marker) - 1] < gfirst and
+                                       all(gm['sides'][side]['rxen0_time_ps'] < gfirst and
+                                           gm['sides'][side]['input_at_decoder'] is True
+                                           for side in ('original', 'reconstructed')))
+                              if (ready and gr['serial_matched'] is True and
+                                      gpio['status'] == 'diagnostic_only' and
+                                      all(gpio['sides'][side]['observed']
+                                          for side in ('original', 'reconstructed'))):
+                                  product_gpio = json.loads((root / 'g26-terminal-draft/assessment.json').read_text())
+                                  variant_edges = [x['first_edge_s'] for x in
+                                                   gpio['sides']['reconstructed']['transitions']]
+                                  product_edges = [x['first_edge_s'] for x in
+                                                   product_gpio['sides']['reconstructed']['transitions']]
+                                  summary['g26_active_output'] = {
+                                      'status': 'diagnostic_only',
+                                      'full_uart_timing': gr['serial_timing'],
+                                      'vcd_mismatch_count': gm['vcd_mismatch_count'],
+                                      'selected_gpio_edge_times_within_tolerance':
+                                          gpio['selected_output_edge_times_within_tolerance'],
+                                      'variant_minus_product_edge_s': [a-b for a,b in
+                                                                       zip(variant_edges, product_edges)]}
+                              else:
+                                  summary['g26_active_output'] = {'status': 'not_verified',
+                                                                  'reason': 'Post-ready UART/GPIO not fully observed'}
+                          else:
+                              summary['g26_active_output'] = {'status': 'not_verified',
+                                                              'reason': str(gp.get('error'))[:300]}
                   else:
                       summary['reason'] = 'Variant lacked post-ready complete RX or matching UART text'
               else:
@@ -1846,6 +1897,9 @@ jobs:
           (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
           print('::notice title=Bounded dead-SREG-read trial (NOT product optimization)::'
                 + json.dumps(summary, separators=(',', ':'))[:2500])
+          if 'g26_active_output' in summary:
+              print('::notice title=Dead-SREG variant active G26 GPIO (NOT full I/O)::'
+                    + json.dumps(summary['g26_active_output'], separators=(',', ':'))[:1300])
           PY
           cat "$RUNNER_TEMP/dead-sreg-trial.log"
       - name: Repeat identical reconstructed HEX under the selected I6 and G5 scenario
