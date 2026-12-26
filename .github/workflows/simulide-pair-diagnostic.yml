@@ -289,7 +289,11 @@ jobs:
             --output "$RUNNER_TEMP/asm-roundtrip" --mcu atmega2560 \
             > "$RUNNER_TEMP/asm-roundtrip.log" 2>&1 || true
           if test -f "$RUNNER_TEMP/asm-roundtrip/summary.json"; then
-            echo "::notice title=ASM round trip before C++ I/O (NOT C++ equivalence)::$(jq -c '{status,roundtrip_stage,image_bit_exact,bit_match_percent,original_sha256,asm_source_sha256,reassembled_hex_sha256,reason}' "$RUNNER_TEMP/asm-roundtrip/summary.json" | cut -c1-1700)"
+            if test "$(jq -r .status "$RUNNER_TEMP/asm-roundtrip/summary.json")" = not_verified; then
+              echo "::warning title=ASM round trip NOT_VERIFIED::$(jq -c '{roundtrip_stage,reason}' "$RUNNER_TEMP/asm-roundtrip/summary.json" | cut -c1-1500)"
+            else
+              echo "::notice title=ASM round trip before C++ I/O (NOT C++ equivalence)::$(jq -c '{status,roundtrip_stage,image_bit_exact,bit_match_percent,original_sha256,asm_source_sha256,reassembled_hex_sha256,reason}' "$RUNNER_TEMP/asm-roundtrip/summary.json" | cut -c1-1700)"
+            fi
           else
             echo "::warning title=ASM round trip NOT_VERIFIED::$(tail -n 5 "$RUNNER_TEMP/asm-roundtrip.log" | tr '\n' ' ' | cut -c1-1500)"
           fi
