@@ -5,16 +5,43 @@ physical timing, path or full firmware equivalence.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
 
-from core.emulator.simulide_automation import validate_uart_rx_trace
+from core.emulator.simulide_automation import SimulIDEAutomation, validate_uart_rx_trace
 from tools.compare_simulide_pair import compare
 from tools.measure_uart_response_window import response_window
 from tools.probe_avr_mem_read_o2 import optimize_mem_read_source
 from tools.probe_avr_memory_fastpath import build
 from tools.summarize_simulide_baseline import summarize_run
+
+
+def same_hex_control(*, runner: Path, circuit: Path, firmware: Path,
+                     scenario: dict, earlier: dict, expected_sha256: str,
+                     output: Path) -> dict:
+    """Repeat one independently compiled image, also against prior pair evidence."""
+    if hashlib.sha256(firmware.read_bytes()).hexdigest() != expected_sha256:
+        raise ValueError('Repeated HEX digest changed')
+    repeated = SimulIDEAutomation(runner, timeout_s=120).verify(
+        circuit, 'mega2560-63', 'atmega2560', firmware, firmware, scenario, output)['report']
+    if (repeated['runner_binary_sha256'] != earlier['runner_binary_sha256'] or
+            repeated['circuit_source_sha256'] != earlier['circuit_source_sha256'] or
+            not repeated['matched_observations'] or not repeated['serial_matched'] or
+            repeated['serial_timing']['matched'] is not True or
+            repeated['serial_timing']['max_delta_ps'] != 0 or
+            any(row['request']['firmware_sha256'] != expected_sha256 for row in repeated['runs'])):
+        raise ValueError('Variant same-HEX runner/circuit/UART/VCD repeatability NOT_VERIFIED')
+    for side in ('original', 'reconstructed'):
+        if (repeated[f'serial_{side}_hex'] != earlier['serial_reconstructed_hex'] or
+                repeated[f'serial_{side}_time_ps'] != earlier['serial_reconstructed_time_ps'] or
+                repeated[side]['signals'] != earlier['reconstructed']['signals']):
+            raise ValueError('Repeated variant differs from earlier independent pair in I/O/timing')
+    return {'status': 'diagnostic_only', 'same_hex_exact_repeat': True,
+            'firmware_sha256': expected_sha256,
+            'scope': 'Same variant HEX and selected circuit/scenario, exact captured UART timestamps '
+                     'and VCD signal structures across fresh runner processes; not cross-HEX equivalence.'}
 
 
 def run(root: Path) -> dict:
@@ -42,6 +69,9 @@ def run(root: Path) -> dict:
                              candidate=variant, scenario=scenario,
                              manifest=out / 'pair/comparison.json')
     report = json.loads(Path(manifest['report_path']).read_text())
+    repeat = same_hex_control(runner=runner, circuit=circuit, firmware=variant,
+                              scenario=plan, earlier=report,
+                              expected_sha256=trial['variant_sha256'], output=out / 'same-hex')
     prior = json.loads((root / 'uart-command-latency/summary.json').read_text())['product']
     if (measured['original_sha256'] != prior['original_sha256'] or
             measured['candidate_sha256'] != trial['variant_sha256'] or
@@ -86,6 +116,7 @@ def run(root: Path) -> dict:
     summary = {'status': 'diagnostic_only', 'equivalence_proven': False,
                'baseline_sha256': trial['baseline_sha256'], 'variant_sha256': trial['variant_sha256'],
                'full_captured_uart_match': True, 'vcd_mismatch_count': report['mismatch_count'],
+               'same_hex_control': repeat,
                'commands': {label: {
                    'variant_minus_product_tx_start_s':
                        (rows['reconstructed'][label]['start_ps'] -
@@ -138,6 +169,9 @@ def run_g26(root: Path) -> dict:
                              candidate=variant, scenario=scenario,
                              manifest=out / 'pair/comparison.json')
     report = json.loads(Path(manifest['report_path']).read_text())
+    repeat = same_hex_control(runner=runner, circuit=circuit, firmware=variant,
+                              scenario=plan, earlier=report,
+                              expected_sha256=trial['variant_sha256'], output=out / 'same-hex')
     marker = b'convey15 v2.4.0'
     raw = bytes.fromhex(report['serial_reconstructed_hex'])
     ready = raw.find(marker)
@@ -174,7 +208,7 @@ def run_g26(root: Path) -> dict:
     old = [row['first_edge_s'] for row in product['sides']['reconstructed']['transitions']]
     summary = {'status': 'diagnostic_only', 'equivalence_proven': False,
                'baseline_sha256': trial['baseline_sha256'], 'variant_sha256': trial['variant_sha256'],
-               'full_captured_uart_match': True,
+               'full_captured_uart_match': True, 'same_hex_control': repeat,
                'selected_gpio_within_tolerance': finding['selected_output_edge_times_within_tolerance'],
                'variant_minus_product_selected_edges_s': [a - b for a, b in zip(edges, old)],
                'variant_minus_reference': boundaries['candidate_minus_original'],

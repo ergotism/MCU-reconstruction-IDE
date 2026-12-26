@@ -155,12 +155,12 @@ jobs:
             echo "::notice title=I6/G5 scheduled cycle/time differential accounting (NOT physical calibration)::$(jq -c '{status,common_offset_cycles,differences,reason}' evidence/uart-command-pc/deep/cycle-delta-audit.json | cut -c1-1900)"
           fi
           if test -f evidence/mem-read-o2-trial/active-gpio/summary.json; then
-            echo "::notice title=Isolated mem_read O2 selected G26 GPIO (NOT full I/O)::$(jq -c '{baseline_sha256,variant_sha256,selected_gpio_within_tolerance,variant_minus_product_selected_edges_s,variant_minus_reference}' evidence/mem-read-o2-trial/active-gpio/summary.json | cut -c1-2500)"
+            echo "::notice title=Isolated mem_read O2 selected G26 GPIO (NOT full I/O)::$(jq -c '{baseline_sha256,variant_sha256,same_hex_control,selected_gpio_within_tolerance,variant_minus_product_selected_edges_s,variant_minus_reference}' evidence/mem-read-o2-trial/active-gpio/summary.json | cut -c1-2500)"
           elif test -f evidence/mem-read-o2-g26.log; then
             echo "::error title=mem_read O2 active G26 NOT_VERIFIED::$(tail -n 12 evidence/mem-read-o2-g26.log | tr '\n' ' ' | cut -c1-2400)"
           fi
           if test -f evidence/mem-read-o2-trial/summary.json; then
-            echo "::notice title=I6/G5 isolated mem_read O2 trial (NOT all-I/O PASS)::$(jq -c '{baseline_sha256,variant_sha256,full_captured_uart_match,vcd_mismatch_count,commands}' evidence/mem-read-o2-trial/summary.json | cut -c1-2300)"
+            echo "::notice title=I6/G5 isolated mem_read O2 trial (NOT all-I/O PASS)::$(jq -c '{baseline_sha256,variant_sha256,full_captured_uart_match,vcd_mismatch_count,same_hex_control,commands}' evidence/mem-read-o2-trial/summary.json | cut -c1-2300)"
           elif test -f evidence/mem-read-o2-trial.log; then
             echo "::error title=I6/G5 mem_read O2 NOT_VERIFIED::$(tail -n 12 evidence/mem-read-o2-trial.log | tr '\n' ' ' | cut -c1-2400)"
           fi
@@ -1713,7 +1713,7 @@ jobs:
             echo "::error title=Isolated mem_read O2 trial NOT_VERIFIED::$(tail -n 15 "$RUNNER_TEMP/mem-read-o2-trial.log" | tr '\n' ' ' | cut -c1-2600)"
             exit 1
           fi
-          echo "::notice title=I6/G5 isolated mem_read O2 (NOT all-I/O PASS)::$(jq -c '{baseline_sha256,variant_sha256,full_captured_uart_match,vcd_mismatch_count,commands}' "$RUNNER_TEMP/mem-read-o2-trial/summary.json" | cut -c1-2300)"
+          echo "::notice title=I6/G5 isolated mem_read O2 (NOT all-I/O PASS)::$(jq -c '{baseline_sha256,variant_sha256,full_captured_uart_match,vcd_mismatch_count,same_hex_control,commands}' "$RUNNER_TEMP/mem-read-o2-trial/summary.json" | cut -c1-2300)"
       - name: Probe terminal command and selected connected GPIO output
         env:
           QT_QPA_PLATFORM: offscreen
@@ -1831,7 +1831,7 @@ jobs:
             echo "::error title=Isolated mem_read O2 active G26 NOT_VERIFIED::$(tail -n 15 "$RUNNER_TEMP/mem-read-o2-g26.log" | tr '\n' ' ' | cut -c1-2800)"
             exit 1
           fi
-          echo "::notice title=Isolated mem_read O2 selected G26 GPIO (NOT full I/O)::$(jq -c '{baseline_sha256,variant_sha256,selected_gpio_within_tolerance,variant_minus_product_selected_edges_s,variant_minus_reference}' "$RUNNER_TEMP/mem-read-o2-trial/active-gpio/summary.json" | cut -c1-2500)"
+          echo "::notice title=Isolated mem_read O2 selected G26 GPIO (NOT full I/O)::$(jq -c '{baseline_sha256,variant_sha256,same_hex_control,selected_gpio_within_tolerance,variant_minus_product_selected_edges_s,variant_minus_reference}' "$RUNNER_TEMP/mem-read-o2-trial/active-gpio/summary.json" | cut -c1-2500)"
       - name: Gate user-terminal G26 inputs on reconstructed-HEX startup and compare UART timing
         env:
           QT_QPA_PLATFORM: offscreen
