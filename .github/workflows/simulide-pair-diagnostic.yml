@@ -154,6 +154,11 @@ jobs:
           if test -f evidence/uart-command-pc/deep/cycle-delta-audit.json; then
             echo "::notice title=I6/G5 scheduled cycle/time differential accounting (NOT physical calibration)::$(jq -c '{status,common_offset_cycles,differences,reason}' evidence/uart-command-pc/deep/cycle-delta-audit.json | cut -c1-1900)"
           fi
+          if test -f evidence/mem-read-o2-trial/summary.json; then
+            echo "::notice title=I6/G5 isolated mem_read O2 trial (NOT all-I/O PASS)::$(jq -c '{baseline_sha256,variant_sha256,full_captured_uart_match,vcd_mismatch_count,commands}' evidence/mem-read-o2-trial/summary.json | cut -c1-2300)"
+          elif test -f evidence/mem-read-o2-trial.log; then
+            echo "::error title=I6/G5 mem_read O2 NOT_VERIFIED::$(tail -n 12 evidence/mem-read-o2-trial.log | tr '\n' ' ' | cut -c1-2400)"
+          fi
           if test -f evidence/uart-command-pc/full/helper-entry-pcs.json; then
             echo "::notice title=I6/G5 helper symbol entry-PC visits (NOT calls)::$(jq -c '{candidate_sha256,rows}' evidence/uart-command-pc/full/helper-entry-pcs.json | cut -c1-2100)"
           elif test -f evidence/uart-helper-entry-pcs.log; then
@@ -1693,6 +1698,17 @@ jobs:
           print(json.dumps(result))
           PY
           echo "::notice title=I6/G5 exact-Flash helper entry PC visits (NOT calls or costs)::$(jq -c '{candidate_sha256,rows}' "$RUNNER_TEMP/uart-command-pc/full/helper-entry-pcs.json" | cut -c1-2100)"
+      - name: Probe isolated out-of-line mem_read O2 on post-ready I6/G5
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! python -m tools.probe_avr_mem_read_o2_trial > "$RUNNER_TEMP/mem-read-o2-trial.log" 2>&1; then
+            echo "::error title=Isolated mem_read O2 trial NOT_VERIFIED::$(tail -n 15 "$RUNNER_TEMP/mem-read-o2-trial.log" | tr '\n' ' ' | cut -c1-2600)"
+            exit 1
+          fi
+          echo "::notice title=I6/G5 isolated mem_read O2 (NOT all-I/O PASS)::$(jq -c '{baseline_sha256,variant_sha256,full_captured_uart_match,vcd_mismatch_count,commands}' "$RUNNER_TEMP/mem-read-o2-trial/summary.json" | cut -c1-2300)"
       - name: Probe terminal command and selected connected GPIO output
         env:
           QT_QPA_PLATFORM: offscreen
@@ -4649,6 +4665,8 @@ jobs:
             ${{ runner.temp }}/uart-command-pc-full.log
             ${{ runner.temp }}/uart-command-pc-full-source.log
             ${{ runner.temp }}/uart-helper-entry-pcs.log
+            ${{ runner.temp }}/mem-read-o2-trial.log
+            ${{ runner.temp }}/mem-read-o2-trial/**
             ${{ runner.temp }}/uart-command-pc/**
             ${{ runner.temp }}/mega-stack-trial.log
             ${{ runner.temp }}/stack-o2-pc.log
