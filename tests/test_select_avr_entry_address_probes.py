@@ -8,9 +8,9 @@ SOURCE = '''constexpr uint16_t kRamStart = 0x0200;
 constexpr uint16_t kDataSize = 0x0400;
 constexpr uint16_t kStackBase = 0x1E00;
 constexpr uint16_t kStackSize = 0x0200;
-FW_NOINLINE uint8_t mem_read(uint16_t a, uint16_t at) {
+FW_NOINLINE uint8_t mem_read(uint16_t a, uint32_t at) {
 }
-FW_NOINLINE void mem_write(uint16_t a, uint8_t v, uint16_t at) {
+FW_NOINLINE void mem_write(uint16_t a, uint8_t v, uint32_t at) {
 }
 '''
 

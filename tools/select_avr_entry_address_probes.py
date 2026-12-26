@@ -40,8 +40,8 @@ def select(*, source: Path, mapping: dict, entries: dict) -> dict:
         if not 0x20 <= start < data_end <= stack < end <= 65536:
             raise ValueError('Virtual data/stack bounds overlap or exceed AVR data address space')
         probes = []
-        for name, signature in (('mem_read', 'uint8_t mem_read(uint16_t a, uint16_t at)'),
-                                ('mem_write', 'void mem_write(uint16_t a, uint8_t v, uint16_t at)')):
+        for name, signature in (('mem_read', 'uint8_t mem_read(uint16_t a, uint32_t at)'),
+                                ('mem_write', 'void mem_write(uint16_t a, uint8_t v, uint32_t at)')):
             if text.count('FW_NOINLINE ' + signature + ' {') != 1:
                 raise ValueError('Unexpected AVR-GCC helper signature for r25:r24 ABI probe')
             pc = entries['rows'][0]['helper_entry_pc_visits'][name]['pc_word']
