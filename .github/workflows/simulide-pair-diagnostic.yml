@@ -4466,6 +4466,7 @@ jobs:
           python tools/collect_avr_hypothesis_evidence.py --root "$RUNNER_TEMP" \
             --output "$RUNNER_TEMP/hypothesis-evidence/index.json" \
             --revision "$GITHUB_SHA" --runner-revision f0d26330790b783c2929a01c2f7b10c565af63b9
+          echo "::notice title=Multi-hypothesis evidence inventory (NOT hypothesis proofs)::$(jq -c '{revision,recorded: [.hypotheses | to_entries[] | select(.value.state == "recorded") | .key],not_verified: [.hypotheses | to_entries[] | select(.value.state != "recorded") | .key]}' "$RUNNER_TEMP/hypothesis-evidence/index.json" | cut -c1-3300)"
           if test -f "$RUNNER_TEMP/asm-roundtrip/summary.json"; then
             echo "::notice title=ASM gate (NOT C++ I/O equivalence)::$(jq -c '{status,image_bit_exact,asm_vs_original_io,io_observations}' "$RUNNER_TEMP/asm-roundtrip/summary.json" | cut -c1-1700)"
           fi
