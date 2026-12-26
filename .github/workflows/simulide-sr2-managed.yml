@@ -190,6 +190,7 @@ jobs:
             echo "::error title=convey15 reference UART smoke::$(tail -n 10 "$RUNNER_TEMP/convey15-smoke.log" | tr '\n' ' ' | cut -c1-1300)"
             exit 1
           fi
+          echo "::notice title=Independent reference same-HEX IRQ and foreground partition (NOT C++ equivalence)::$(jq -c '.same_hex_irq_partition' "$RUNNER_TEMP/convey15-smoke.log" | cut -c1-1800)"
       - name: Publish smoke reports (not firmware equivalence proof)
         if: always()
         uses: actions/upload-artifact@v4

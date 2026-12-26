@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from core.emulator.simulide_automation import SimulIDEAutomation
+from core.emulator.simulide_automation import SimulIDEAutomation, validate_pc_irq_partition
 from integrations.simulide_sr2.uart_smoke import MCU, TERM, fixture
 
 
@@ -18,6 +18,8 @@ def run(source_tree: Path, executable: Path, firmware: Path, output: Path) -> di
     circuit = fixture(source_tree, output)
     scenario = {"duration_s": .09, "tolerance_s": .00002, "inputs": [],
                 "channels": {f"{MCU}-PORTE1": f"{MCU}-PORTE1"},
+                "pc_time_windows": [{"start_s": .03, "end_s": .045}],
+                "pc_time_irq_partition": True,
                 "serial": {"terminal_id": TERM, "baudrate": 115200, "capture_from_s": .012,
                            "timing_tolerance_s": 0,
                            "inputs": [{"time_s": .025, "text": "I6\n"},
@@ -30,6 +32,25 @@ def run(source_tree: Path, executable: Path, firmware: Path, output: Path) -> di
             report["serial_timing"]["matched"] is not True or
             report["serial_timing"]["max_delta_ps"] != 0):
         raise AssertionError("two runs of the same convey15 reference differed in exact TX time")
+    irq_partitions = []
+    for side in report['runs']:
+        response = side['response']
+        row = validate_pc_irq_partition(response, scenario['pc_time_windows'],
+                                        response['flash_size_words'])['windows'][0]
+        part = row['irq_partition']
+        if (not row['total_steps'] or not part['entries'] or not part['exits'] or
+                not part['irq_interior'] or not part['foreground_steps']):
+            raise AssertionError('Independent same-HEX reference did not exercise IRQ and foreground')
+        irq_partitions.append({'total_steps': row['total_steps'],
+                               'total_scheduled_cycles': row['total_scheduled_cycles'],
+                               'foreground_steps': part['foreground_steps'],
+                               'foreground_scheduled_cycles': part['foreground_scheduled_cycles'],
+                               'transition_steps': part['transition_steps'],
+                               'transition_scheduled_cycles': part['transition_scheduled_cycles'],
+                               'entries': part['entries'], 'exits': part['exits'],
+                               'irq_interior': sorted(part['irq_interior'], key=lambda item: item['name'])})
+    if irq_partitions[0] != irq_partitions[1]:
+        raise AssertionError('Independent same-HEX reference IRQ/foreground budgets differed')
     received = bytes.fromhex(report["serial_original_hex"])
     if received.count(b"convey15 v2.4.0") != 1 or received.count(b"G5: speed=1000") != 1:
         raise AssertionError("expected responses were missing or duplicated")
@@ -63,6 +84,7 @@ def run(source_tree: Path, executable: Path, firmware: Path, output: Path) -> di
             broader["report"]["serial_timing"]["max_delta_ps"] != 0):
         raise AssertionError("configuration command sweep differed in exact TX time")
     return {"report_path": result["report_path"], "config_report_path": broader["report_path"],
+            "same_hex_irq_partition": irq_partitions[0],
             "commands_exercised": ["I6", "G5"] + [text.strip() for text, _ in commands],
             "scope": "reference HEX versus itself; parser/config UART tests on a minimal Mega jig, "
                      "not motion/homing or reconstructed firmware equivalence"}
