@@ -49,7 +49,8 @@ def assess(prior: dict, deep: dict, attribution: dict, *, original_sha: str,
                     b['total_scheduled_cycles'] < b['total_steps'] or
                     b['other_scheduled_cycles'] < b['other_steps']):
                 raise ValueError(f'PC top-128/deep replay mismatch in window {index}')
-            row = {k: b[k] for k in ('firmware', 'command_index', 'command', 'total_steps', 'distinct_pcs')}
+            row = {k: b[k] for k in ('firmware', 'command_index', 'command',
+                                      'start_s', 'end_s', 'total_steps', 'distinct_pcs')}
             row.update(top128_other_steps=a['other_steps'],
                        top2048_other_steps=b['other_steps'],
                        total_scheduled_cycles=b['total_scheduled_cycles'],

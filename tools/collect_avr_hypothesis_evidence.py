@@ -39,7 +39,8 @@ HYPOTHESES = {
     'gpio_axis_and_error_path': ('g26-both-axes/summary.json',
                                   'g26-invalid/summary.json'),
     'pc_coverage_not_cost': ('terminal-gpio-contract/pc-slices/summary.json',
-                             'uart-command-pc/deep/summary.json'),
+                             'uart-command-pc/deep/summary.json',
+                             'uart-command-pc/deep/cycle-delta-audit.json'),
 }
 
 
