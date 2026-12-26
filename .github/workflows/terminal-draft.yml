@@ -8,6 +8,8 @@ on:
       - '.github/workflows/terminal-draft.yml'
       - 'gui/widgets/serial_dock.py'
       - 'gui/main_window.py'
+      - 'core/cpp_compiler.py'
+      - 'tests/test_cpp_build_freshness_contract.py'
       - 'gui/pipeline_worker.py'
       - 'gui/worker_results.py'
       - 'tools/verify_terminal_draft.py'
@@ -44,4 +46,4 @@ jobs:
             tests/test_terminal_io_main_window.py tests/test_verify_terminal_draft.py tests/test_probe_avr_post_startup.py \
             tests/test_terminal_scenarios.py tests/test_simulide_uart_timing.py \
             tests/test_simulide_uart_timing_runner.py tests/test_simulide_worker.py \
-            tests/test_measure_uart_response_window.py
+            tests/test_measure_uart_response_window.py tests/test_cpp_build_freshness_contract.py

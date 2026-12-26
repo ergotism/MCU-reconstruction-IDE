@@ -94,11 +94,13 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def stale_build_reason(hex_path: str | Path, source: str | None = None) -> str | None:
-    """Почему HEX нельзя считать результатом сборки `source`; None — всё актуально.
+def stale_build_reason(hex_path: str | Path, source: str | None = None, *,
+                       mcu_type: str | None = None, f_cpu: int | None = None) -> str | None:
+    """Reject a build stale against the edited source, selected MCU or clock.
 
-    Сверяет метаданные, записанные `CppCompiler.compile_cpp`: успешность последней
-    сборки, SHA-256 самого HEX и SHA-256 исходника, из которого он получен.
+    The manifest attests the input to *this compilation*, not that an old
+    generated source was re-emitted after a generator update. GUI callers must
+    pass a nonempty editor source; offline callers may inspect HEX alone.
     """
     hex_path = Path(hex_path)
     if not hex_path.is_file():
@@ -114,6 +116,13 @@ def stale_build_reason(hex_path: str | Path, source: str | None = None) -> str |
         return "HEX изменён после сборки. Скомпилируйте C++ заново."
     if source is not None and info.get("source_sha256") != _sha256_text(source):
         return "Код C++ изменён после сборки. Скомпилируйте его заново."
+    if mcu_type is not None:
+        expected_mcu = MCU_PROFILES.get(mcu_type, {}).get("gcc_mcu", mcu_type)
+        if info.get("mcu") != expected_mcu:
+            return "Выбран другой MCU после сборки HEX. Скомпилируйте C++ заново."
+    if f_cpu is not None:
+        if type(f_cpu) is not int or f_cpu <= 0 or info.get("f_cpu") != f_cpu:
+            return "Частота MCU изменилась после сборки HEX. Скомпилируйте C++ заново."
     return None
 
 

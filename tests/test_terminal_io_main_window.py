@@ -1,8 +1,33 @@
 """The existing GUI terminal, not JSON input strings, starts the gated draft path."""
 import json
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from gui import main_window as module
+
+
+def test_gui_never_uses_an_old_hex_with_empty_editor(tmp_path):
+    project = tmp_path / 'project'
+    (project / 'reconstructed_src').mkdir(parents=True)
+    (project / 'reconstructed_src/reconstructed.hex').write_text(':00000001FF\n')
+    fake = SimpleNamespace(current_project_dir=project,
+                           cpp_editor=SimpleNamespace(toPlainText=lambda: ''),
+                           current_mcu='atmega2560', current_f_cpu=16_000_000)
+    path, reason = module.MainWindow._reconstructed_build_state(fake)
+    assert path.is_file() and 'пуст' in reason
+
+
+def test_gui_freshness_checks_editor_mcu_and_clock(tmp_path):
+    project = tmp_path / 'project'
+    (project / 'reconstructed_src').mkdir(parents=True)
+    fake = SimpleNamespace(current_project_dir=project,
+                           cpp_editor=SimpleNamespace(toPlainText=lambda: 'int main() {}'),
+                           current_mcu='atmega2560', current_f_cpu=8_000_000)
+    with patch.object(module, 'stale_build_reason', return_value='MCU changed') as check:
+        path, reason = module.MainWindow._reconstructed_build_state(fake)
+    assert reason == 'MCU changed'
+    check.assert_called_once_with(path, 'int main() {}',
+                                  mcu_type='atmega2560', f_cpu=8_000_000)
 
 
 def test_gui_routes_terminal_lines_to_separate_worker_without_com(tmp_path, monkeypatch):

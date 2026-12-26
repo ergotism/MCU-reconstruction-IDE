@@ -82,6 +82,9 @@ on:
       - 'tests/test_terminal_scenarios.py'
       - 'core/analysis/ir_cpp_runtime.py'
       - 'tools/profile_avr_reconstruction.py'
+      - 'tools/verify_generated_build.py'
+      - 'tests/test_verify_generated_build.py'
+      - 'core/cpp_compiler.py'
       - 'tests/test_probe_avr_memory_native.py'
       - 'tests/test_probe_avr_memory_fastpath.py'
       - 'integrations/simulide_sr2/uart_irq_smoke.c'
@@ -220,7 +223,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_profile_pc_latency_windows.py tests/test_subdivide_pc_latency_windows.py tests/test_attribute_pc_latency_windows.py tests/test_probe_avr_stack_inline.py tests/test_probe_gpio_quiet.py tests/test_measure_uart_response_window.py tests/test_segment_uart_tx_path.py tests/test_simulide_pc_time_windows.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
+          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_profile_pc_latency_windows.py tests/test_subdivide_pc_latency_windows.py tests/test_attribute_pc_latency_windows.py tests/test_probe_avr_stack_inline.py tests/test_probe_gpio_quiet.py tests/test_measure_uart_response_window.py tests/test_segment_uart_tx_path.py tests/test_verify_generated_build.py tests/test_cpp_build_freshness_contract.py tests/test_simulide_pc_time_windows.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
             tail -n 110 "$RUNNER_TEMP/host-tests.log"
             echo "::error title=Host tests failed::$(tail -n 45 "$RUNNER_TEMP/host-tests.log" | tr '\n' ' ' | cut -c1-3800)"
             exit 1
@@ -287,11 +290,14 @@ jobs:
                      == frozen_sha)
           if not matches or summary.get('diagnostic_runtime_order') != 'legacy_control':
               raise SystemExit('Historical candidate HEX cannot be reproduced exactly')
-          current = json.loads((root / 'current-candidate/diagnostic.json').read_text())
-          if (current.get('status') != 'candidate_unverified' or
-                  current.get('diagnostic_runtime_order') != 'current' or
-                  not (root / 'current-candidate/candidate.hex').is_file()):
-              raise SystemExit('Current product generator failed to produce an independent candidate')
+          from tools.verify_generated_build import attest_generated_build
+          attestation = attest_generated_build(root / 'reference/convey15.hex',
+                                               root / 'current-candidate',
+                                               mcu='atmega2560', f_cpu=16000000)
+          (root / 'current-candidate/attestation.json').write_text(
+              json.dumps(attestation, indent=2) + '\n')
+          print(f'::notice title=Fresh product build identity (NOT equivalence)::'
+                f'{json.dumps(attestation, sort_keys=True)}')
           print(f'::notice title=Stack map identity::same HEX={matches}, '
                 f'status={summary["status"]}, symbols={summary.get("candidate_symbol_count")}, '
                 f'candidate static SRAM end excl={summary.get("ram_static_end_exclusive")}, '
@@ -4227,6 +4233,7 @@ jobs:
             ${{ runner.temp }}/g26-invalid/**
             ${{ runner.temp }}/stack-map/diagnostic.json
             ${{ runner.temp }}/stack-map/candidate_symbols.json
+            ${{ runner.temp }}/current-candidate/attestation.json
             ${{ runner.temp }}/ir-attribution/attribution.json
             ${{ runner.temp }}/mem-fastpath/experiment.json
             ${{ runner.temp }}/mem-fastpath/early/**

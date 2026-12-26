@@ -2169,7 +2169,10 @@ class MainWindow(AsmViewMixin, IrTabsMixin, PinListMixin, WorkerResultsMixin, QM
         """Путь к reconstructed.hex и причина, по которой он не соответствует коду C++."""
         hex_path = self.current_project_dir / "reconstructed_src" / "reconstructed.hex"
         source = self.cpp_editor.toPlainText()
-        return hex_path, stale_build_reason(hex_path, source if source.strip() else None)
+        if not source.strip():
+            return hex_path, "Редактор C++ пуст: нельзя подтвердить актуальность HEX. Создайте и скомпилируйте C++."
+        return hex_path, stale_build_reason(hex_path, source,
+                                             mcu_type=self.current_mcu, f_cpu=self.current_f_cpu)
 
     def action_verify_io(self):
         if not self.current_project_dir:
