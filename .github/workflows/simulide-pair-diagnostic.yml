@@ -34,6 +34,9 @@ on:
       - 'tests/test_measure_uart_rx_irq_window.py'
       - 'tools/probe_avr_dead_sreg_capture.py'
       - 'tests/test_probe_avr_dead_sreg_capture.py'
+      - 'tools/verify_asm_before_cpp_io.py'
+      - 'tools/collect_avr_hypothesis_evidence.py'
+      - 'tests/test_avr_hypothesis_evidence.py'
       - 'tests/test_simulide_pc_time_windows.py'
       - 'integrations/simulide_sr2/convey15_flash_watch.json'
       - 'tools/compare_indirect_startup.py'
@@ -245,7 +248,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_profile_avr_reconstruction.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_profile_pc_latency_windows.py tests/test_subdivide_pc_latency_windows.py tests/test_attribute_pc_latency_windows.py tests/test_probe_avr_stack_inline.py tests/test_probe_gpio_quiet.py tests/test_measure_uart_response_window.py tests/test_segment_uart_tx_path.py tests/test_measure_uart_rx_irq_window.py tests/test_probe_avr_dead_sreg_capture.py tests/test_verify_generated_build.py tests/test_cpp_build_freshness_contract.py tests/test_simulide_pc_time_windows.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_audit_avr_register_sharing.py tests/test_audit_avr_flag_liveness.py tests/test_ir_io_access_audit.py tests/test_ir_standalone_contract.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
+          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_profile_avr_reconstruction.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_profile_pc_latency_windows.py tests/test_subdivide_pc_latency_windows.py tests/test_attribute_pc_latency_windows.py tests/test_probe_avr_stack_inline.py tests/test_probe_gpio_quiet.py tests/test_measure_uart_response_window.py tests/test_segment_uart_tx_path.py tests/test_measure_uart_rx_irq_window.py tests/test_probe_avr_dead_sreg_capture.py tests/test_avr_hypothesis_evidence.py tests/test_verify_generated_build.py tests/test_cpp_build_freshness_contract.py tests/test_simulide_pc_time_windows.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_audit_avr_register_sharing.py tests/test_audit_avr_flag_liveness.py tests/test_ir_io_access_audit.py tests/test_ir_standalone_contract.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
             tail -n 110 "$RUNNER_TEMP/host-tests.log"
             echo "::error title=Host tests failed::$(tail -n 45 "$RUNNER_TEMP/host-tests.log" | tr '\n' ' ' | cut -c1-3800)"
             exit 1
@@ -276,6 +279,20 @@ jobs:
           repository: ${{ github.repository }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: ${{ runner.temp }}/reference
+      - name: Check ASM round trip before reconstructed C++ I/O diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd "$RUNNER_TEMP/reference" && sha256sum -c SHA256SUMS.txt)
+          timeout 180s python tools/verify_asm_before_cpp_io.py \
+            --original "$RUNNER_TEMP/reference/convey15.hex" \
+            --output "$RUNNER_TEMP/asm-roundtrip" --mcu atmega2560 \
+            > "$RUNNER_TEMP/asm-roundtrip.log" 2>&1 || true
+          if test -f "$RUNNER_TEMP/asm-roundtrip/summary.json"; then
+            echo "::notice title=ASM round trip before C++ I/O (NOT C++ equivalence)::$(jq -c '{status,roundtrip_stage,image_bit_exact,bit_match_percent,original_sha256,asm_source_sha256,reassembled_hex_sha256,reason}' "$RUNNER_TEMP/asm-roundtrip/summary.json" | cut -c1-1700)"
+          else
+            echo "::warning title=ASM round trip NOT_VERIFIED::$(tail -n 5 "$RUNNER_TEMP/asm-roundtrip.log" | tr '\n' ' ' | cut -c1-1500)"
+          fi
       - name: Fetch generated but unverified candidate HEX
         uses: actions/download-artifact@v4
         with:
@@ -4420,6 +4437,34 @@ jobs:
                       print(f'::notice title=Pre-RXEN0 generated C++ lines::'
                             f'{result["top_cpp_lines"][:8]}')
           PY
+      - name: If ASM image differs, measure it against original on the same post-ready I/O scenarios
+        if: always()
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          if test -f "$RUNNER_TEMP/asm-roundtrip/summary.json" && \
+             test "$(jq -r .status "$RUNNER_TEMP/asm-roundtrip/summary.json")" = different_loaded_image; then
+            python tools/verify_asm_before_cpp_io.py --observe-existing \
+              --original "$RUNNER_TEMP/reference/convey15.hex" \
+              --output "$RUNNER_TEMP/asm-roundtrip" --mcu atmega2560 \
+              --circ-id mega2560-63 --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+              --circuit "$RUNNER_TEMP/pair-setup/circuit.sim1" \
+              --scenario "I6-G5=$RUNNER_TEMP/info-speed-terminal-draft/scenario.json" \
+              --scenario "G26-D38=$RUNNER_TEMP/g26-terminal-draft/scenario.json" \
+              > "$RUNNER_TEMP/asm-roundtrip-io.log" 2>&1 || \
+              echo '::warning title=ASM I/O NOT_VERIFIED::See asm-roundtrip-io.log artifact'
+          fi
+      - name: Index the multi-hypothesis experiment without inferring equivalence
+        if: always()
+        shell: bash
+        run: |
+          python tools/collect_avr_hypothesis_evidence.py --root "$RUNNER_TEMP" \
+            --output "$RUNNER_TEMP/hypothesis-evidence/index.json" \
+            --revision "$GITHUB_SHA" --runner-revision f0d26330790b783c2929a01c2f7b10c565af63b9
+          if test -f "$RUNNER_TEMP/asm-roundtrip/summary.json"; then
+            echo "::notice title=ASM gate (NOT C++ I/O equivalence)::$(jq -c '{status,image_bit_exact,asm_vs_original_io,io_observations}' "$RUNNER_TEMP/asm-roundtrip/summary.json" | cut -c1-1700)"
+          fi
       - name: Publish two-HEX report (not equivalence proof)
         if: always()
         uses: actions/upload-artifact@v4
@@ -4427,6 +4472,11 @@ jobs:
           name: simulide-two-hex-uart-diagnostic
           path: |
             ${{ runner.temp }}/host-tests.log
+            ${{ runner.temp }}/asm-roundtrip/summary.json
+            ${{ runner.temp }}/asm-roundtrip/io-*/**
+            ${{ runner.temp }}/asm-roundtrip.log
+            ${{ runner.temp }}/asm-roundtrip-io.log
+            ${{ runner.temp }}/hypothesis-evidence/index.json
             ${{ runner.temp }}/uart-command-latency.log
             ${{ runner.temp }}/uart-command-latency/**
             ${{ runner.temp }}/uart-command-pc.log
@@ -4442,6 +4492,7 @@ jobs:
             ${{ runner.temp }}/stack-map/diagnostic.json
             ${{ runner.temp }}/stack-map/candidate_symbols.json
             ${{ runner.temp }}/current-candidate/attestation.json
+            ${{ runner.temp }}/current-candidate/diagnostic.json
             ${{ runner.temp }}/ir-attribution/attribution.json
             ${{ runner.temp }}/mem-fastpath/experiment.json
             ${{ runner.temp }}/mem-fastpath/early/**
