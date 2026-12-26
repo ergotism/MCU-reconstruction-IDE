@@ -18,13 +18,15 @@ _DIRECT = {'in', 'out', 'lds', 'sts', 'sbis', 'sbic', 'sbi', 'cbi'}
 def audit_direct_io_accesses(program, source: str, ram_start: int) -> tuple[str, ...]:
     """Return discrepancies; an empty tuple attests only the emitted source layout."""
     errors = []
-    sites: dict[int, list[tuple[str, int]]] = {}
+    # One IR PC can occur in more than one emitted function when a function
+    # entry overlaps another reachable body. Audit each copy independently.
+    sites: dict[int, list[list[tuple[str, int]]]] = {}
     for line in source.splitlines():
         match = _PC_LINE.search(line)
         if match:
             pc = int(match[1], 16)
-            sites.setdefault(pc, []).extend((space, int(address, 16))
-                                               for space, address in _SFR.findall(line.split('//', 1)[0]))
+            sites.setdefault(pc, []).append([(space, int(address, 16))
+                                              for space, address in _SFR.findall(line.split('//', 1)[0])])
     for pc, record in program.records.items():
         mnemonic = record['mnemonic']
         if mnemonic not in _DIRECT or not record['operands']:
@@ -44,7 +46,7 @@ def audit_direct_io_accesses(program, source: str, ram_start: int) -> tuple[str,
         space = 'IO8' if mnemonic in {'sbis', 'sbic', 'sbi', 'cbi'} or (
             mnemonic in {'in', 'out'} and address < 0x3D) else 'MEM8'
         expected = [(space, address if space == 'IO8' else data_address)]
-        actual = sites.get(pc, [])
-        if actual != expected:
-            errors.append(f'0x{pc:04X}: expected one {expected}, found {actual}')
+        copies = sites.get(pc, [])
+        if not copies or any(actual != expected for actual in copies):
+            errors.append(f'0x{pc:04X}: expected one {expected} per emitted copy, found {copies[:4]}')
     return tuple(errors)

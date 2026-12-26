@@ -35,6 +35,16 @@ def test_uart_status_precedes_single_data_read_and_isr_is_preserved():
     assert audit_direct_io_accesses(program, source, 0x100) == ()
 
 
+def test_same_ir_pc_in_two_emitted_functions_audits_each_copy():
+    program = _program()
+    source = emit_cpp(program).code
+    line = next(line for line in source.splitlines() if '// 00CA: lds ' in line)
+    assert audit_direct_io_accesses(program, source + '\n' + line, 0x100) == ()
+    corrupt_copy = line.replace('_SFR_MEM8(0xC0)', '_SFR_MEM8(0xC6)')
+    assert '0x00CA' in ' '.join(audit_direct_io_accesses(
+        program, source + '\n' + corrupt_copy, 0x100))
+
+
 def test_emitter_refuses_a_mistranslated_volatile_access(monkeypatch):
     original = _Translator.translate
 
