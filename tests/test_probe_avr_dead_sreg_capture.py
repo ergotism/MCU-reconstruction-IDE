@@ -5,6 +5,7 @@ import pytest
 
 from core.analysis.ir_cpp_emitter import emit_cpp
 from core.analysis.ir_program import build_ir_program
+from core.cpp_compiler import CppCompiler
 from tools.probe_avr_dead_sreg_capture import omit_dead_sreg_capture
 
 
@@ -28,6 +29,21 @@ def test_trial_changes_only_zero_live_binary_call_sites():
         omit_dead_sreg_capture(changed)
     with pytest.raises(ValueError):
         omit_dead_sreg_capture('int main(){}')
+
+
+@pytest.mark.parametrize('fixture,mcu', [('ir_timer_table.asm', 'atmega328p'),
+                                          ('ir_mega_switch.asm', 'atmega2560')])
+def test_independent_no_flags_variant_compiles_on_two_avr_profiles(tmp_path, fixture, mcu):
+    compiler = CppCompiler()
+    if not (compiler.gpp_path and compiler.objcopy_path):
+        pytest.skip('AVR compiler unavailable locally; exercise in CI')
+    asm = (Path(__file__).parent / 'fixtures' / fixture).read_text()
+    emitted = emit_cpp(build_ir_program(asm, mcu_type=mcu, f_cpu=16_000_000))
+    assert emitted.ok, emitted.problems
+    variant = omit_dead_sreg_capture(emitted.code)
+    assert variant != emitted.code
+    built = compiler.compile_cpp(variant, tmp_path / f'{mcu}.hex', mcu_type=mcu, f_cpu=16_000_000)
+    assert built['success'], built.get('error')
 
 
 def test_unselected_live_flag_or_immediate_operand_remains_unchanged():
