@@ -162,6 +162,7 @@ jobs:
           fi
           if test -f evidence/uart-command-pc/full/summary.json; then
             echo "::notice title=I6/G5 complete bounded PC attempt (NOT source cost)::$(jq -c '{status,candidate_pc_coverage_complete,rows,reason}' evidence/uart-command-pc/full/summary.json | cut -c1-2300)"
+            echo "::notice title=I6/G5 observed all-IRQ interior versus transition budgets (NOT exclusive costs)::$(jq -c '[.irq_partition[] | {firmware,command,total_scheduled_cycles,foreground_scheduled_cycles,transition_scheduled_cycles,entries,exits,irq_interior}]' evidence/uart-command-pc/full/summary.json | cut -c1-3000)"
           elif test -f evidence/uart-command-pc-full.log; then
             echo "::error title=I6/G5 top-16384 PC NOT_VERIFIED::$(tail -n 12 evidence/uart-command-pc-full.log | tr '\n' ' ' | cut -c1-2200)"
           fi
@@ -1621,6 +1622,8 @@ jobs:
           print('::notice title=I6/G5 bounded PC/cycle coverage (NOT source cost)::' +
                 json.dumps({'candidate_pc_coverage_complete': result['candidate_pc_coverage_complete'],
                             'rows': result['rows']}, separators=(',', ':'))[:2400])
+          print('::notice title=I6/G5 all-IRQ interior versus transition budgets (NOT exclusive costs)::' +
+                json.dumps(result['irq_partition'], separators=(',', ':'))[:3000])
           PY
       - name: Associate fully observed candidate PCs with exact-Flash debug lines, not function cost
         shell: bash

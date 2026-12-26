@@ -11,7 +11,7 @@ import json
 import os
 from pathlib import Path
 
-from core.emulator.simulide_automation import validate_pc_scheduled_cycles, validate_uart_rx_trace
+from core.emulator.simulide_automation import validate_pc_irq_partition, validate_uart_rx_trace
 from tools.compare_simulide_pair import compare
 from tools.measure_uart_response_window import response_window
 from tools.summarize_simulide_baseline import summarize_run
@@ -72,7 +72,7 @@ def run(root: Path) -> dict:
         raise ValueError('Attested four-window top-2048 scenario required')
     out = base / 'full'
     out.mkdir(parents=True, exist_ok=True)
-    plan = {**previous_plan, 'pc_time_top_limit': 16384}
+    plan = {**previous_plan, 'pc_time_top_limit': 16384, 'pc_time_irq_partition': True}
     scenario = out / 'scenario.json'
     scenario.write_text(json.dumps(plan, indent=2) + '\n')
     original, candidate = root / 'reference/convey15.hex', root / 'current-candidate/candidate.hex'
@@ -102,8 +102,8 @@ def run(root: Path) -> dict:
         if report['runs'][run_index]['request']['firmware_sha256'] != (
                 previous['original_sha256'] if run_index == 0 else previous['candidate_sha256']):
             raise ValueError('Replay request firmware SHA mismatch')
-        samples = validate_pc_scheduled_cycles(response, plan['pc_time_windows'],
-                                               response['flash_size_words'], top_limit=16384)['windows']
+        samples = validate_pc_irq_partition(response, plan['pc_time_windows'],
+                                            response['flash_size_words'], top_limit=16384)['windows']
         trace = validate_uart_rx_trace(response, plan['duration_s'])
         if trace != report[f'uart_rx_{side}'] or trace['truncated'] or trace['overrun_count']:
             raise ValueError('Full replay UART RX not attested')
@@ -129,6 +129,12 @@ def run(root: Path) -> dict:
     (out / 'pc-windows.json').write_text(json.dumps(full, indent=2) + '\n')
     summary = assess(previous, full, original_sha=measured['original_sha256'],
                      candidate_sha=measured['candidate_sha256'])
+    if summary['status'] != 'diagnostic_only' or any('irq_partition' not in row for row in rows):
+        raise ValueError('Full IRQ partition or prior PC replay identity NOT_VERIFIED')
+    summary['irq_partition'] = [
+        {'firmware': row['firmware'], 'command': row['command'],
+         'total_steps': row['total_steps'], 'total_scheduled_cycles': row['total_scheduled_cycles'],
+         **row['irq_partition']} for row in rows]
     (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     return summary
 

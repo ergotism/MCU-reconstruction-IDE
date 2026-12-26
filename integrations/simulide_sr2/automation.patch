@@ -277,10 +277,10 @@ index d7b8571..ee35201 100644
  
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..82d468d
+index 0000000..132d864
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,834 @@
+@@ -0,0 +1,910 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -449,6 +449,7 @@ index 0000000..82d468d
 +            {"selected_flash_pc_watch", true}, {"bounded_pc_time_windows", true},
 +            {"bounded_pc_time_windows_512", true}, {"bounded_pc_time_windows_2048", true},
 +            {"bounded_pc_time_windows_16384", true},
++            {"bounded_pc_irq_partition", true},
 +            {"mcus", QJsonArray{"atmega328p", "atmega2560"}}};
 +        std::printf("%s\n", QJsonDocument(caps).toJson(QJsonDocument::Compact).constData());
 +        return 0;
@@ -608,6 +609,11 @@ index 0000000..82d468d
 +            && topLimitValue.toDouble() != 16384))) return fail("Invalid PC window top limit");
 +    if (!topLimitValue.isUndefined() && topLimitValue.toDouble() == 16384
 +        && timeWindowRequest.size() > 4) return fail("Deep PC window count exceeded");
++    const QJsonValue irqPartitionValue = scenario.value("pc_time_irq_partition");
++    if (!irqPartitionValue.isUndefined() && (!irqPartitionValue.isBool()
++        || !irqPartitionValue.toBool() || timeWindowRequest.isEmpty()
++        || timeWindowRequest.size() > 4)) return fail("Invalid bounded IRQ partition request");
++    const bool irqPartition = irqPartitionValue.toBool(false);
 +    const int pcTimeTopLimit = topLimitValue.isUndefined() ? 128 : int(topLimitValue.toDouble());
 +    QVector<QPair<quint64,quint64>> timeWindowBounds;
 +    for (const auto &item : timeWindowRequest) {
@@ -624,6 +630,21 @@ index 0000000..82d468d
 +    QVector<QHash<quint32,quint64>> timeWindowPcCycles(timeWindowBounds.size());
 +    QVector<quint64> timeWindowSteps(timeWindowBounds.size(), 0);
 +    QVector<quint64> timeWindowCycles(timeWindowBounds.size(), 0);
++    // The existing Interrupt::execute/exitInt callbacks bracket ISR execution.
++    // A step with a dispatch or RETI transition is intentionally separate:
++    // cyclesDone can include entry cost charged to the preceding instruction.
++    QVector<quint64> foregroundSteps(timeWindowBounds.size(), 0);
++    QVector<quint64> foregroundCycles(timeWindowBounds.size(), 0);
++    QVector<quint64> transitionSteps(timeWindowBounds.size(), 0);
++    QVector<quint64> transitionCycles(timeWindowBounds.size(), 0);
++    QVector<QHash<QString,quint64>> irqInteriorSteps(timeWindowBounds.size());
++    QVector<QHash<QString,quint64>> irqInteriorCycles(timeWindowBounds.size());
++    QVector<quint64> irqEntryCounts(timeWindowBounds.size(), 0);
++    QVector<quint64> irqExitCounts(timeWindowBounds.size(), 0);
++    QVector<QString> irqFrames;
++    QVector<QPair<QString,bool>> stepIrqEvents;
++    bool irqFramesValid = true;
++    QString activeBeforeStep;
 +    quint64 observedCpuSteps = 0;
 +    // Stop at the first selected USART0 RXEN transition; no command timing changes.
 +    QHash<quint32,quint64> preRxenPcCounts;
@@ -680,9 +701,18 @@ index 0000000..82d468d
 +        return fail("Selected AVR has no readable UART0 interrupt registers");
 +    QJsonArray rxIrqEvents;
 +    quint64 rxIrqEntries = 0, rxIrqExits = 0;
-+    if (hasUart) selected->setInterruptObserver([&](const QString& name, bool entering,
++    if (hasUart || irqPartition) selected->setInterruptObserver([&](const QString& name, bool entering,
 +                                                    uint16_t vector, uint32_t pc) {
 +        // Names originate in the pinned MCU definition; no Arduino symbols needed.
++        if (irqPartition) {
++            if (name.isEmpty() || name.size() > 100 || irqFrames.size() > 8)
++                irqFramesValid = false;
++            if (entering) irqFrames.append(name);
++            else if (irqFrames.isEmpty() || irqFrames.last() != name) irqFramesValid = false;
++            else irqFrames.removeLast();
++            stepIrqEvents.append(qMakePair(name, entering));
++            if (stepIrqEvents.size() > 8) irqFramesValid = false;
++        }
 +        if (!name.endsWith("USART0_R") && !name.endsWith("USART_R")) return;
 +        if (entering) ++rxIrqEntries; else ++rxIrqExits;
 +        if (rxIrqEvents.size() >= 128) return;
@@ -762,6 +792,22 @@ index 0000000..82d468d
 +                    const quint64 cycles = quint64(qMax(1, selected->cyclesDone));
 +                    timeWindowCycles[i] += cycles;
 +                    timeWindowPcCycles[i][previousPcWord] += cycles;
++                    if (irqPartition) {
++                        if (!stepIrqEvents.isEmpty()) {
++                            ++transitionSteps[i];
++                            transitionCycles[i] += cycles;
++                            for (const auto &event : stepIrqEvents) {
++                                if (event.second) ++irqEntryCounts[i];
++                                else ++irqExitCounts[i];
++                            }
++                        } else if (!activeBeforeStep.isEmpty()) {
++                            ++irqInteriorSteps[i][activeBeforeStep];
++                            irqInteriorCycles[i][activeBeforeStep] += cycles;
++                        } else {
++                            ++foregroundSteps[i];
++                            foregroundCycles[i] += cycles;
++                        }
++                    }
 +                }
 +            }
 +        }
@@ -818,6 +864,10 @@ index 0000000..82d468d
 +        }
 +        lastSp = sp;
 +        previousPcWord = mcu->cpu()->getPC();
++        if (irqPartition) {
++            activeBeforeStep = irqFrames.isEmpty() ? QString() : irqFrames.last();
++            stepIrqEvents.clear();
++        }
 +        ++spSamples;
 +        if (sp < sramStart || sp >= ramSize) {
 +            if (!outsideCount) {
@@ -1039,12 +1089,38 @@ index 0000000..82d468d
 +                shown += ranked[j].second;
 +                shownCycles += cycles;
 +            }
-+            results.append(QJsonObject{{"index", i}, {"total_steps", double(timeWindowSteps[i])},
++            QJsonObject row{{"index", i}, {"total_steps", double(timeWindowSteps[i])},
 +                {"distinct_pcs", ranked.size()}, {"other_steps", double(timeWindowSteps[i] - shown)},
 +                {"total_scheduled_cycles", double(timeWindowCycles[i])},
 +                {"top_pc_scheduled_cycles", topCycles},
 +                {"other_scheduled_cycles", double(timeWindowCycles[i] - shownCycles)},
-+                {"top_pcs", top}});
++                {"top_pcs", top}};
++            if (irqPartition) {
++                if (!irqFramesValid || irqInteriorCycles[i].size() > 64)
++                    return fail("IRQ frame mismatch or unbounded vector names");
++                QJsonArray irqBodies;
++                quint64 interiorSteps = 0, interiorCycles = 0;
++                for (auto it=irqInteriorCycles[i].constBegin(); it!=irqInteriorCycles[i].constEnd(); ++it) {
++                    const quint64 steps = irqInteriorSteps[i].value(it.key());
++                    if (!steps || it.value() < steps) return fail("Invalid IRQ interior bucket");
++                    irqBodies.append(QJsonObject{{"name", it.key()}, {"steps", double(steps)},
++                                                 {"scheduled_cycles", double(it.value())}});
++                    interiorSteps += steps;
++                    interiorCycles += it.value();
++                }
++                if (foregroundSteps[i] + transitionSteps[i] + interiorSteps != timeWindowSteps[i]
++                    || foregroundCycles[i] + transitionCycles[i] + interiorCycles != timeWindowCycles[i]
++                    || transitionSteps[i] < irqEntryCounts[i] || transitionSteps[i] < irqExitCounts[i])
++                    return fail("IRQ partition does not balance PC steps/cycles");
++                row.insert("irq_partition", QJsonObject{
++                    {"foreground_steps", double(foregroundSteps[i])},
++                    {"foreground_scheduled_cycles", double(foregroundCycles[i])},
++                    {"transition_steps", double(transitionSteps[i])},
++                    {"transition_scheduled_cycles", double(transitionCycles[i])},
++                    {"entries", double(irqEntryCounts[i])}, {"exits", double(irqExitCounts[i])},
++                    {"irq_interior", irqBodies}});
++            }
++            results.append(row);
 +        }
 +        QJsonObject windowReply{{"requested", timeWindowRequest}, {"windows", results},
 +            {"scope", QString("Selected AVR PC before step, explicit simulated-time windows; top %1 PCs and residual steps. Not full path, call stack, source cost, I/O causality or equivalence").arg(pcTimeTopLimit)}};

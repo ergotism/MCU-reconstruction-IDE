@@ -166,6 +166,56 @@ def validate_pc_scheduled_cycles(reply: dict, requested: list[dict], flash_words
     return value
 
 
+def validate_pc_irq_partition(reply: dict, requested: list[dict], flash_words: int,
+                              *, top_limit: int = 128) -> dict:
+    """Partition scheduled cycles by observed IRQ frame state, not by PC symbol.
+
+    Transitions include the triggering instruction/RETI and possibly interrupt
+    entry cycles; they are never attributed to main or an ISR body.
+    """
+    value = validate_pc_scheduled_cycles(reply, requested, flash_words, top_limit=top_limit)
+    if len(requested) > 4:
+        raise SimulIDEError('IRQ partition ограничен четырьмя окнами.')
+
+    def count(item: dict, key: str) -> int:
+        v = item.get(key)
+        if type(v) not in (int, float) or not math.isfinite(v) or int(v) != v or not 0 <= v < 2**53:
+            raise SimulIDEError('Неверный счётчик IRQ-разбиения.')
+        return int(v)
+
+    for row in value['windows']:
+        part = row.get('irq_partition')
+        if not isinstance(part, dict) or set(part) != {
+                'foreground_steps', 'foreground_scheduled_cycles',
+                'transition_steps', 'transition_scheduled_cycles', 'entries', 'exits',
+                'irq_interior'}:
+            raise SimulIDEError('Нет полного IRQ-разбиения окна.')
+        bodies = part['irq_interior']
+        if not isinstance(bodies, list) or len(bodies) > 64:
+            raise SimulIDEError('Неверный список IRQ-ядер.')
+        seen = set()
+        body_steps = body_cycles = 0
+        for body in bodies:
+            if (not isinstance(body, dict) or set(body) != {'name', 'steps', 'scheduled_cycles'} or
+                    not isinstance(body['name'], str) or not 0 < len(body['name']) <= 100 or
+                    body['name'] in seen):
+                raise SimulIDEError('Неверное имя IRQ-ядер.')
+            seen.add(body['name'])
+            steps, cycles = count(body, 'steps'), count(body, 'scheduled_cycles')
+            if not steps or cycles < steps:
+                raise SimulIDEError('Неверная длительность IRQ-ядра.')
+            body_steps += steps
+            body_cycles += cycles
+        front_steps, front_cycles = count(part, 'foreground_steps'), count(part, 'foreground_scheduled_cycles')
+        transition_steps, transition_cycles = count(part, 'transition_steps'), count(part, 'transition_scheduled_cycles')
+        if (front_cycles < front_steps or transition_cycles < transition_steps or
+                count(part, 'entries') > transition_steps or count(part, 'exits') > transition_steps or
+                front_steps + transition_steps + body_steps != row['total_steps'] or
+                front_cycles + transition_cycles + body_cycles != row['total_scheduled_cycles']):
+            raise SimulIDEError('IRQ-разбиение не сохраняет число шагов и циклов.')
+    return value
+
+
 def validate_flash_pc_watch(reply: dict, addresses: list[int], duration_s: float,
                             serial_inputs: list[dict]) -> dict:
     """Attest bounded per-HEX PC samples, not dynamic function-call identity."""
@@ -634,7 +684,7 @@ def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
         raise SimulIDEError("Сценарий должен быть JSON-объектом.")
     # Unknown fields must fail closed: silently ignoring a requested stimulus
     # could report a false PASS for an untested command parser.
-    unsupported = set(scenario) - {"duration_s", "tolerance_s", "inputs", "channels", "serial", "watch_flash_byte_addresses", "pc_time_windows", "pc_time_top_limit"}
+    unsupported = set(scenario) - {"duration_s", "tolerance_s", "inputs", "channels", "serial", "watch_flash_byte_addresses", "pc_time_windows", "pc_time_top_limit", "pc_time_irq_partition"}
     if unsupported:
         raise SimulIDEError("Сценарий содержит неподдерживаемые поля: "
                             + ", ".join(sorted(map(str, unsupported)))
@@ -697,6 +747,11 @@ def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
                 scenario['pc_time_top_limit'] == 16384 and len(plan['pc_time_windows']) > 4):
             raise SimulIDEError('pc_time_top_limit: только явный top-512/2048 или top-16384 для 1..4 PC-окон.')
         plan['pc_time_top_limit'] = scenario['pc_time_top_limit']
+    if 'pc_time_irq_partition' in scenario:
+        if (scenario['pc_time_irq_partition'] is not True or
+                'pc_time_windows' not in plan or len(plan['pc_time_windows']) > 4):
+            raise SimulIDEError('pc_time_irq_partition: только true и 1..4 PC-окна.')
+        plan['pc_time_irq_partition'] = True
     if "watch_flash_byte_addresses" in scenario:
         addresses = scenario["watch_flash_byte_addresses"]
         if (not isinstance(addresses, list) or not 1 <= len(addresses) <= 16 or
@@ -843,6 +898,8 @@ class SimulIDEAutomation:
             raise SimulIDEError('Runner не поддерживает ограниченные временные окна PC.')
         if 'pc_time_top_limit' in scenario and caps.get(f"bounded_pc_time_windows_{scenario['pc_time_top_limit']}") is not True:
             raise SimulIDEError('Runner не подтвердил расширенный PC-лимит для окон.')
+        if 'pc_time_irq_partition' in scenario and caps.get('bounded_pc_irq_partition') is not True:
+            raise SimulIDEError('Runner не подтвердил IRQ-разбиение выбранных PC-окон.')
         source = Path(circuit).resolve()
         inventory = inspect_circuit(source)
         plan = validate_scenario(scenario, inventory, circ_id)
@@ -882,8 +939,13 @@ class SimulIDEAutomation:
             elif "physical_sp_samples" in reply:
                 raise SimulIDEError("Runner вернул отсчёты стека без заявленной возможности.")
             if 'pc_time_windows' in plan:
-                validate_pc_time_windows(reply, plan['pc_time_windows'], reply.get('flash_size_words'),
-                                         top_limit=plan.get('pc_time_top_limit', 128))
+                validator = (validate_pc_irq_partition if plan.get('pc_time_irq_partition')
+                             else validate_pc_time_windows)
+                validator(reply, plan['pc_time_windows'], reply.get('flash_size_words'),
+                          top_limit=plan.get('pc_time_top_limit', 128))
+                if not plan.get('pc_time_irq_partition') and any(
+                        'irq_partition' in row for row in reply['bounded_pc_time_windows']['windows']):
+                    raise SimulIDEError('Runner вернул незапрошенное IRQ-разбиение.')
             elif 'bounded_pc_time_windows' in reply:
                 raise SimulIDEError('Runner вернул незапрошенные временные окна PC.')
             if "watch_flash_byte_addresses" in plan:

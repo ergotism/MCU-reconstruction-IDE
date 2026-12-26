@@ -4,7 +4,8 @@ from copy import deepcopy
 import pytest
 
 from core.emulator.simulide_automation import (validate_pc_time_windows,
-                                              validate_pc_scheduled_cycles, validate_scenario)
+                                              validate_pc_scheduled_cycles, validate_pc_irq_partition,
+                                              validate_scenario)
 from core.emulator.simulide_controller import SimulIDEError
 
 
@@ -32,6 +33,35 @@ def test_scheduled_pc_cycles_are_separate_fail_closed_runner_evidence():
         mutation(invalid['bounded_pc_time_windows']['windows'][0])
         with pytest.raises(SimulIDEError):
             validate_pc_scheduled_cycles(invalid, req, 1024)
+
+
+def test_irq_partition_balances_every_observed_step_and_model_cycle():
+    req = [{'start_s': .1, 'end_s': .2}]
+    value = _reply()
+    row = value['bounded_pc_time_windows']['windows'][0]
+    row.update(total_scheduled_cycles=16, top_pc_scheduled_cycles=[12, 4],
+               other_scheduled_cycles=0,
+               irq_partition={'foreground_steps': 4, 'foreground_scheduled_cycles': 6,
+                              'transition_steps': 2, 'transition_scheduled_cycles': 4,
+                              'entries': 1, 'exits': 1,
+                              'irq_interior': [{'name': 'USART0_R', 'steps': 4,
+                                                'scheduled_cycles': 6}]})
+    assert validate_pc_irq_partition(value, req, 1024)['windows'][0]['irq_partition']['entries'] == 1
+    for mutation in (
+            lambda x: x.pop('irq_partition'),
+            lambda x: x['irq_partition'].update(foreground_scheduled_cycles=5),
+            lambda x: x['irq_partition'].update(entries=3),
+            lambda x: x['irq_partition']['irq_interior'][0].update(steps=5),
+            lambda x: x['irq_partition']['irq_interior'].append(
+                {'name': 'USART0_R', 'steps': 1, 'scheduled_cycles': 1}),
+            lambda x: x['irq_partition']['irq_interior'][0].update(name=''),
+    ):
+        invalid = deepcopy(value)
+        mutation(invalid['bounded_pc_time_windows']['windows'][0])
+        with pytest.raises(SimulIDEError):
+            validate_pc_irq_partition(invalid, req, 1024)
+    with pytest.raises(SimulIDEError):
+        validate_pc_irq_partition(value, req * 5, 1024)
 
 
 def test_sparse_pc_histogram_contract():
@@ -118,6 +148,17 @@ def test_scenario_windows_are_optional_and_fail_closed():
     extended = validate_scenario({**base, 'pc_time_windows': [{'start_s': .1, 'end_s': .2}],
                                   'pc_time_top_limit': 512}, inventory, 'mcu')
     assert extended['pc_time_top_limit'] == 512
+    assert validate_scenario({**base, 'pc_time_windows': [{'start_s': .1, 'end_s': .2}],
+                              'pc_time_irq_partition': True}, inventory, 'mcu')['pc_time_irq_partition'] is True
+    for invalid in (False, 1, 'true'):
+        with pytest.raises(SimulIDEError, match='pc_time_irq_partition'):
+            validate_scenario({**base, 'pc_time_windows': [{'start_s': .1, 'end_s': .2}],
+                               'pc_time_irq_partition': invalid}, inventory, 'mcu')
+    with pytest.raises(SimulIDEError, match='pc_time_irq_partition'):
+        validate_scenario({**base, 'pc_time_irq_partition': True}, inventory, 'mcu')
+    with pytest.raises(SimulIDEError, match='pc_time_irq_partition'):
+        validate_scenario({**base, 'pc_time_windows': [{'start_s': .1, 'end_s': .2}] * 5,
+                           'pc_time_irq_partition': True}, inventory, 'mcu')
     assert validate_scenario({**base, 'pc_time_windows': [{'start_s': .1, 'end_s': .2}],
                               'pc_time_top_limit': 2048}, inventory, 'mcu')['pc_time_top_limit'] == 2048
     assert validate_scenario({**base, 'pc_time_windows': [{'start_s': .1, 'end_s': .2}],
