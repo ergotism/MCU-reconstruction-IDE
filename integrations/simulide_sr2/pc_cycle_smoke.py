@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from core.emulator.simulide_automation import SimulIDEAutomation, validate_pc_scheduled_cycles
+from core.emulator.simulide_automation import SimulIDEAutomation, validate_pc_irq_partition
 
 
 def probe(runner: Path, circuit: Path, firmware: Path, output: Path, *,
@@ -23,7 +23,8 @@ def probe(runner: Path, circuit: Path, firmware: Path, output: Path, *,
                             for t, v in ((0, 0), (.002, 1), (.004, 0))]
                            if source_pin else []), 'channels': {channel: channel},
                 'pc_time_windows': [{'start_s': .004, 'end_s': .006} if serial
-                                    else {'start_s': .0022, 'end_s': .0032}]}
+                                    else {'start_s': .0022, 'end_s': .0032}],
+                'pc_time_irq_partition': True}
     if serial:
         scenario['serial'] = serial
     result = SimulIDEAutomation(runner, timeout_s=120).verify(
@@ -37,13 +38,13 @@ def probe(runner: Path, circuit: Path, firmware: Path, output: Path, *,
     samples = []
     for run in report['runs']:
         reply = run['response']
-        sample = validate_pc_scheduled_cycles(reply, scenario['pc_time_windows'],
+        sample = validate_pc_irq_partition(reply, scenario['pc_time_windows'],
                                               reply['flash_size_words'])['windows'][0]
         if not sample['total_steps'] or not sample['total_scheduled_cycles']:
             raise ValueError(f'{mcu} no AVR CPU steps in requested window')
         samples.append({k: sample[k] for k in ('total_steps', 'total_scheduled_cycles',
                                                'other_steps', 'other_scheduled_cycles',
-                                               'top_pcs', 'top_pc_scheduled_cycles')})
+                                               'top_pcs', 'top_pc_scheduled_cycles', 'irq_partition')})
     if samples[0] != samples[1]:
         raise ValueError(f'{mcu} same-HEX PC cycle histogram not repeatable')
     report_data = {'status': 'diagnostic_only', 'equivalence_proven': False,
@@ -54,6 +55,7 @@ def probe(runner: Path, circuit: Path, firmware: Path, output: Path, *,
                    'total_scheduled_cycles': samples[0]['total_scheduled_cycles'],
                    'other_steps': samples[0]['other_steps'],
                    'other_scheduled_cycles': samples[0]['other_scheduled_cycles'],
+                   'irq_partition': samples[0]['irq_partition'],
                    'scope': 'One independently compiled/synthetic AVR fixture, one bounded time window; '
                             'same-HEX runner repeatability, not cross-HEX I/O or physical CPU timing.'}
     (output / 'cycle-smoke.json').write_text(json.dumps(report_data, indent=2) + '\n')
