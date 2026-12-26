@@ -1882,6 +1882,20 @@ jobs:
                                           gpio['selected_output_edge_times_within_tolerance'],
                                       'variant_minus_product_edge_s': [a-b for a,b in
                                                                        zip(variant_edges, product_edges)]}
+                                  active = SimulIDEAutomation(runner, timeout_s=120).verify(
+                                      circuit, 'mega2560-63', 'atmega2560', variant, variant,
+                                      g26, out / 'identical-active-g26')
+                                  active_report = active['report']
+                                  active_timing = active_report.get('serial_timing', {})
+                                  exact_active = (active_report['matched_observations'] is True and
+                                                  active_timing.get('matched') is True and
+                                                  active_timing.get('max_delta_ps') == 0 and
+                                                  not active_report['inconclusive'])
+                                  summary['g26_active_output']['same_variant_active_repeatable'] = exact_active
+                                  summary['g26_active_output']['same_variant_uart_bytes'] = active_timing.get('compared_bytes')
+                                  if not exact_active:
+                                      summary['g26_active_output']['status'] = 'not_verified'
+                                      summary['g26_active_output']['reason'] = 'Selected active same-HEX repeatability failed'
                               else:
                                   summary['g26_active_output'] = {'status': 'not_verified',
                                                                   'reason': 'Post-ready UART/GPIO not fully observed'}
