@@ -16,4 +16,6 @@ branch_decision:
     breq .Lzero
     rjmp .Lloop
 .Lzero:
+    sbi 0x05, 0  /* visible positive control for the taken branch */
+    cbi 0x05, 0
     rjmp .Lloop
