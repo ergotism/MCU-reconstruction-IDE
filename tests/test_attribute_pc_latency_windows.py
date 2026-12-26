@@ -38,6 +38,27 @@ def test_additional_pc_ranks_get_separate_exact_flash_line_associations(tmp_path
 
 
 
+def test_bounded_scheduled_cycles_associate_only_with_exact_debug_flash(tmp_path, monkeypatch):
+    candidate, source, windows = _inputs(tmp_path)
+    row = windows['rows'][0]
+    row.update(total_scheduled_cycles=17, top_pc_scheduled_cycles=[15],
+               other_scheduled_cycles=2)
+    monkeypatch.setattr(mod, 'identical_flash', lambda a, b: True)
+    def fake(args, **_):
+        if args[0] == 'avr-addr2line':
+            return SimpleNamespace(stdout=f'f\n{source}:2\n')
+        return SimpleNamespace(stdout='')
+    monkeypatch.setattr(mod.subprocess, 'run', fake)
+    result = mod.attribute_window_lines(candidate, source, windows, tmp_path / 'cycles')
+    assert result['status'] == 'diagnostic_only'
+    assoc = result['windows'][0]['scheduled_cycle_associations']
+    assert assoc['ranked_scheduled_cycles'] == 15
+    assert assoc['mapped_cpp_scheduled_cycles'] == 15
+    assert assoc['top_cpp_scheduled_cycle_associations'][0][1] == 15
+    row['total_scheduled_cycles'] = 15
+    assert mod.attribute_window_lines(candidate, source, windows, tmp_path / 'invalid')['status'] == 'unavailable'
+
+
 def test_deeper_ranks_are_separate_and_require_exact_flash(tmp_path, monkeypatch):
     candidate, source, windows = _inputs(tmp_path)
     windows['rows'][0]['top_pcs'] = [{'pc_word': pc, 'steps': 1} for pc in range(513)]

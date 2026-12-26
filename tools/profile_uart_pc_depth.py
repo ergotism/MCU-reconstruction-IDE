@@ -9,7 +9,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from core.emulator.simulide_automation import validate_pc_time_windows, validate_uart_rx_trace
+from core.emulator.simulide_automation import validate_pc_scheduled_cycles, validate_uart_rx_trace
 from tools.attribute_pc_latency_windows import attribute_window_lines
 from tools.compare_simulide_pair import compare
 from tools.measure_uart_response_window import response_window
@@ -22,8 +22,8 @@ def assess(prior: dict, deep: dict, attribution: dict, *, original_sha: str,
     try:
         if (prior['status'] != 'diagnostic_only' or deep['status'] != 'diagnostic_only' or
                 attribution['status'] != 'diagnostic_only' or
-                prior['original_sha256'] != deep['original_sha256'] != '' or
-                prior['candidate_sha256'] != deep['candidate_sha256'] != '' or
+                prior['original_sha256'] != deep['original_sha256'] or
+                prior['candidate_sha256'] != deep['candidate_sha256'] or
                 prior['original_sha256'] != original_sha or
                 prior['candidate_sha256'] != candidate_sha or
                 attribution['candidate_sha256'] != candidate_sha or
@@ -42,27 +42,46 @@ def assess(prior: dict, deep: dict, attribution: dict, *, original_sha: str,
                     a['top_pcs'] != b['top_pcs'][:len(a['top_pcs'])] or
                     b['other_steps'] > a['other_steps'] or
                     b['other_steps'] < 0 or b['distinct_pcs'] < len(b['top_pcs']) or
-                    sum(p['steps'] for p in b['top_pcs']) + b['other_steps'] != b['total_steps']):
+                    sum(p['steps'] for p in b['top_pcs']) + b['other_steps'] != b['total_steps'] or
+                    len(b['top_pc_scheduled_cycles']) != len(b['top_pcs']) or
+                    b['total_scheduled_cycles'] != (sum(b['top_pc_scheduled_cycles']) +
+                                                    b['other_scheduled_cycles']) or
+                    b['total_scheduled_cycles'] < b['total_steps'] or
+                    b['other_scheduled_cycles'] < b['other_steps']):
                 raise ValueError(f'PC top-128/deep replay mismatch in window {index}')
             row = {k: b[k] for k in ('firmware', 'command_index', 'command', 'total_steps', 'distinct_pcs')}
             row.update(top128_other_steps=a['other_steps'],
-                       top2048_other_steps=b['other_steps'])
+                       top2048_other_steps=b['other_steps'],
+                       total_scheduled_cycles=b['total_scheduled_cycles'],
+                       top2048_ranked_scheduled_cycles=sum(b['top_pc_scheduled_cycles']),
+                       other_scheduled_cycles=b['other_scheduled_cycles'])
             if index >= 2:
                 assoc = mapped[index - 2]
                 if (assoc['command_index'] != b['command_index'] or
                         assoc['total_steps'] != b['total_steps'] or
                         assoc['other_steps_not_in_ranked_list'] != b['other_steps']):
                     raise ValueError('Candidate source mapping disagrees with PC counters')
+                cycle_assoc = assoc.get('scheduled_cycle_associations')
+                if (not isinstance(cycle_assoc, dict) or
+                        cycle_assoc['ranked_scheduled_cycles'] !=
+                        row['top2048_ranked_scheduled_cycles'] or
+                        cycle_assoc['mapped_cpp_scheduled_cycles'] >
+                        cycle_assoc['ranked_scheduled_cycles']):
+                    raise ValueError('Exact debug ELF scheduled-cycle association missing')
                 row['mapped_cpp_ranked_steps'] = assoc['mapped_cpp_steps']
+                row['mapped_cpp_scheduled_cycles'] = cycle_assoc['mapped_cpp_scheduled_cycles']
+                row['top_cpp_scheduled_cycle_associations'] = cycle_assoc[
+                    'top_cpp_scheduled_cycle_associations'][:8]
                 row['top_cpp_lines'] = assoc['top_cpp_lines'][:8]
                 row['rank_129_512'] = assoc.get('rank_129_512')
                 row['rank_513_2048'] = assoc.get('rank_513_2048')
             rows.append(row)
         result.update(status='diagnostic_only', original_sha256=original_sha,
                       candidate_sha256=candidate_sha, rows=rows,
-                      scope='Top-2048 PC step coverage of same-HEX I6/G5 UDR-to-TX replay. '
-                            'Residual unattributed; debug ELF Flash is identical. '
-                            'Not cycle cost, dynamic function ownership, parser cost or equivalence.')
+                      scope='Top-2048 PC step and scheduled AVR core-cycle coverage in same-HEX '
+                            'I6/G5 UDR-to-TX replay. Cycles include interrupt entry charged to preceding PC; '
+                            'residual unclassified; debug ELF Flash identical. Not exclusive source-line '
+                            'cost, wall-clock time, dynamic function ownership, parser cost or equivalence.')
     except (KeyError, TypeError, ValueError, IndexError) as exc:
         result['reason'] = f'{type(exc).__name__}: {exc}'[:500]
     return result
@@ -107,7 +126,7 @@ def run(root: Path) -> dict:
         if report['runs'][run_index]['request']['firmware_sha256'] != (
                 prior['original_sha256'] if run_index == 0 else prior['candidate_sha256']):
             raise ValueError('Replay request firmware SHA mismatch')
-        samples = validate_pc_time_windows(response, plan['pc_time_windows'],
+        samples = validate_pc_scheduled_cycles(response, plan['pc_time_windows'],
                                            response['flash_size_words'], top_limit=2048)['windows']
         trace = validate_uart_rx_trace(response, plan['duration_s'])
         if trace != report[f'uart_rx_{side}'] or trace['truncated'] or trace['overrun_count']:

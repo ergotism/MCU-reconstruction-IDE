@@ -3,7 +3,8 @@ from copy import deepcopy
 
 import pytest
 
-from core.emulator.simulide_automation import validate_pc_time_windows, validate_scenario
+from core.emulator.simulide_automation import (validate_pc_time_windows,
+                                              validate_pc_scheduled_cycles, validate_scenario)
 from core.emulator.simulide_controller import SimulIDEError
 
 
@@ -12,6 +13,25 @@ def _reply():
             'windows': [{'index': 0, 'total_steps': 10, 'distinct_pcs': 2,
                          'other_steps': 0, 'top_pcs': [
                              {'pc_word': 4, 'steps': 8}, {'pc_word': 6, 'steps': 2}]}]}}
+
+
+def test_scheduled_pc_cycles_are_separate_fail_closed_runner_evidence():
+    req = [{'start_s': .1, 'end_s': .2}]
+    with pytest.raises(SimulIDEError):
+        validate_pc_scheduled_cycles(_reply(), req, 1024)  # old runner cannot certify cycles
+    sample = _reply()
+    row = sample['bounded_pc_time_windows']['windows'][0]
+    row.update(total_scheduled_cycles=16, top_pc_scheduled_cycles=[12, 4],
+               other_scheduled_cycles=0)
+    assert validate_pc_scheduled_cycles(sample, req, 1024)['windows'][0]['total_scheduled_cycles'] == 16
+    for mutation in (lambda r: r.update(total_scheduled_cycles=15),
+                     lambda r: r.update(top_pc_scheduled_cycles=[7, 9]),
+                     lambda r: r.update(top_pc_scheduled_cycles=[12]),
+                     lambda r: r.update(other_scheduled_cycles=-1)):
+        invalid = deepcopy(sample)
+        mutation(invalid['bounded_pc_time_windows']['windows'][0])
+        with pytest.raises(SimulIDEError):
+            validate_pc_scheduled_cycles(invalid, req, 1024)
 
 
 def test_sparse_pc_histogram_contract():

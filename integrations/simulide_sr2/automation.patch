@@ -277,10 +277,10 @@ index d7b8571..ee35201 100644
  
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..c4d86cc
+index 0000000..f93f106
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,816 @@
+@@ -0,0 +1,830 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -617,7 +617,9 @@ index 0000000..c4d86cc
 +        timeWindowBounds.append(qMakePair(ps(start), ps(end)));
 +    }
 +    QVector<QHash<quint32,quint64>> timeWindowPcs(timeWindowBounds.size());
++    QVector<QHash<quint32,quint64>> timeWindowPcCycles(timeWindowBounds.size());
 +    QVector<quint64> timeWindowSteps(timeWindowBounds.size(), 0);
++    QVector<quint64> timeWindowCycles(timeWindowBounds.size(), 0);
 +    quint64 observedCpuSteps = 0;
 +    // Stop at the first selected USART0 RXEN transition; no command timing changes.
 +    QHash<quint32,quint64> preRxenPcCounts;
@@ -750,6 +752,12 @@ index 0000000..c4d86cc
 +                if (at >= timeWindowBounds[i].first && at < timeWindowBounds[i].second) {
 +                    ++timeWindowSteps[i];
 +                    ++timeWindowPcs[i][previousPcWord];
++                    // Scheduled AVR cyclesDone includes any interrupt entry
++                    // performed in this CPU step; PC is before the step. This
++                    // is not exclusive function time or external wall time.
++                    const quint64 cycles = quint64(qMax(1, selected->cyclesDone));
++                    timeWindowCycles[i] += cycles;
++                    timeWindowPcCycles[i][previousPcWord] += cycles;
 +                }
 +            }
 +        }
@@ -1016,16 +1024,22 @@ index 0000000..c4d86cc
 +                                                       const QPair<quint32,quint64>& b) {
 +                return a.second != b.second ? a.second > b.second : a.first < b.first;
 +            });
-+            QJsonArray top;
-+            quint64 shown = 0;
++            QJsonArray top, topCycles;
++            quint64 shown = 0, shownCycles = 0;
 +            for (int j=0; j<ranked.size() && j<pcTimeTopLimit; ++j) {
 +                if (ranked[j].first >= selected->flashSize()) return fail("Window PC outside loaded Flash");
++                const quint64 cycles = timeWindowPcCycles[i].value(ranked[j].first);
 +                top.append(QJsonObject{{"pc_word", int(ranked[j].first)},
 +                                       {"steps", double(ranked[j].second)}});
++                topCycles.append(double(cycles));
 +                shown += ranked[j].second;
++                shownCycles += cycles;
 +            }
 +            results.append(QJsonObject{{"index", i}, {"total_steps", double(timeWindowSteps[i])},
 +                {"distinct_pcs", ranked.size()}, {"other_steps", double(timeWindowSteps[i] - shown)},
++                {"total_scheduled_cycles", double(timeWindowCycles[i])},
++                {"top_pc_scheduled_cycles", topCycles},
++                {"other_scheduled_cycles", double(timeWindowCycles[i] - shownCycles)},
 +                {"top_pcs", top}});
 +        }
 +        QJsonObject windowReply{{"requested", timeWindowRequest}, {"windows", results},

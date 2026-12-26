@@ -148,8 +148,8 @@ jobs:
             echo "::error title=I6/G5 UART boundaries NOT_VERIFIED::$(tail -n 12 evidence/uart-command-latency.log | tr '\n' ' ' | cut -c1-2800)"
           fi
           if test -f evidence/uart-command-pc/deep/summary.json; then
-            echo "::notice title=I6/G5 top-2048 own-HEX PC coverage (NOT cycles)::$(jq -c '{status,rows: [.rows[] | {firmware,command,total_steps,top128_other_steps,top2048_other_steps,distinct_pcs,mapped_cpp_ranked_steps}],reason}' evidence/uart-command-pc/deep/summary.json | cut -c1-2200)"
-            echo "::notice title=I6/G5 top-2048 C++ associations (NOT line costs)::$(jq -c '[.rows[] | select(.firmware == "reconstructed") | {command,top_cpp_lines: .top_cpp_lines[:8],rank_129_512: {ranked_pc_steps: .rank_129_512.ranked_pc_steps,top_cpp_lines: .rank_129_512.top_cpp_lines[:4]},rank_513_2048: {ranked_pc_steps: .rank_513_2048.ranked_pc_steps,top_cpp_lines: .rank_513_2048.top_cpp_lines[:4]}}]' evidence/uart-command-pc/deep/summary.json | cut -c1-3000)"
+            echo "::notice title=I6/G5 top-2048 own-HEX PC and AVR scheduled cycles (NOT source cost)::$(jq -c '{status,rows: [.rows[] | {firmware,command,total_steps,top128_other_steps,top2048_other_steps,distinct_pcs,total_scheduled_cycles,top2048_ranked_scheduled_cycles,other_scheduled_cycles,mapped_cpp_ranked_steps,mapped_cpp_scheduled_cycles}],reason}' evidence/uart-command-pc/deep/summary.json | cut -c1-2200)"
+            echo "::notice title=I6/G5 top-2048 C++ associations (NOT line costs)::$(jq -c '[.rows[] | select(.firmware == "reconstructed") | {command,top_cpp_scheduled_cycle_associations: .top_cpp_scheduled_cycle_associations[:8],top_cpp_lines: .top_cpp_lines[:4],rank_129_512: {ranked_pc_steps: .rank_129_512.ranked_pc_steps,top_cpp_lines: .rank_129_512.top_cpp_lines[:4]},rank_513_2048: {ranked_pc_steps: .rank_513_2048.ranked_pc_steps,top_cpp_lines: .rank_513_2048.top_cpp_lines[:4]}}]' evidence/uart-command-pc/deep/summary.json | cut -c1-3000)"
           elif test -f evidence/uart-command-pc-deep.log; then
             echo "::error title=I6/G5 top-2048 PC NOT_VERIFIED::$(tail -n 12 evidence/uart-command-pc-deep.log | tr '\n' ' ' | cut -c1-2400)"
           fi
@@ -1564,9 +1564,11 @@ jobs:
           summary = json.loads((Path(os.environ['RUNNER_TEMP']) / 'uart-command-pc/deep/summary.json').read_text())
           if summary['status'] != 'diagnostic_only':
               raise SystemExit('I6/G5 top-2048 PC replay NOT_VERIFIED: ' + str(summary.get('reason')))
-          print('::notice title=I6/G5 extended PC coverage (NOT cycle costs)::' +
+              print('::notice title=I6/G5 extended PC and scheduled AVR cycles (NOT exclusive line costs)::' +
                 json.dumps([{k: x[k] for k in ('firmware', 'command', 'total_steps',
-                           'top128_other_steps', 'top2048_other_steps', 'distinct_pcs')}
+                           'top128_other_steps', 'top2048_other_steps', 'distinct_pcs',
+                           'total_scheduled_cycles', 'top2048_ranked_scheduled_cycles',
+                           'other_scheduled_cycles')}
                            for x in summary['rows']], separators=(',', ':'))[:2400])
           PY
       - name: Probe terminal command and selected connected GPIO output

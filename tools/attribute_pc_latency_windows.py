@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import subprocess
 from pathlib import Path
 
@@ -60,6 +61,24 @@ def attribute_window_lines(candidate: Path, source: Path, windows: dict, output:
                 additional = ranked[512:2048]
                 deep = attribute_lines(additional, [locations[item['pc_word']] for item in additional],
                                        source_text, source_filename=source.name)
+            scheduled = None
+            if 'top_pc_scheduled_cycles' in row:
+                counts = row['top_pc_scheduled_cycles']
+                if (len(counts) != len(ranked) or
+                        any(type(c) not in (int, float) or not math.isfinite(c) or
+                            int(c) != c or c < pc['steps'] for c, pc in zip(counts, ranked)) or
+                        row['other_scheduled_cycles'] < row['other_steps'] or
+                        sum(counts) + row['other_scheduled_cycles'] != row['total_scheduled_cycles']):
+                    raise ValueError('Incomplete PC scheduled-cycle histogram')
+                cycle_ranked = [{'pc_word': pc['pc_word'], 'steps': count}
+                                for pc, count in zip(ranked, counts)]
+                cycle_assoc = attribute_lines(cycle_ranked,
+                                             [locations[item['pc_word']] for item in ranked],
+                                             source_text, source_filename=source.name)
+                scheduled = {'ranked_scheduled_cycles': cycle_assoc['ranked_pc_steps'],
+                             'mapped_cpp_scheduled_cycles': cycle_assoc['mapped_cpp_steps'],
+                             'unmapped_ranked_scheduled_cycles': cycle_assoc['unmapped_steps'],
+                             'top_cpp_scheduled_cycle_associations': cycle_assoc['top_cpp_lines'][:8]}
             selected.append({'command_index': row['command_index'],
                              'total_steps': row['total_steps'],
                              'other_steps_not_in_top_128': row['other_steps'] if len(ranked) <= 128 else None,
@@ -70,6 +89,7 @@ def attribute_window_lines(candidate: Path, source: Path, windows: dict, output:
                              'unmapped_ranked_steps': attribution['unmapped_steps'],
                              'top_ir_addresses': attribution['top_ir_addresses'][:8],
                              'top_cpp_lines': attribution['top_cpp_lines'][:8],
+                             **({'scheduled_cycle_associations': scheduled} if scheduled is not None else {}),
                              **({'rank_129_512': {
                                  'ranked_pc_steps': tail['ranked_pc_steps'],
                                  'mapped_cpp_steps': tail['mapped_cpp_steps'],

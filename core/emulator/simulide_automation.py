@@ -141,6 +141,30 @@ def validate_pc_time_windows(reply: dict, requested: list[dict], flash_words: in
     return value
 
 
+def validate_pc_scheduled_cycles(reply: dict, requested: list[dict], flash_words: int,
+                                 *, top_limit: int = 128) -> dict:
+    """Validate per-step AVR scheduled cycles on exactly the ranked PC windows.
+
+    cyclesDone comes from the pinned SimulIDE AVR core *after* interrupt entry;
+    entry overhead can be charged to the preceding PC. It is not elapsed
+    wall-clock time, exclusive source-line cost or a hardware cycle proof.
+    """
+    value = validate_pc_time_windows(reply, requested, flash_words, top_limit=top_limit)
+    for row in value['windows']:
+        cycles = row.get('total_scheduled_cycles')
+        other = row.get('other_scheduled_cycles')
+        ranked = row.get('top_pc_scheduled_cycles')
+        if (not isinstance(ranked, list) or len(ranked) != len(row['top_pcs']) or
+                any(type(v) not in (int, float) or not math.isfinite(v) or int(v) != v or
+                    not 0 <= v < 2**53 for v in [cycles, other, *ranked])):
+            raise SimulIDEError('Runner не подтвердил ограниченные AVR-циклы PC.')
+        if (sum(ranked) + other != cycles or cycles < row['total_steps'] or
+                other < row['other_steps'] or
+                any(c < p['steps'] for c, p in zip(ranked, row['top_pcs']))):
+            raise SimulIDEError('Неверный баланс AVR-циклов PC.')
+    return value
+
+
 def validate_flash_pc_watch(reply: dict, addresses: list[int], duration_s: float,
                             serial_inputs: list[dict]) -> dict:
     """Attest bounded per-HEX PC samples, not dynamic function-call identity."""
