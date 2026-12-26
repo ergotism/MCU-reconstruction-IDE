@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections import Counter
 import subprocess
 from pathlib import Path
 
@@ -39,7 +40,7 @@ def attribute_window_lines(candidate: Path, source: Path, windows: dict, output:
         if (max_pcs not in (4096, 32768) or not pcs or len(pcs) > max_pcs or
                 any(type(pc) is not int or pc < 0 for pc in pcs)):
             raise ValueError('Unbounded or invalid candidate PC list')
-        locations = {}
+        locations, functions = {}, {}
         for offset in range(0, len(pcs), 1024):
             batch = pcs[offset:offset + 1024]
             response = subprocess.run([addr2line, '-f', '-C', '-e', str(elf),
@@ -49,6 +50,7 @@ def attribute_window_lines(candidate: Path, source: Path, windows: dict, output:
             if len(lines) != len(batch) * 2:
                 raise ValueError('addr2line did not return a function/location for each PC batch')
             locations.update(zip(batch, lines[1::2]))
+            functions.update(zip(batch, lines[0::2]))
         source_text = source.read_text(encoding='utf-8')
         selected = []
         for row in rows:
@@ -79,10 +81,21 @@ def attribute_window_lines(candidate: Path, source: Path, windows: dict, output:
                 cycle_assoc = attribute_lines(cycle_ranked,
                                              [locations[item['pc_word']] for item in ranked],
                                              source_text, source_filename=source.name)
+                named = Counter()
+                for pc, count in zip(ranked, counts):
+                    function = functions[pc['pc_word']]
+                    if not isinstance(function, str) or not function or len(function) > 200:
+                        raise ValueError('Invalid bounded addr2line function name')
+                    named[function] += int(count)
+                if sum(named.values()) != sum(counts) or len(named) > 1024:
+                    raise ValueError('Unbounded function labels or lost scheduled cycles')
                 scheduled = {'ranked_scheduled_cycles': cycle_assoc['ranked_pc_steps'],
                              'mapped_cpp_scheduled_cycles': cycle_assoc['mapped_cpp_steps'],
                              'unmapped_ranked_scheduled_cycles': cycle_assoc['unmapped_steps'],
-                             'top_cpp_scheduled_cycle_associations': cycle_assoc['top_cpp_lines'][:8]}
+                             'top_cpp_scheduled_cycle_associations': cycle_assoc['top_cpp_lines'][:8],
+                             'function_scheduled_cycle_associations':
+                                 [[function, cycles] for function, cycles in named.most_common()]}
+
             selected.append({'command_index': row['command_index'],
                              'total_steps': row['total_steps'],
                              'other_steps_not_in_top_128': row['other_steps'] if len(ranked) <= 128 else None,

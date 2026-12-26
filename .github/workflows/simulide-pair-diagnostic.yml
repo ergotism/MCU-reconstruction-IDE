@@ -156,6 +156,7 @@ jobs:
           fi
           if test -f evidence/uart-command-pc/full/source-summary.json; then
             echo "::notice title=I6/G5 full-PC exact-Flash source associations (NOT costs)::$(jq -c '{status,rows: [.rows[] | {command,total_scheduled_cycles,mapped_cpp_scheduled_cycles,unmapped_scheduled_cycles,top_cpp_scheduled_cycle_associations: .top_cpp_scheduled_cycle_associations[:5]}]}' evidence/uart-command-pc/full/source-summary.json | cut -c1-2700)"
+            echo "::notice title=I6/G5 complete PC function labels (NOT exclusive costs)::$(jq -c '[.rows[] | {command,total_scheduled_cycles,top_functions: .function_scheduled_cycle_associations[:12]}]' evidence/uart-command-pc/full/source-summary.json | cut -c1-3200)"
           elif test -f evidence/uart-command-pc-full-source.log; then
             echo "::error title=I6/G5 full-PC C++ mapping NOT_VERIFIED::$(tail -n 12 evidence/uart-command-pc-full-source.log | tr '\n' ' ' | cut -c1-2100)"
           fi
@@ -1650,9 +1651,13 @@ jobs:
                       cycles.get('ranked_scheduled_cycles') != row['total_scheduled_cycles'] or
                       source['other_steps_not_in_ranked_list'] != 0):
                   raise SystemExit('Full source mapping lost PC/cycle coverage or ordering')
+              functions = cycles['function_scheduled_cycle_associations']
+              if sum(item[1] for item in functions) != row['total_scheduled_cycles']:
+                  raise SystemExit('Full function-label buckets do not partition scheduled cycles')
               rows.append({'command': row['command'], 'total_scheduled_cycles': row['total_scheduled_cycles'],
                            'mapped_cpp_scheduled_cycles': cycles['mapped_cpp_scheduled_cycles'],
                            'unmapped_scheduled_cycles': cycles['unmapped_ranked_scheduled_cycles'],
+                           'function_scheduled_cycle_associations': functions,
                            'top_cpp_scheduled_cycle_associations': cycles['top_cpp_scheduled_cycle_associations'][:8]})
           finding = {'status': 'diagnostic_only', 'equivalence_proven': False,
                      'candidate_sha256': summary['candidate_sha256'],
@@ -1661,9 +1666,10 @@ jobs:
                        'associations; interrupt entry can be charged to previous PC, unmapped lines explicit; '
                        'not exclusive function costs, physical timing or all-I/O equivalence.'}
           (out / 'source-summary.json').write_text(json.dumps(finding, indent=2) + '\n')
-          print('Full I6/G5 source association (NOT function costs):', finding)
+              print('Full I6/G5 source association (NOT function costs):', finding)
           PY
           echo "::notice title=I6/G5 full-PC source associations (NOT exclusive costs)::$(jq -c '{candidate_sha256,rows: [.rows[] | {command,total_scheduled_cycles,mapped_cpp_scheduled_cycles,unmapped_scheduled_cycles,top_cpp_scheduled_cycle_associations: .top_cpp_scheduled_cycle_associations[:6]}]}' "$RUNNER_TEMP/uart-command-pc/full/source-summary.json" | cut -c1-3300)"
+          echo "::notice title=I6/G5 complete PC function labels (NOT call stack or exclusive costs)::$(jq -c '[.rows[] | {command,total_scheduled_cycles,top_functions: .function_scheduled_cycle_associations[:12]}]' "$RUNNER_TEMP/uart-command-pc/full/source-summary.json" | cut -c1-3200)"
       - name: Probe terminal command and selected connected GPIO output
         env:
           QT_QPA_PLATFORM: offscreen

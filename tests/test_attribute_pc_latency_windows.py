@@ -58,6 +58,8 @@ def test_large_exact_flash_pc_mapping_is_batched_and_bounded(tmp_path, monkeypat
     assert mapped['status'] == 'diagnostic_only'
     assert calls == [1024, 1]
     assert mapped['windows'][0]['scheduled_cycle_associations']['mapped_cpp_scheduled_cycles'] == 2050
+    assert mapped['windows'][0]['scheduled_cycle_associations'][
+        'function_scheduled_cycle_associations'] == [['f', 2050]]
     assert mod.attribute_window_lines(candidate, source, windows, tmp_path / 'invalid',
                                       max_pcs=32769)['status'] == 'unavailable'
 
