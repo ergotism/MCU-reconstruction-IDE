@@ -1760,6 +1760,7 @@ jobs:
           python - <<'PY' > "$RUNNER_TEMP/dead-sreg-trial.log" 2>&1
           import hashlib, json, os
           from pathlib import Path
+          from core.emulator.simulide_automation import SimulIDEAutomation
           from tools.compare_simulide_pair import compare
           from tools.measure_uart_response_window import response_window
           from tools.probe_avr_dead_sreg_capture import omit_dead_sreg_capture
@@ -1821,6 +1822,21 @@ jobs:
                                                               r['original']['start_ps'] for r in selections],
                                      product_first_response_shift_ps=[r['candidate_minus_reference_start_ps']
                                                                       for r in baseline['command_response_windows']])
+                      same = SimulIDEAutomation(runner, timeout_s=120).verify(
+                          circuit, 'mega2560-63', 'atmega2560', variant, variant,
+                          plan, out / 'identical')
+                      same_report = same['report']
+                      timing = same_report.get('serial_timing', {})
+                      exact_tx = (same_report.get('serial_matched') is True and
+                                  timing.get('matched') is True and
+                                  timing.get('max_delta_ps') == 0 and
+                                  same_report.get('serial_original_time_ps') ==
+                                  same_report.get('serial_reconstructed_time_ps'))
+                      summary['same_variant_exact_tx_repeatable'] = exact_tx
+                      summary['same_variant_vcd_inconclusive'] = same_report['inconclusive']
+                      if not exact_tx:
+                          summary['status'] = 'not_verified'
+                          summary['reason'] = 'Same variant HEX exact TX repeatability failed'
                   else:
                       summary['reason'] = 'Variant lacked post-ready complete RX or matching UART text'
               else:
