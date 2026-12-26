@@ -81,6 +81,7 @@ def run(root: Path) -> dict:
     for index in (2, 3):
         observations = counters[0][index]
         grouped = {}
+        records = []
         for selected, decision in zip(selection['branches'], observations):
             if (decision['pc_word'] != selected['pc_word'] or
                     decision['opcode_word'] != selected['opcode_word']):
@@ -90,10 +91,14 @@ def run(root: Path) -> dict:
             group['taken'] += decision['taken']
             group['fallthrough'] += decision['fallthrough']
             group['selected_pcs'] += 1
+            records.append({**selected, 'taken': decision['taken'],
+                            'fallthrough': decision['fallthrough']})
         rows.append({'command_index': index - 2, 'command': ('I6', 'G5 S1000')[index - 2],
                      'total_steps': old_candidate['windows'][index]['total_steps'],
                      'total_scheduled_cycles': old_candidate['windows'][index]['total_scheduled_cycles'],
-                     'helper_brxx': grouped, 'branch_decisions': observations})
+                     'helper_brxx': grouped, 'branch_decisions': records,
+                     'top_observed_brxx': sorted(records,
+                        key=lambda x: (-(x['taken'] + x['fallthrough']), x['pc_word']))[:8]})
     result = {'status': 'diagnostic_only', 'equivalence_proven': False,
               'candidate_sha256': selection['candidate_sha256'],
               'same_hex_exact_repeat': True, 'rows': rows,

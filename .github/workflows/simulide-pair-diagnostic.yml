@@ -166,6 +166,7 @@ jobs:
           fi
           if test -f evidence/uart-command-pc/full/branch-replay/summary.json; then
             echo "::notice title=I6/G5 exact-Flash helper BRxx decisions (NOT memory regions/costs)::$(jq -c '{candidate_sha256,same_hex_exact_repeat,rows: [.rows[] | {command,total_steps,helper_brxx}]}' evidence/uart-command-pc/full/branch-replay/summary.json | cut -c1-2300)"
+            echo "::notice title=I6/G5 most visited helper BRxx PCs (NOT data regions)::$(jq -c '[.rows[] | {command,top_observed_brxx}]' evidence/uart-command-pc/full/branch-replay/summary.json | cut -c1-2800)"
           elif test -f evidence/uart-helper-branch-paths.log; then
             echo "::error title=I6/G5 helper BRxx path probe NOT_VERIFIED::$(tail -n 13 evidence/uart-helper-branch-paths.log | tr '\n' ' ' | cut -c1-2600)"
           fi
@@ -1719,6 +1720,7 @@ jobs:
             exit 1
           fi
           echo "::notice title=I6/G5 selected mem_read/write BRxx decisions (NOT memory regions or costs)::$(jq -c '{candidate_sha256,same_hex_exact_repeat,rows: [.rows[] | {command,total_steps,helper_brxx}]}' "$RUNNER_TEMP/uart-command-pc/full/branch-replay/summary.json" | cut -c1-2300)"
+          echo "::notice title=I6/G5 most visited exact-Flash BRxx PCs (NOT SRAM/SFR classes)::$(jq -c '[.rows[] | {command,top_observed_brxx}]' "$RUNNER_TEMP/uart-command-pc/full/branch-replay/summary.json" | cut -c1-2800)"
       - name: Probe isolated out-of-line mem_read O2 on post-ready I6/G5
         env:
           QT_QPA_PLATFORM: offscreen
