@@ -64,8 +64,16 @@ def run(root: Path) -> dict:
                                            raw['flash_size_words'],
                                            selection['pc_time_branch_words'], top_limit=16384)['windows']
         for old, new in zip(old_candidate['windows'], windows):
-            if {key: value for key, value in new.items() if key != 'branch_watch'} != old:
-                raise ValueError('Branch replay changed previously attested PC/IRQ budget')
+            comparable = {key: value for key, value in new.items() if key != 'branch_watch'}
+            # Qt QHash iteration order of named ISR buckets is not stable
+            # between fresh runner processes. Their validated totals are.
+            for value in (old, comparable):
+                value['irq_partition']['irq_interior'].sort(key=lambda entry: entry['name'])
+            if comparable != old:
+                changed = [key for key in sorted(set(old) | set(comparable))
+                           if old.get(key) != comparable.get(key)]
+                raise ValueError('Branch replay changed attested PC/IRQ budget fields: '
+                                 + str(changed[:12]))
         counters.append([[x for x in row['branch_watch']] for row in windows])
     if counters[0] != counters[1]:
         raise ValueError('Same-HEX BRxx outcomes not repeatable')
