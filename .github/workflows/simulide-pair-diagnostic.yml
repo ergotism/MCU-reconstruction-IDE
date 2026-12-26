@@ -30,6 +30,8 @@ on:
       - 'tests/test_measure_uart_response_window.py'
       - 'tools/segment_uart_tx_path.py'
       - 'tests/test_segment_uart_tx_path.py'
+      - 'tools/measure_uart_rx_irq_window.py'
+      - 'tests/test_measure_uart_rx_irq_window.py'
       - 'tests/test_simulide_pc_time_windows.py'
       - 'integrations/simulide_sr2/convey15_flash_watch.json'
       - 'tools/compare_indirect_startup.py'
@@ -86,6 +88,8 @@ on:
       - 'tests/test_terminal_scenarios.py'
       - 'core/analysis/ir_cpp_runtime.py'
       - 'tools/profile_avr_reconstruction.py'
+      - 'tools/audit_avr_register_sharing.py'
+      - 'tests/test_audit_avr_register_sharing.py'
       - 'tools/verify_generated_build.py'
       - 'tests/test_verify_generated_build.py'
       - 'core/cpp_compiler.py'
@@ -148,6 +152,9 @@ jobs:
             echo "::notice title=Post-marker G26 typed terminal and UART timing (NOT equivalence)::$(jq -c . evidence/g26-terminal-draft/summary.json | cut -c1-3400)"
           elif test -f evidence/g26-terminal-draft.log; then
             echo "::error title=Post-marker G26 typed terminal NOT_VERIFIED::$(tail -n 12 evidence/g26-terminal-draft.log | tr '\n' ' ' | cut -c1-2500)"
+          fi
+          if test -f evidence/info-speed-terminal-draft/rx-irq-window.json; then
+            echo "::notice title=I6/G5 RX ISR overlap during UDR-to-TX (NOT other IRQ)::$(jq -c . evidence/info-speed-terminal-draft/rx-irq-window.json | cut -c1-2200)"
           fi
           if test -f evidence/info-speed-terminal-draft/summary.json; then
             echo "::notice title=Post-marker I6/G5 response windows (NOT parser costs)::$(jq -c '{first_input_s,uart_bytes_match,full_uart_timing,post_input_uart_timing,command_response_windows,uart_path_candidate_minus_original_ps,mismatch_count}' evidence/info-speed-terminal-draft/summary.json | cut -c1-4000)"
@@ -227,7 +234,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_profile_pc_latency_windows.py tests/test_subdivide_pc_latency_windows.py tests/test_attribute_pc_latency_windows.py tests/test_probe_avr_stack_inline.py tests/test_probe_gpio_quiet.py tests/test_measure_uart_response_window.py tests/test_segment_uart_tx_path.py tests/test_verify_generated_build.py tests/test_cpp_build_freshness_contract.py tests/test_simulide_pc_time_windows.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_ir_io_access_audit.py tests/test_ir_standalone_contract.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
+          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_profile_avr_reconstruction.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_profile_pc_latency_windows.py tests/test_subdivide_pc_latency_windows.py tests/test_attribute_pc_latency_windows.py tests/test_probe_avr_stack_inline.py tests/test_probe_gpio_quiet.py tests/test_measure_uart_response_window.py tests/test_segment_uart_tx_path.py tests/test_measure_uart_rx_irq_window.py tests/test_verify_generated_build.py tests/test_cpp_build_freshness_contract.py tests/test_simulide_pc_time_windows.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_audit_avr_register_sharing.py tests/test_ir_io_access_audit.py tests/test_ir_standalone_contract.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
             tail -n 110 "$RUNNER_TEMP/host-tests.log"
             echo "::error title=Host tests failed::$(tail -n 45 "$RUNNER_TEMP/host-tests.log" | tr '\n' ' ' | cut -c1-3800)"
             exit 1
@@ -302,6 +309,13 @@ jobs:
               json.dumps(attestation, indent=2) + '\n')
           print(f'::notice title=Fresh product build identity (NOT equivalence)::'
                 f'{json.dumps(attestation, sort_keys=True)}')
+          sharing = json.loads((root / 'current-candidate/diagnostic.json').read_text())['register_sharing']
+          if sharing['status'] != 'static_diagnostic_only':
+              raise SystemExit('Register-sharing report missing or invalid')
+          print(f'::notice title=Virtual-register locality warning (NOT optimization)::'
+                f'multi-function={sharing["registers_touched_in_multiple_functions"]}; '
+                f'reset+ISR={sharing["registers_touched_on_reset_and_isr_paths"]}; '
+                'no safe-local or cost inference')
           print(f'::notice title=Stack map identity::same HEX={matches}, '
                 f'status={summary["status"]}, symbols={summary.get("candidate_symbol_count")}, '
                 f'candidate static SRAM end excl={summary.get("ram_static_end_exclusive")}, '
@@ -1664,6 +1678,7 @@ jobs:
           from pathlib import Path
           from tools.summarize_simulide_baseline import summarize_run
           from tools.segment_uart_tx_path import write_segmentation
+          from tools.measure_uart_rx_irq_window import write_rx_irq_window
           from tools.verify_terminal_draft import verify_terminal_draft
           root = Path(os.environ['RUNNER_TEMP'])
           out = root / 'info-speed-terminal-draft'
@@ -1691,6 +1706,9 @@ jobs:
           path = write_segmentation(measured, report, windows, out / 'uart-path.json')
           if path['status'] != 'diagnostic_only':
               raise SystemExit(f'I6/G5 RX/read/TX-write/terminal boundaries NOT_VERIFIED: {path.get("reason")}')
+          irq_window = write_rx_irq_window(measured, report, windows, out / 'rx-irq-window.json')
+          print(f'::notice title=I6/G5 bounded RX ISR overlap (NOT parser cost)::'
+                f'{json.dumps(irq_window, separators=(",", ":"))[:2400]}')
           readiness = json.loads(Path(result['readiness_path']).read_text())
           scheduled = json.loads(Path(result['scenario_path']).read_text())
           if (report['serial_matched'] is not True or

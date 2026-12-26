@@ -62,7 +62,9 @@ def test_unsupported_ir_does_not_create_a_candidate(tmp_path):
     firmware = tmp_path / "input.hex"
     firmware.write_text(":00000001FF\n")
     fake_program = SimpleNamespace(
-        records={0: {"mnemonic": "nop"}}, functions={0: object()}, problems=[],
+        records={0: {"mnemonic": "nop", "register_reads": [], "register_writes": []}},
+        functions={0: SimpleNamespace(name="reset", addresses=[0])}, problems=[],
+        reset_address=0, vectors=[],
         report=SimpleNamespace(unresolved_transfers=[], truncated=False),
         callees_of=lambda entry: set(),
     )

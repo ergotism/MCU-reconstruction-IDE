@@ -9,6 +9,8 @@ on:
     paths:
       - '.github/workflows/avr-reconstruction-diagnostic.yml'
       - 'tools/profile_avr_reconstruction.py'
+      - 'tools/audit_avr_register_sharing.py'
+      - 'tests/test_audit_avr_register_sharing.py'
       - 'core/analysis/**'
       - 'core/backends/avr_backend.py'
       - 'core/cpp_compiler.py'
@@ -57,6 +59,13 @@ jobs:
           from pathlib import Path
           report = json.loads((Path(os.environ['RUNNER_TEMP']) / 'reconstruction-diagnostic/diagnostic.json').read_text())
           print('Reconstruction diagnostic status:', report['status'])
+          sharing = report.get('register_sharing')
+          if sharing:
+              print('::notice title=IR register sharing (NOT safe locals)::'
+                    f'functions={sharing["function_count"]}, '
+                    f'multi-function={sharing["registers_touched_in_multiple_functions"]}, '
+                    f'reset+ISR={sharing["registers_touched_on_reset_and_isr_paths"]}; '
+                    'static use only; no speedup or runtime path proof')
           if report['status'] == 'blocked':
               reasons = ', '.join(f'{count}x {reason}' for reason, count in report['unsupported_reasons'].items())
               problems = '; '.join(report['emitter_problems'][:3])
