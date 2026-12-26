@@ -135,6 +135,25 @@ jobs:
             echo "::error title=Mega UART smoke::$(tail -n 10 "$RUNNER_TEMP/uart-smoke.log" | tr '\n' ' ' | cut -c1-1300)"
             exit 1
           fi
+      - name: Check selected PC cycle counters on independent 328P and Mega HEX fixtures
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          runner="$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide"
+          python integrations/simulide_sr2/pc_cycle_smoke.py \
+            --runner "$runner" --circuit "$RUNNER_TEMP/avr-smoke/circuit.sim1" \
+            --firmware "$RUNNER_TEMP/avr-smoke/normal.hex" \
+            --output "$RUNNER_TEMP/pc-cycle-smoke/328p" \
+            --mcu atmega328p --circ-id mega328-109 --channel mega328-109-PORTB0
+          python integrations/simulide_sr2/pc_cycle_smoke.py \
+            --runner "$runner" --circuit "$RUNNER_TEMP/uart-smoke/circuit.sim1" \
+            --firmware "$RUNNER_TEMP/uart-hex/uart-0.hex" \
+            --output "$RUNNER_TEMP/pc-cycle-smoke/mega" \
+            --mcu atmega2560 --circ-id mega2560-63 --channel mega2560-63-PORTE1 \
+            --serial-terminal-id SerialTerm-901
+          echo "::notice title=Independent AVR same-HEX cycle histograms (NOT cross-HEX equivalence)::$(jq -sc '[.[] | {mcu,total_steps,total_scheduled_cycles,other_steps,other_scheduled_cycles,same_hex_cycle_histogram_repeatable}]' "$RUNNER_TEMP/pc-cycle-smoke/328p/cycle-smoke.json" "$RUNNER_TEMP/pc-cycle-smoke/mega/cycle-smoke.json" | cut -c1-1300)"
       - name: Fetch pinned convey15 reference HEX from successful source-build job
         uses: actions/download-artifact@v4
         with:
@@ -168,6 +187,7 @@ jobs:
           name: sr2-avr-smoke-reports
           path: |
             ${{ runner.temp }}/avr-smoke/**
+            ${{ runner.temp }}/pc-cycle-smoke/**
             ${{ runner.temp }}/mega-smoke/**
             ${{ runner.temp }}/uart-smoke/**
             ${{ runner.temp }}/convey15-smoke/**
