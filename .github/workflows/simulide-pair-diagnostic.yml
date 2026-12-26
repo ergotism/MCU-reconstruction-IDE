@@ -154,6 +154,11 @@ jobs:
           if test -f evidence/uart-command-pc/deep/cycle-delta-audit.json; then
             echo "::notice title=I6/G5 scheduled cycle/time differential accounting (NOT physical calibration)::$(jq -c '{status,common_offset_cycles,differences,reason}' evidence/uart-command-pc/deep/cycle-delta-audit.json | cut -c1-1900)"
           fi
+          if test -f evidence/uart-command-pc/full/helper-entry-pcs.json; then
+            echo "::notice title=I6/G5 helper symbol entry-PC visits (NOT calls)::$(jq -c '{candidate_sha256,rows}' evidence/uart-command-pc/full/helper-entry-pcs.json | cut -c1-2100)"
+          elif test -f evidence/uart-helper-entry-pcs.log; then
+            echo "::error title=I6/G5 helper symbol entry PCs NOT_VERIFIED::$(tail -n 10 evidence/uart-helper-entry-pcs.log | tr '\n' ' ' | cut -c1-2000)"
+          fi
           if test -f evidence/uart-command-pc/full/source-summary.json; then
             echo "::notice title=I6/G5 full-PC exact-Flash source associations (NOT costs)::$(jq -c '{status,rows: [.rows[] | {command,total_scheduled_cycles,mapped_cpp_scheduled_cycles,unmapped_scheduled_cycles,top_cpp_scheduled_cycle_associations: .top_cpp_scheduled_cycle_associations[:5]}]}' evidence/uart-command-pc/full/source-summary.json | cut -c1-2700)"
             echo "::notice title=I6/G5 complete PC function labels (NOT exclusive costs)::$(jq -c '[.rows[] | {command,total_scheduled_cycles,top_functions: .function_scheduled_cycle_associations[:12]}]' evidence/uart-command-pc/full/source-summary.json | cut -c1-3200)"
@@ -1674,6 +1679,20 @@ jobs:
           PY
           echo "::notice title=I6/G5 full-PC source associations (NOT exclusive costs)::$(jq -c '{candidate_sha256,rows: [.rows[] | {command,total_scheduled_cycles,mapped_cpp_scheduled_cycles,unmapped_scheduled_cycles,top_cpp_scheduled_cycle_associations: .top_cpp_scheduled_cycle_associations[:6]}]}' "$RUNNER_TEMP/uart-command-pc/full/source-summary.json" | cut -c1-3300)"
           echo "::notice title=I6/G5 complete PC function labels (NOT call stack or exclusive costs)::$(jq -c '[.rows[] | {command,total_scheduled_cycles,top_functions: .function_scheduled_cycle_associations[:12]}]' "$RUNNER_TEMP/uart-command-pc/full/source-summary.json" | cut -c1-3200)"
+      - name: Count exact-Flash helper entry-PC executions, not function costs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' > "$RUNNER_TEMP/uart-helper-entry-pcs.log" 2>&1
+          import json, os
+          from pathlib import Path
+          from tools.measure_avr_helper_entry_pcs import run
+          result = run(Path(os.environ['RUNNER_TEMP']))
+          if result['status'] != 'diagnostic_only':
+              raise SystemExit('Helper entry PCs NOT_VERIFIED: ' + str(result.get('reason')))
+          print(json.dumps(result))
+          PY
+          echo "::notice title=I6/G5 exact-Flash helper entry PC visits (NOT calls or costs)::$(jq -c '{candidate_sha256,rows}' "$RUNNER_TEMP/uart-command-pc/full/helper-entry-pcs.json" | cut -c1-2100)"
       - name: Probe terminal command and selected connected GPIO output
         env:
           QT_QPA_PLATFORM: offscreen
@@ -4629,6 +4648,7 @@ jobs:
             ${{ runner.temp }}/uart-command-pc-deep.log
             ${{ runner.temp }}/uart-command-pc-full.log
             ${{ runner.temp }}/uart-command-pc-full-source.log
+            ${{ runner.temp }}/uart-helper-entry-pcs.log
             ${{ runner.temp }}/uart-command-pc/**
             ${{ runner.temp }}/mega-stack-trial.log
             ${{ runner.temp }}/stack-o2-pc.log

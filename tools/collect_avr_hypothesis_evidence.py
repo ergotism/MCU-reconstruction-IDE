@@ -42,7 +42,8 @@ HYPOTHESES = {
                              'uart-command-pc/deep/summary.json',
                              'uart-command-pc/deep/cycle-delta-audit.json',
                              'uart-command-pc/full/summary.json',
-                             'uart-command-pc/full/source-summary.json'),
+                             'uart-command-pc/full/source-summary.json',
+                             'uart-command-pc/full/helper-entry-pcs.json'),
 }
 
 
