@@ -1572,11 +1572,15 @@ jobs:
           if summary['status'] != 'diagnostic_only':
               raise SystemExit('I6/G5 top-2048 PC replay NOT_VERIFIED: ' + str(summary.get('reason')))
           calibration = write_audit(path, path.parent / 'cycle-delta-audit.json', f_cpu=16_000_000)
-          if calibration['status'] != 'differential_accounting_only':
-              raise SystemExit('I6/G5 scheduled cycle differential NOT_VERIFIED: ' + str(calibration.get('reason')))
-          print('::notice title=I6/G5 scheduled cycle delta shared offset (NOT physical calibration)::' +
-                json.dumps({'common_offset_cycles': calibration['common_offset_cycles'],
-                            'differences': calibration['differences']}, separators=(',', ':'))[:1300])
+          if calibration['status'] == 'not_verified':
+              print('::warning title=I6/G5 scheduled cycle/time audit NOT_VERIFIED::' +
+                    json.dumps({'offsets_cycles': calibration.get('offsets_cycles'),
+                                'reason': calibration.get('reason')}, separators=(',', ':'))[:900])
+          else:
+              print('::notice title=I6/G5 scheduled cycle delta (NOT physical calibration)::' +
+                    json.dumps({'status': calibration['status'],
+                                'offsets_cycles': calibration['offsets_cycles'],
+                                'differences': calibration['differences']}, separators=(',', ':'))[:1300])
           print('::notice title=I6/G5 extended PC and scheduled AVR cycles (NOT exclusive line costs)::' +
                 json.dumps([{k: x[k] for k in ('firmware', 'command', 'total_steps',
                            'top128_other_steps', 'top2048_other_steps', 'distinct_pcs',

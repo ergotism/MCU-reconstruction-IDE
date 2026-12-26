@@ -31,7 +31,7 @@ def audit(summary: dict, *, f_cpu: int) -> dict:
                     abs(end_ps * 1e-12 - row['end_s']) > 1e-12):
                 raise ValueError('Invalid scheduled cycles or simulated-time boundaries')
             expected = (end_ps - start_ps) * f_cpu / 1e12
-            if not math.isfinite(expected) or abs(round(expected) - expected) > 0.01:
+            if not math.isfinite(expected):
                 raise ValueError('Window cannot be resolved at selected CPU clock')
             offset = cycles - round(expected)
             offsets.append(offset)
@@ -39,6 +39,7 @@ def audit(summary: dict, *, f_cpu: int) -> dict:
                                  'duration_ps': end_ps - start_ps,
                                  'total_scheduled_cycles': cycles,
                                  'nominal_duration_cycles': round(expected),
+                                 'nominal_fractional_cycles': round(expected - round(expected), 6),
                                  'scheduled_minus_nominal_cycles': offset})
         diffs = [{'command': observations[i]['command'],
                   'candidate_minus_reference_scheduled_cycles':
@@ -50,10 +51,18 @@ def audit(summary: dict, *, f_cpu: int) -> dict:
                       scope='Selected simulated-time UDR-to-TX windows and SR2 scheduled cycles only; '
                             'a common offset cancels in cross-image deltas but is NOT a calibrated '
                             'physical CPU cycle/time mapping or an exclusive function cost.')
+        result['offsets_cycles'] = offsets
         if len(set(offsets)) == 1 and all(
                 d['candidate_minus_reference_scheduled_cycles'] ==
                 d['candidate_minus_reference_nominal_duration_cycles'] for d in diffs):
             result.update(status='differential_accounting_only', common_offset_cycles=offsets[0])
+        elif (max(offsets) - min(offsets) <= 1 and all(
+                abs(d['candidate_minus_reference_scheduled_cycles'] -
+                    d['candidate_minus_reference_nominal_duration_cycles']) <= 1
+                for d in diffs)):
+            result.update(status='differential_accounting_rounded',
+                          common_offset_cycles=None,
+                          reason='Nominal time endpoints have fractional CPU cycles; ±1-cycle rounding')
         else:
             result['reason'] = 'Scheduled-cycle/time offsets are inconsistent; do not infer differential calibration'
     except (KeyError, TypeError, ValueError, IndexError, OverflowError) as exc:

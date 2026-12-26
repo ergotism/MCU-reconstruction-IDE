@@ -24,9 +24,18 @@ def test_shared_offset_cancels_only_in_selected_cross_hex_differences():
     assert [r['candidate_minus_reference_scheduled_cycles'] for r in report['differences']] == [92656, 263558]
 
 
+def test_one_cycle_rounding_is_recorded_but_not_exact_common_offset():
+    data = _measured()
+    data['rows'][2]['total_scheduled_cycles'] += 1
+    finding = audit(data, f_cpu=16_000_000)
+    assert finding['status'] == 'differential_accounting_rounded'
+    assert finding['common_offset_cycles'] is None
+    assert finding['offsets_cycles'] == [1320, 1320, 1321, 1320]
+
+
 def test_one_changed_window_cannot_claim_differential_accounting():
     rows = _measured()
-    rows['rows'][2]['total_scheduled_cycles'] += 1
+    rows['rows'][2]['total_scheduled_cycles'] += 3
     assert audit(rows, f_cpu=16_000_000)['status'] == 'not_verified'
     rows = deepcopy(_measured())
     rows['rows'][3]['firmware'] = 'original'
