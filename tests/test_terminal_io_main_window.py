@@ -30,6 +30,48 @@ def test_gui_freshness_checks_editor_mcu_and_clock(tmp_path):
                                   mcu_type='atmega2560', f_cpu=8_000_000)
 
 
+def test_stale_hex_is_rejected_by_all_automatic_gui_verifiers(tmp_path):
+    original = tmp_path / 'original.hex'
+    original.write_text(':00000001FF\n')
+    fake = SimpleNamespace(current_project_dir=tmp_path,
+                           pm=SimpleNamespace(get_original_firmware_path=lambda: original),
+                           _reconstructed_build_state=lambda: (tmp_path / 'reconstructed.hex', 'Target changed'),
+                           _simulide_setup=lambda: (_ for _ in ()).throw(
+                               AssertionError('Stale HEX reached SimulIDE setup')),
+                           _start_worker=lambda *a, **k: (_ for _ in ()).throw(
+                               AssertionError('Stale HEX reached an automatic worker')))
+    with patch.object(module.QMessageBox, 'warning') as warning:
+        module.MainWindow.action_auto_verify_simulide(fake)
+        module.MainWindow.action_compare_simulide(fake)
+        module.MainWindow.action_verify_io(fake)
+    assert warning.call_count == 3
+    assert all('Target changed' in call.args[2] for call in warning.call_args_list)
+
+
+def test_manual_flash_lists_stale_hex_only_as_explicit_last_choice(tmp_path):
+    project = tmp_path / 'project'
+    built = project / 'reconstructed_src/reconstructed.hex'
+    built.parent.mkdir(parents=True)
+    built.write_text(':00000001FF\n')
+    original = project / 'original.hex'
+    original.write_text(':00000001FF\n')
+    fake = SimpleNamespace(current_mcu='atmega2560', current_board_id=None,
+                           current_project_dir=project,
+                           dock_terminal=SimpleNamespace(serial_client=SimpleNamespace(is_connected=False)),
+                           pm=SimpleNamespace(get_original_firmware_path=lambda: original),
+                           toolchain=SimpleNamespace(avrdude=None),
+                           _reconstructed_build_state=lambda: (built, 'Target changed'),
+                           _start_worker=lambda *a, **k: (_ for _ in ()).throw(
+                               AssertionError('Flash worker must not start without user confirmation')))
+    with patch.object(module, 'FlashMcuDialog') as dialog:
+        dialog.return_value.exec.return_value = False
+        module.MainWindow.action_flash_mcu(fake)
+    candidates = dialog.call_args.kwargs['candidates']
+    assert candidates[0] == ('Оригинал из backup (откат)', original)
+    assert candidates[-1] == ('Скомпилированный C++ — УСТАРЕЛ', built)
+    assert all('УСТАРЕЛ' in label for label, path in candidates if path == built)
+
+
 def test_gui_routes_terminal_lines_to_separate_worker_without_com(tmp_path, monkeypatch):
     project = tmp_path / 'project'
     project.mkdir()
