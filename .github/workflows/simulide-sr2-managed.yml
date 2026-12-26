@@ -163,7 +163,7 @@ jobs:
             echo "::error title=Independent Mega scheduled PC cycles NOT_VERIFIED::$(tail -n 15 "$RUNNER_TEMP/pc-cycle-smoke/mega.log" | tr '\n' ' ' | cut -c1-2500)"
             exit 1
           fi
-          echo "::notice title=Independent AVR same-HEX cycle histograms (NOT cross-HEX equivalence)::$(jq -sc '[.[] | {mcu,total_steps,total_scheduled_cycles,other_steps,other_scheduled_cycles,same_hex_cycle_histogram_repeatable}]' "$RUNNER_TEMP/pc-cycle-smoke/328p/cycle-smoke.json" "$RUNNER_TEMP/pc-cycle-smoke/mega/cycle-smoke.json" | cut -c1-1300)"
+          echo "::notice title=Independent AVR same-HEX cycle histograms and IRQ partitions (NOT cross-HEX equivalence)::$(jq -sc '[.[] | {mcu,total_steps,total_scheduled_cycles,other_steps,other_scheduled_cycles,same_hex_cycle_histogram_repeatable,irq_partition}]' "$RUNNER_TEMP/pc-cycle-smoke/328p/cycle-smoke.json" "$RUNNER_TEMP/pc-cycle-smoke/mega/cycle-smoke.json" | cut -c1-2500)"
       - name: Fetch pinned convey15 reference HEX from successful source-build job
         uses: actions/download-artifact@v4
         with:
