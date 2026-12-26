@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 
 
@@ -15,6 +16,17 @@ def audit(summary: dict, *, f_cpu: int) -> dict:
               'f_cpu_hz': f_cpu}
     try:
         rows = summary['rows']
+        scenario_sha = summary.get('base_scenario_sha256')
+        schedule = summary.get('selected_serial_inputs')
+        if (not isinstance(scenario_sha, str) or not re.fullmatch(r'[0-9a-f]{64}', scenario_sha) or
+                not isinstance(schedule, list) or len(schedule) != 2 or
+                any(not isinstance(item, dict) or set(item) != {'time_s', 'text'} or
+                    type(item['time_s']) not in (int, float) or not math.isfinite(item['time_s']) or
+                    not isinstance(item['text'], str) or not item['text']
+                    for item in schedule)):
+            raise ValueError('Exact PC replay scenario identity and command schedule required')
+        result['base_scenario_sha256'] = scenario_sha
+        result['selected_serial_inputs'] = schedule
         if (summary['status'] != 'diagnostic_only' or type(f_cpu) is not int or
                 not 0 < f_cpu < 100_000_000 or len(rows) != 4 or
                 [r['firmware'] for r in rows] != ['original'] * 2 + ['reconstructed'] * 2 or

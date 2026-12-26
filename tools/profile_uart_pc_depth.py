@@ -93,7 +93,9 @@ def run(root: Path) -> dict:
     out = base / 'deep'
     out.mkdir(parents=True, exist_ok=True)
     prior = json.loads((base / 'pc-windows.json').read_text())
-    plan = json.loads((base / 'scenario.json').read_text())
+    source_scenario = base / 'scenario.json'
+    source_scenario_sha256 = hashlib.sha256(source_scenario.read_bytes()).hexdigest()
+    plan = json.loads(source_scenario.read_text())
     if (plan.get('pc_time_top_limit') is not None or len(plan['pc_time_windows']) != 4 or
             prior.get('status') != 'diagnostic_only' or
             plan['pc_time_windows'] != [{k: r[k] for k in ('start_s', 'end_s')} for r in prior['rows']]):
@@ -157,6 +159,10 @@ def run(root: Path) -> dict:
     summary = assess(prior, deep, mapped,
                      original_sha=measured['original_sha256'],
                      candidate_sha=measured['candidate_sha256'])
+    if summary['status'] == 'diagnostic_only':
+        summary['base_scenario_sha256'] = source_scenario_sha256
+        summary['selected_serial_inputs'] = [
+            {'time_s': item['time_s'], 'text': item['text']} for item in schedule]
     (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     return summary
 
