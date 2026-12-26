@@ -246,6 +246,50 @@ def validate_pc_branch_watch(reply: dict, requested: list[dict], flash_words: in
     return value
 
 
+def validate_pc_entry_address_probes(reply: dict, requested: list[dict], flash_words: int,
+                                     probes: list[dict], *, top_limit: int = 128) -> dict:
+    """Check r25:r24 entry observations partition exact PC visits, not ABI truth.
+
+    The ABI interpretation also requires an independent compiled-fixture
+    control and verified symbol signatures/Flash. This validator alone cannot
+    prove that the bytes are the original firmware's virtual address.
+    """
+    value = validate_pc_irq_partition(reply, requested, flash_words, top_limit=top_limit)
+    if (not isinstance(probes, list) or not 1 <= len(probes) <= 4 or len(requested) > 4 or
+            value.get('entry_probes') != probes):
+        raise SimulIDEError('Неверные или изменённые ABI-пробы входных адресов.')
+    pcs = set()
+    for probe in probes:
+        if not isinstance(probe, dict) or set(probe) != {
+                'pc_word', 'ram_start', 'data_end', 'stack_start', 'stack_end'}:
+            raise SimulIDEError('Неверный формат входной ABI-пробы.')
+        pc, start, data, stack, end = (probe[k] for k in
+            ('pc_word', 'ram_start', 'data_end', 'stack_start', 'stack_end'))
+        if (any(type(v) is not int for v in (pc, start, data, stack, end)) or
+                pc in pcs or not 0 <= pc < flash_words or
+                not 0x20 <= start < data <= stack < end <= 65536):
+            raise SimulIDEError('Входная ABI-проба вне Flash/SRAM или дублируется.')
+        pcs.add(pc)
+    for row in value['windows']:
+        sample = row.get('entry_address_probes')
+        if (not isinstance(sample, list) or len(sample) != len(probes) or
+                row['other_steps'] or row['other_scheduled_cycles']):
+            raise SimulIDEError('Входные адреса требуют полного PC-окна.')
+        counts = {p['pc_word']: p['steps'] for p in row['top_pcs']}
+        for requested_probe, item in zip(probes, sample):
+            if (not isinstance(item, dict) or set(item) != {'pc_word', 'entries', 'regions'} or
+                    item['pc_word'] != requested_probe['pc_word'] or
+                    not isinstance(item['regions'], list) or len(item['regions']) != 6):
+                raise SimulIDEError('Неполная таблица регионов входного адреса.')
+            values = [item['entries'], *item['regions']]
+            if (any(type(n) not in (int, float) or not math.isfinite(n) or int(n) != n or
+                    not 0 <= n < 2**53 for n in values) or
+                    sum(item['regions']) != item['entries'] or
+                    item['entries'] != counts.get(item['pc_word'], 0)):
+                raise SimulIDEError('Адресные регионы не сохраняют посещения входного PC.')
+    return value
+
+
 def validate_flash_pc_watch(reply: dict, addresses: list[int], duration_s: float,
                             serial_inputs: list[dict]) -> dict:
     """Attest bounded per-HEX PC samples, not dynamic function-call identity."""
@@ -714,7 +758,7 @@ def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
         raise SimulIDEError("Сценарий должен быть JSON-объектом.")
     # Unknown fields must fail closed: silently ignoring a requested stimulus
     # could report a false PASS for an untested command parser.
-    unsupported = set(scenario) - {"duration_s", "tolerance_s", "inputs", "channels", "serial", "watch_flash_byte_addresses", "pc_time_windows", "pc_time_top_limit", "pc_time_irq_partition", "pc_time_branch_words"}
+    unsupported = set(scenario) - {"duration_s", "tolerance_s", "inputs", "channels", "serial", "watch_flash_byte_addresses", "pc_time_windows", "pc_time_top_limit", "pc_time_irq_partition", "pc_time_branch_words", "pc_entry_address_probes"}
     if unsupported:
         raise SimulIDEError("Сценарий содержит неподдерживаемые поля: "
                             + ", ".join(sorted(map(str, unsupported)))
@@ -790,6 +834,24 @@ def validate_scenario(scenario: dict, inventory: dict, circ_id: str) -> dict:
                 len(set(words)) != len(words)):
             raise SimulIDEError('pc_time_branch_words: нужны 1..64 разных PC и IRQ-разбиение.')
         plan['pc_time_branch_words'] = words[:]
+    if 'pc_entry_address_probes' in scenario:
+        probes = scenario['pc_entry_address_probes']
+        if (plan.get('pc_time_irq_partition') is not True or
+                not isinstance(probes, list) or not 1 <= len(probes) <= 4):
+            raise SimulIDEError('pc_entry_address_probes: нужны 1..4 PC и IRQ-разбиение.')
+        seen = set()
+        for probe in probes:
+            if not isinstance(probe, dict) or set(probe) != {
+                    'pc_word', 'ram_start', 'data_end', 'stack_start', 'stack_end'}:
+                raise SimulIDEError('pc_entry_address_probes: неверная структура.')
+            pc, start, data, stack, end = (probe[k] for k in
+                ('pc_word', 'ram_start', 'data_end', 'stack_start', 'stack_end'))
+            if (any(type(v) is not int for v in (pc, start, data, stack, end)) or
+                    pc in seen or not 0 <= pc < 262144 or
+                    not 0x20 <= start < data <= stack < end <= 65536):
+                raise SimulIDEError('pc_entry_address_probes: адреса Flash/SRAM неверны.')
+            seen.add(pc)
+        plan['pc_entry_address_probes'] = [dict(x) for x in probes]
     if "watch_flash_byte_addresses" in scenario:
         addresses = scenario["watch_flash_byte_addresses"]
         if (not isinstance(addresses, list) or not 1 <= len(addresses) <= 16 or
@@ -940,6 +1002,8 @@ class SimulIDEAutomation:
             raise SimulIDEError('Runner не подтвердил IRQ-разбиение выбранных PC-окон.')
         if 'pc_time_branch_words' in scenario and caps.get('bounded_pc_branch_watch') is not True:
             raise SimulIDEError('Runner не подтвердил ограниченные BRxx-счётчики.')
+        if 'pc_entry_address_probes' in scenario and caps.get('bounded_pc_entry_address_probe') is not True:
+            raise SimulIDEError('Runner не подтвердил наблюдение ABI-входного адреса.')
         source = Path(circuit).resolve()
         inventory = inspect_circuit(source)
         plan = validate_scenario(scenario, inventory, circ_id)
@@ -991,6 +1055,14 @@ class SimulIDEAutomation:
                     if ('branch_words' in reply['bounded_pc_time_windows'] or any(
                             'branch_watch' in row for row in reply['bounded_pc_time_windows']['windows'])):
                         raise SimulIDEError('Runner вернул незапрошенные BRxx-счётчики.')
+                if 'pc_entry_address_probes' in plan:
+                    validate_pc_entry_address_probes(reply, plan['pc_time_windows'],
+                                                     reply.get('flash_size_words'),
+                                                     plan['pc_entry_address_probes'],
+                                                     top_limit=plan.get('pc_time_top_limit', 128))
+                elif ('entry_probes' in reply['bounded_pc_time_windows'] or any(
+                        'entry_address_probes' in row for row in reply['bounded_pc_time_windows']['windows'])):
+                    raise SimulIDEError('Runner вернул незапрошенные ABI-входные адреса.')
                 if not plan.get('pc_time_irq_partition') and any(
                         'irq_partition' in row for row in reply['bounded_pc_time_windows']['windows']):
                     raise SimulIDEError('Runner вернул незапрошенное IRQ-разбиение.')

@@ -58,6 +58,11 @@ on:
       - 'core/emulator/simulide_*.py'
       - 'tests/test_simulide_indirect_trace.py'
       - 'integrations/simulide_sr2/automation.patch'
+      - 'integrations/simulide_sr2/entry_address_fixture.c'
+      - 'integrations/simulide_sr2/entry_address_smoke.py'
+      - 'tools/select_avr_entry_address_probes.py'
+      - 'tests/test_select_avr_entry_address_probes.py'
+      - 'tools/profile_avr_helper_entry_addresses.py'
       - 'integrations/simulide_sr2/uart_smoke.c'
       - 'integrations/simulide_sr2/uart_data_smoke.c'
       - 'integrations/simulide_sr2/uart_flash_copy_scale.c'
@@ -306,7 +311,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_profile_avr_reconstruction.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_profile_pc_latency_windows.py tests/test_profile_uart_pc_depth.py tests/test_profile_uart_pc_full.py tests/test_audit_avr_window_cycle_delta.py tests/test_subdivide_pc_latency_windows.py tests/test_attribute_pc_latency_windows.py tests/test_probe_avr_stack_inline.py tests/test_probe_gpio_quiet.py tests/test_measure_uart_response_window.py tests/test_segment_uart_tx_path.py tests/test_measure_uart_rx_irq_window.py tests/test_probe_avr_dead_sreg_capture.py tests/test_avr_hypothesis_evidence.py tests/test_verify_generated_build.py tests/test_cpp_build_freshness_contract.py tests/test_simulide_pc_time_windows.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_audit_avr_register_sharing.py tests/test_audit_avr_flag_liveness.py tests/test_ir_io_access_audit.py tests/test_ir_standalone_contract.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
+          if ! python -m pytest -q tests/test_probe_avr_memory_native.py tests/test_probe_avr_memory_fastpath.py tests/test_probe_avr_copy_store.py tests/test_probe_avr_flash_inline.py tests/test_probe_avr_combined_startup.py tests/test_terminal_scenarios.py tests/test_attribute_avr_startup.py tests/test_compare_avr_startup_attribution.py tests/test_analyze_flash_copy_scale.py tests/test_probe_avr_copy_block.py tests/test_probe_avr_copy_block_cpp.py tests/test_probe_avr_post_startup.py tests/test_profile_avr_reconstruction.py tests/test_watch_reference_flash.py tests/test_relate_flash_watch_to_io.py tests/test_profile_pc_latency_windows.py tests/test_profile_uart_pc_depth.py tests/test_profile_uart_pc_full.py tests/test_audit_avr_window_cycle_delta.py tests/test_subdivide_pc_latency_windows.py tests/test_attribute_pc_latency_windows.py tests/test_probe_avr_stack_inline.py tests/test_probe_gpio_quiet.py tests/test_measure_uart_response_window.py tests/test_segment_uart_tx_path.py tests/test_measure_uart_rx_irq_window.py tests/test_probe_avr_dead_sreg_capture.py tests/test_avr_hypothesis_evidence.py tests/test_verify_generated_build.py tests/test_cpp_build_freshness_contract.py tests/test_simulide_pc_time_windows.py tests/test_select_avr_entry_address_probes.py tests/test_simulide_indirect_trace.py tests/test_compare_indirect_startup.py tests/test_diagnose_external_windows.py tests/test_assess_terminal_gpio_contract.py tests/test_segment_terminal_gpio_latency.py tests/test_probe_arduino_line_gpio.py tests/test_summarize_simulide_baseline.py tests/test_ir_behavioral_cpp.py tests/test_audit_avr_register_sharing.py tests/test_audit_avr_flag_liveness.py tests/test_ir_io_access_audit.py tests/test_ir_standalone_contract.py tests/test_ir_pointer_provenance.py tests/test_relate_pointer_pc.py tests/test_ir_structured_loops.py tests/test_ir_structured_loops_cpp.py tests/test_ir_pipeline.py::test_gui_builds_skeletons_and_fills_cpp_tab > "$RUNNER_TEMP/host-tests.log" 2>&1; then
             tail -n 110 "$RUNNER_TEMP/host-tests.log"
             echo "::error title=Host tests failed::$(tail -n 45 "$RUNNER_TEMP/host-tests.log" | tr '\n' ' ' | cut -c1-3800)"
             exit 1
@@ -1721,6 +1726,49 @@ jobs:
           fi
           echo "::notice title=I6/G5 selected mem_read/write BRxx decisions (NOT memory regions or costs)::$(jq -c '{candidate_sha256,same_hex_exact_repeat,rows: [.rows[] | {command,total_steps,helper_brxx}]}' "$RUNNER_TEMP/uart-command-pc/full/branch-replay/summary.json" | cut -c1-2300)"
           echo "::notice title=I6/G5 most visited exact-Flash BRxx PCs (NOT SRAM/SFR classes)::$(jq -c '[.rows[] | {command,top_observed_brxx}]' "$RUNNER_TEMP/uart-command-pc/full/branch-replay/summary.json" | cut -c1-2800)"
+      - name: Verify AVR-GCC r25:r24 address-entry probe on independent 328P fixture
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/abi-entry-fixture"
+          avr-gcc -mmcu=atmega328p -std=gnu11 -Os -Wall -Wextra -fno-ipa-cp -fno-ipa-sra \
+            integrations/simulide_sr2/entry_address_fixture.c \
+            -o "$RUNNER_TEMP/abi-entry-fixture/control.elf"
+          avr-objcopy -O ihex -R .eeprom "$RUNNER_TEMP/abi-entry-fixture/control.elf" \
+            "$RUNNER_TEMP/abi-entry-fixture/control.hex"
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from integrations.simulide_sr2.smoke import fixture
+          root = Path(os.environ['RUNNER_TEMP'])
+          fixture(root / 'simulide-sr2', root / 'abi-entry-fixture')
+          PY
+          if ! timeout 240s python integrations/simulide_sr2/entry_address_smoke.py \
+            --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+            --circuit "$RUNNER_TEMP/abi-entry-fixture/circuit.sim1" \
+            --firmware "$RUNNER_TEMP/abi-entry-fixture/control.hex" \
+            --elf "$RUNNER_TEMP/abi-entry-fixture/control.elf" \
+            --output "$RUNNER_TEMP/abi-entry-fixture/replay" \
+            > "$RUNNER_TEMP/abi-entry-fixture/control.log" 2>&1; then
+            echo "::error title=Independent 328P ABI entry NOT_VERIFIED::$(tail -n 17 "$RUNNER_TEMP/abi-entry-fixture/control.log" | tr '\n' ' ' | cut -c1-2900)"
+            exit 1
+          fi
+          echo "::notice title=Independent known-literal 328P ABI region control (NOT C++ helper proof)::$(jq -c '{firmware_sha256,observation,same_hex_repeat}' "$RUNNER_TEMP/abi-entry-fixture/replay/entry-address-smoke.json" | cut -c1-1600)"
+      - name: Replay exact-Flash mem_read/write entry arguments on identical candidate HEX
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq -e '.status == "diagnostic_only" and .same_hex_repeat == true' \
+            "$RUNNER_TEMP/abi-entry-fixture/replay/entry-address-smoke.json" >/dev/null
+          if ! timeout 240s python -m tools.profile_avr_helper_entry_addresses > "$RUNNER_TEMP/uart-helper-entry-addresses.log" 2>&1; then
+            echo "::error title=I6/G5 entry address observation NOT_VERIFIED::$(tail -n 17 "$RUNNER_TEMP/uart-helper-entry-addresses.log" | tr '\n' ' ' | cut -c1-3200)"
+            exit 1
+          fi
+          echo "::notice title=I6/G5 observed r25:r24 address bins (NOT helper costs/equivalence)::$(jq -c '{candidate_sha256,same_hex_exact_repeat,regions,rows}' "$RUNNER_TEMP/uart-command-pc/full/entry-address-replay/summary.json" | cut -c1-2500)"
       - name: Probe isolated out-of-line mem_read O2 on post-ready I6/G5
         env:
           QT_QPA_PLATFORM: offscreen
@@ -4705,6 +4753,9 @@ jobs:
             ${{ runner.temp }}/uart-command-pc-full.log
             ${{ runner.temp }}/uart-command-pc-full-source.log
             ${{ runner.temp }}/uart-helper-entry-pcs.log
+            ${{ runner.temp }}/uart-helper-entry-addresses.log
+            ${{ runner.temp }}/abi-entry-fixture/replay/**
+            ${{ runner.temp }}/abi-entry-fixture/control.log
             ${{ runner.temp }}/uart-helper-branch-paths.log
             ${{ runner.temp }}/mem-read-o2-trial.log
             ${{ runner.temp }}/mem-read-o2-g26.log

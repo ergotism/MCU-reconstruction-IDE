@@ -5,7 +5,8 @@ import pytest
 
 from core.emulator.simulide_automation import (validate_pc_time_windows,
                                               validate_pc_scheduled_cycles, validate_pc_irq_partition,
-                                              validate_pc_branch_watch, validate_scenario)
+                                              validate_pc_branch_watch, validate_pc_entry_address_probes,
+                                              validate_scenario)
 from core.emulator.simulide_controller import SimulIDEError
 
 
@@ -88,6 +89,34 @@ def test_branch_watch_requires_full_pc_coverage_and_exact_decision_sum():
         mutation(changed)
         with pytest.raises(SimulIDEError):
             validate_pc_branch_watch(changed, req, 1024, [4])
+
+
+def test_entry_address_regions_partition_exact_pc_visits_without_abi_claim():
+    req = [{'start_s': .1, 'end_s': .2}]
+    probe = {'pc_word': 4, 'ram_start': 0x100, 'data_end': 0x200,
+             'stack_start': 0x300, 'stack_end': 0x500}
+    sample = _reply()
+    row = sample['bounded_pc_time_windows']['windows'][0]
+    row.update(total_scheduled_cycles=16, top_pc_scheduled_cycles=[12, 4],
+               other_scheduled_cycles=0,
+               irq_partition={'foreground_steps': 10, 'foreground_scheduled_cycles': 16,
+                              'transition_steps': 0, 'transition_scheduled_cycles': 0,
+                              'entries': 0, 'exits': 0, 'irq_interior': []},
+               entry_address_probes=[{'pc_word': 4, 'entries': 8,
+                                      'regions': [1, 2, 3, 0, 2, 0]}])
+    sample['bounded_pc_time_windows']['entry_probes'] = [probe]
+    assert validate_pc_entry_address_probes(sample, req, 1024, [probe])['windows'][0][
+        'entry_address_probes'][0]['entries'] == 8
+    for mutation in (
+        lambda x: x['bounded_pc_time_windows']['windows'][0]['entry_address_probes'][0]['regions'].__setitem__(0, 2),
+        lambda x: x['bounded_pc_time_windows']['windows'][0]['entry_address_probes'][0].update(entries=9),
+        lambda x: x['bounded_pc_time_windows']['windows'][0].update(other_steps=1),
+        lambda x: x['bounded_pc_time_windows'].update(entry_probes=[]),
+    ):
+        changed = deepcopy(sample)
+        mutation(changed)
+        with pytest.raises(SimulIDEError):
+            validate_pc_entry_address_probes(changed, req, 1024, [probe])
 
 
 def test_sparse_pc_histogram_contract():
@@ -177,6 +206,18 @@ def test_scenario_windows_are_optional_and_fail_closed():
     branch = validate_scenario({**base, 'pc_time_windows': [{'start_s': .1, 'end_s': .2}],
                                 'pc_time_irq_partition': True, 'pc_time_branch_words': [4]}, inventory, 'mcu')
     assert branch['pc_time_branch_words'] == [4]
+    probe = {'pc_word': 4, 'ram_start': 0x100, 'data_end': 0x200,
+             'stack_start': 0x300, 'stack_end': 0x500}
+    attested = validate_scenario({**base, 'pc_time_windows': [{'start_s': .1, 'end_s': .2}],
+                                  'pc_time_irq_partition': True,
+                                  'pc_entry_address_probes': [probe]}, inventory, 'mcu')
+    assert attested['pc_entry_address_probes'] == [probe]
+    for invalid in ([], [probe, probe], [{**probe, 'stack_end': 0x10000 + 1}],
+                    [{**probe, 'data_end': 0x301}], [{**probe, 'pc_word': True}]):
+        with pytest.raises(SimulIDEError, match='pc_entry_address_probes'):
+            validate_scenario({**base, 'pc_time_windows': [{'start_s': .1, 'end_s': .2}],
+                               'pc_time_irq_partition': True,
+                               'pc_entry_address_probes': invalid}, inventory, 'mcu')
     for values in ([], [True], [4, 4], ['4'], list(range(65))):
         with pytest.raises(SimulIDEError, match='pc_time_branch_words'):
             validate_scenario({**base, 'pc_time_windows': [{'start_s': .1, 'end_s': .2}],

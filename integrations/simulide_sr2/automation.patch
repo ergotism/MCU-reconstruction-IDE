@@ -277,10 +277,10 @@ index d7b8571..ee35201 100644
  
 diff --git a/src/mcu_ide_runner.cpp b/src/mcu_ide_runner.cpp
 new file mode 100644
-index 0000000..09763d4
+index 0000000..7201a09
 --- /dev/null
 +++ b/src/mcu_ide_runner.cpp
-@@ -0,0 +1,948 @@
+@@ -0,0 +1,1020 @@
 +// Optional IDE automation entry point for SimulIDE 1.1.0-SR2.
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +#include <QApplication>
@@ -451,6 +451,7 @@ index 0000000..09763d4
 +            {"bounded_pc_time_windows_16384", true},
 +            {"bounded_pc_irq_partition", true},
 +            {"bounded_pc_branch_watch", true},
++            {"bounded_pc_entry_address_probe", true},
 +            {"mcus", QJsonArray{"atmega328p", "atmega2560"}}};
 +        std::printf("%s\n", QJsonDocument(caps).toJson(QJsonDocument::Compact).constData());
 +        return 0;
@@ -632,6 +633,36 @@ index 0000000..09763d4
 +            || ((opcode >> 3) & 0x7F) == 0) return fail("PC is not an unambiguous AVR BRxx");
 +        branchWords.insert(pc);
 +    }
++    const QJsonValue entryValue = scenario.value("pc_entry_address_probes");
++    if (!entryValue.isUndefined() && (!entryValue.isArray() || timeWindowRequest.isEmpty()
++        || timeWindowRequest.size() > 4 || entryValue.toArray().isEmpty()
++        || entryValue.toArray().size() > 4)) return fail("Invalid entry-address request");
++    const QJsonArray entryRequested = entryValue.toArray();
++    struct EntryProbe { quint32 pc; quint32 ramStart, dataEnd, stackStart, stackEnd; };
++    QVector<EntryProbe> entryProbes;
++    for (const auto &item : entryRequested) {
++        if (!item.isObject() || item.toObject().size() != 5)
++            return fail("Invalid entry-address probe object");
++        const QJsonObject obj = item.toObject();
++        for (const QString &key : {"pc_word", "ram_start", "data_end", "stack_start", "stack_end"}) {
++            const QJsonValue n = obj.value(key);
++            if (!n.isDouble() || n.toDouble() < 0 || n.toDouble() != std::floor(n.toDouble())
++                || n.toDouble() > (key == "pc_word" ? 262144 : 65536))
++                return fail("Invalid entry-address bounds");
++        }
++        const quint32 pc = quint32(obj.value("pc_word").toInt());
++        const quint32 ramStart = quint32(obj.value("ram_start").toInt());
++        const quint32 dataEnd = quint32(obj.value("data_end").toInt());
++        const quint32 stackStart = quint32(obj.value("stack_start").toInt());
++        const quint32 stackEnd = quint32(obj.value("stack_end").toInt());
++        if (pc >= selected->flashSize() || ramStart < 0x20 || ramStart >= dataEnd
++            || dataEnd > stackStart || stackStart >= stackEnd
++            || stackEnd > selected->ramSize()
++            || std::any_of(entryProbes.cbegin(), entryProbes.cend(),
++                           [pc](const EntryProbe& p){ return p.pc == pc; }))
++            return fail("Unbounded or overlapping entry-address probe");
++        entryProbes.append({pc, ramStart, dataEnd, stackStart, stackEnd});
++    }
 +    const int pcTimeTopLimit = topLimitValue.isUndefined() ? 128 : int(topLimitValue.toDouble());
 +    QVector<QPair<quint64,quint64>> timeWindowBounds;
 +    for (const auto &item : timeWindowRequest) {
@@ -648,6 +679,9 @@ index 0000000..09763d4
 +    QVector<QHash<quint32,quint64>> timeWindowPcCycles(timeWindowBounds.size());
 +    QVector<quint64> timeWindowSteps(timeWindowBounds.size(), 0);
 +    QVector<quint64> timeWindowCycles(timeWindowBounds.size(), 0);
++    QVector<QVector<QVector<quint64>>> entryCounts(
++        timeWindowBounds.size(), QVector<QVector<quint64>>(
++            entryProbes.size(), QVector<quint64>(6, 0)));
 +    QVector<QHash<quint32, QPair<quint64, quint64>>> timeWindowBranchCounts(timeWindowBounds.size());
 +    // The existing Interrupt::execute/exitInt callbacks bracket ISR execution.
 +    // A step with a dispatch or RETI transition is intentionally separate:
@@ -796,6 +830,27 @@ index 0000000..09763d4
 +        watchFirstPs.insert(pc, QVector<quint64>(watchBoundaries.size() + 1, 0));
 +    }
 +    int watchWindow = 0;
++    if (!entryProbes.isEmpty()) selected->setPreStepObserver([&](uint32_t pc){
++        // ABI probe: AVR-GCC 16-bit first argument in r25:r24, at the first
++        // instruction of an exact-Flash symbol, before its prologue changes it.
++        // Merely observes register-file bytes, no new data-space read callback.
++        if (!spSamples) return;
++        const quint64 tick = sim->circTime();
++        const quint64 at = tick ? tick - 1 : 0;
++        const uint8_t* ram = selected->getRam();
++        const quint16 address = quint16(ram[24]) | (quint16(ram[25]) << 8);
++        for (int i=0; i<timeWindowBounds.size(); ++i) {
++            if (at < timeWindowBounds[i].first || at >= timeWindowBounds[i].second) continue;
++            for (int j=0; j<entryProbes.size(); ++j) {
++                const auto &p = entryProbes[j];
++                if (p.pc != pc) continue;
++                const int region = address < 0x20 ? 0 : address < p.ramStart ? 1 :
++                    address < p.dataEnd ? 2 : address < p.stackStart ? 3 :
++                    address < p.stackEnd ? 4 : 5;
++                ++entryCounts[i][j][region];
++            }
++        }
++    });
 +    selected->setStepObserver([&](uint32_t pcAfterInstruction){
 +        ++observedCpuSteps;
 +        if (spSamples && !timeWindowBounds.isEmpty()) {
@@ -994,6 +1049,7 @@ index 0000000..09763d4
 +    for (auto it=samples.begin(); it!=samples.end(); ++it)
 +        it.value()->pin->getEnode()->remFromChangedCallback(it.value().get());
 +    if (terminal) terminal->setCapture({});
++    selected->setPreStepObserver({});
 +    selected->setStepObserver({});
 +    selected->setIndirectDataObserver({});
 +    selected->setUartRxObserver({});
@@ -1157,12 +1213,28 @@ index 0000000..09763d4
 +                }
 +                row.insert("branch_watch", choices);
 +            }
++            if (!entryProbes.isEmpty()) {
++                QJsonArray probes;
++                for (int j=0; j<entryProbes.size(); ++j) {
++                    const auto &p = entryProbes[j];
++                    const auto &counts = entryCounts[i][j];
++                    quint64 total = 0;
++                    QJsonArray regions;
++                    for (quint64 count : counts) { total += count; regions.append(double(count)); }
++                    if (total != timeWindowPcs[i].value(p.pc))
++                        return fail("Entry ABI observations do not balance exact PC steps");
++                    probes.append(QJsonObject{{"pc_word", int(p.pc)}, {"entries", double(total)},
++                        {"regions", regions}});
++                }
++                row.insert("entry_address_probes", probes);
++            }
 +            results.append(row);
 +        }
 +        QJsonObject windowReply{{"requested", timeWindowRequest}, {"windows", results},
 +            {"scope", QString("Selected AVR PC before step, explicit simulated-time windows; top %1 PCs and residual steps. Not full path, call stack, source cost, I/O causality or equivalence").arg(pcTimeTopLimit)}};
 +        if (pcTimeTopLimit != 128) windowReply.insert("top_limit", pcTimeTopLimit);
 +        if (!branchWords.isEmpty()) windowReply.insert("branch_words", branchRequested);
++        if (!entryProbes.isEmpty()) windowReply.insert("entry_probes", entryRequested);
 +        reply.insert("bounded_pc_time_windows", windowReply);
 +    }
 +    if (!watchRequested.isEmpty()) {
@@ -1311,7 +1383,7 @@ index d0a095e..518dd5b 100644
  }   }
  
 diff --git a/src/microsim/e_mcu.cpp b/src/microsim/e_mcu.cpp
-index e0e5ab1..d641e87 100644
+index e0e5ab1..138b7bc 100644
 --- a/src/microsim/e_mcu.cpp
 +++ b/src/microsim/e_mcu.cpp
 @@ -21,6 +21,26 @@
@@ -1341,9 +1413,11 @@ index e0e5ab1..d641e87 100644
  eMcu::eMcu( Mcu* comp, QString id )
      : DataSpace()
      , eIou( comp, id )
-@@ -109,7 +129,9 @@ void eMcu::stepCpu()
+@@ -108,8 +128,11 @@ void eMcu::stepCpu()
+ {
      if( !m_flashSize || m_cpu->getPC() < m_flashSize )
      {
++        if( m_preStepObserver && m_state == mcuRunning ) m_preStepObserver(m_cpu->getPC());
          if( m_state == mcuRunning ) m_cpu->runStep();
 +        const uint32_t pcAfterInstruction = m_cpu->getPC();
          m_interrupts.runInterrupts();
@@ -1352,7 +1426,7 @@ index e0e5ab1..d641e87 100644
          m_state = mcuError;
          m_component->crash( true );
 diff --git a/src/microsim/e_mcu.h b/src/microsim/e_mcu.h
-index 923100d..5348ee8 100644
+index 923100d..a1bd455 100644
 --- a/src/microsim/e_mcu.h
 +++ b/src/microsim/e_mcu.h
 @@ -6,6 +6,7 @@
@@ -1363,7 +1437,7 @@ index 923100d..5348ee8 100644
  #include "e_iou.h"
  #include "mcutimer.h"
  #include "mcuuart.h"
-@@ -60,6 +61,26 @@ class eMcu : public DataSpace, public eIou
+@@ -60,6 +61,27 @@ class eMcu : public DataSpace, public eIou
          inline int sleepMode() { return m_sleepModule->mode(); }
  
          void stepCpu();
@@ -1372,6 +1446,7 @@ index 923100d..5348ee8 100644
 +        void setIndirectDataObserver( std::function<void(uint32_t,uint16_t,char,bool)> cb ) { m_indirectDataObserver = cb; }
 +        void observeIndirectData( uint16_t address, char pointer, bool write );
 +        // Optional managed-runner hook, after each instruction and interrupt.
++        void setPreStepObserver( std::function<void(uint32_t)> callback ) { m_preStepObserver = callback; }
 +        void setStepObserver( std::function<void(uint32_t)> callback ) { m_stepObserver = callback; }
 +        // Optional selected-device USART observer; never changes AVR execution.
 +        void setUartRxObserver( std::function<void(const QString&,bool,uint8_t,bool,int)> cb ) { m_uartRxObserver = cb; }
@@ -1390,11 +1465,12 @@ index 923100d..5348ee8 100644
  
          void setDebugger( BaseDebugger* deb );
          void setDebugging( bool d );
-@@ -158,6 +179,12 @@ class eMcu : public DataSpace, public eIou
+@@ -158,6 +180,13 @@ class eMcu : public DataSpace, public eIou
          // Debugger:
          BaseDebugger* m_debugger;
          bool          m_debugging;
 +        std::function<void(uint32_t,uint16_t,char,bool)> m_indirectDataObserver;
++        std::function<void(uint32_t)> m_preStepObserver;
 +        std::function<void(uint32_t)> m_stepObserver;
 +        std::function<void(const QString&,bool,uint8_t,bool,int)> m_uartRxObserver;
 +        std::function<void(const QString&,bool,uint16_t,uint32_t)> m_interruptObserver;
