@@ -20,7 +20,7 @@ SYMBOL = re.compile(r'^([0-9a-fA-F]{1,8}) ([0-9a-fA-F]{1,8}) [Tt] fw::(mem_read|
 
 def select(*, candidate: Path, debug_elf: Path, mapping: dict,
            windows: dict, summary: dict, entries: dict,
-           nm: str = 'avr-nm') -> dict:
+           nm: str = 'avr-nm', addr2line: str = 'avr-addr2line') -> dict:
     result = {'status': 'not_verified', 'equivalence_proven': False}
     try:
         digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
@@ -72,6 +72,17 @@ def select(*, candidate: Path, debug_elf: Path, mapping: dict,
         choices.sort(key=lambda x: x['pc_word'])
         if not 1 <= len(choices) <= 64 or len({x['pc_word'] for x in choices}) != len(choices):
             raise ValueError('Unbounded or duplicate selected branch PCs')
+        lines = subprocess.run([addr2line, '-f', '-C', '-e', str(debug_elf),
+                                *(f'0x{2 * x["pc_word"]:x}' for x in choices)],
+                               check=True, capture_output=True, text=True, timeout=30).stdout.splitlines()
+        if len(lines) != 2 * len(choices):
+            raise ValueError('Incomplete bounded debug branch line mapping')
+        for choice, function, location in zip(choices, lines[::2], lines[1::2]):
+            if (not function.startswith('fw::' + choice['helper'] + '(') or
+                    not location.rsplit(':', 1)[-1].isdigit() or
+                    not location.split(':', 1)[0].endswith('generated.cpp')):
+                raise ValueError('Branch debug line not in exact helper source')
+            choice['cpp_line'] = int(location.rsplit(':', 1)[-1])
         result.update(status='diagnostic_only', candidate_sha256=digest,
                       branches=choices, pc_time_branch_words=[x['pc_word'] for x in choices],
                       scope='Executed BRBS/BRBC only, within exact-Flash nm function ranges; '

@@ -33,11 +33,16 @@ def test_selects_only_executed_nonzero_offset_branch_in_exact_helper_bounds(tmp_
     args = _inputs(tmp_path)
     text = '00000020 00000008 t fw::mem_read(unsigned int, unsigned long)\n' \
            '00000040 00000008 t fw::mem_write(unsigned int, unsigned char, unsigned long)\n'
-    monkeypatch.setattr(mod.subprocess, 'run', lambda *_, **__: SimpleNamespace(stdout=text))
+    def fake(args, **_):
+        return SimpleNamespace(stdout=(text if args[0] == 'avr-nm' else
+            'fw::mem_read(unsigned int, unsigned long)\ngenerated.cpp:59\n'
+            'fw::mem_write(unsigned int, unsigned char, unsigned long)\ngenerated.cpp:72\n'))
+    monkeypatch.setattr(mod.subprocess, 'run', fake)
     result = mod.select(**args)
     assert result['status'] == 'diagnostic_only'
     assert result['pc_time_branch_words'] == [17, 33]
     assert all(x['opcode_word'] == 0xF409 for x in result['branches'])
+    assert [x['cpp_line'] for x in result['branches']] == [59, 72]
     for mutation in (
             lambda a: a['mapping'].update(debug_flash_identical=False),
             lambda a: a['summary'].update(candidate_pc_coverage_complete=False),
