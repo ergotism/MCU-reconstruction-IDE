@@ -164,6 +164,33 @@ jobs:
             exit 1
           fi
           echo "::notice title=Independent AVR same-HEX cycle histograms and IRQ partitions (NOT cross-HEX equivalence)::$(jq -sc '[.[] | {mcu,total_steps,total_scheduled_cycles,other_steps,other_scheduled_cycles,same_hex_cycle_histogram_repeatable,irq_partition}]' "$RUNNER_TEMP/pc-cycle-smoke/328p/cycle-smoke.json" "$RUNNER_TEMP/pc-cycle-smoke/mega/cycle-smoke.json" | cut -c1-2500)"
+      - name: Exercise active timer interrupt on independent synthetic 328P HEX
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: bash
+        run: |
+          set -euo pipefail
+          avr-gcc -mmcu=atmega328p -Os -Wall -Wextra \
+            -o "$RUNNER_TEMP/pc-cycle-smoke/irq328p.elf" integrations/simulide_sr2/avr_irq_fixture.c
+          avr-objcopy -O ihex -R .eeprom "$RUNNER_TEMP/pc-cycle-smoke/irq328p.elf" \
+            "$RUNNER_TEMP/pc-cycle-smoke/irq328p.hex"
+          if ! python integrations/simulide_sr2/pc_cycle_smoke.py \
+            --runner "$RUNNER_TEMP/simulide-sr2/build-managed/executables/SimulIDE_1.1.0-SR2/simulide" \
+            --circuit "$RUNNER_TEMP/avr-smoke/circuit.sim1" \
+            --firmware "$RUNNER_TEMP/pc-cycle-smoke/irq328p.hex" \
+            --output "$RUNNER_TEMP/pc-cycle-smoke/irq328p" \
+            --mcu atmega328p --circ-id mega328-109 --channel mega328-109-PORTB0 \
+            --source-pin "Voltage Source-900-outPin" \
+            > "$RUNNER_TEMP/pc-cycle-smoke/irq328p.log" 2>&1; then
+            echo "::error title=Independent active-IRQ 328P same-HEX NOT_VERIFIED::$(tail -n 15 "$RUNNER_TEMP/pc-cycle-smoke/irq328p.log" | tr '\n' ' ' | cut -c1-2500)"
+            exit 1
+          fi
+          jq -e '.same_hex_cycle_histogram_repeatable == true and .irq_partition.entries > 0 and .irq_partition.exits > 0 and (.irq_partition.irq_interior | any(.steps > 0 and .scheduled_cycles >= .steps)) and .irq_partition.foreground_steps > 0' \
+            "$RUNNER_TEMP/pc-cycle-smoke/irq328p/cycle-smoke.json" >/dev/null || {
+              echo "::error title=Independent active-IRQ 328P unexercised::Timer ISR must execute in selected window"
+              exit 1
+            }
+          echo "::notice title=Independent synthetic 328P active-IRQ same-HEX partition (NOT general firmware equivalence)::$(jq -c '{firmware_sha256,total_steps,total_scheduled_cycles,irq_partition}' "$RUNNER_TEMP/pc-cycle-smoke/irq328p/cycle-smoke.json" | cut -c1-1800)"
       - name: Fetch pinned convey15 reference HEX from successful source-build job
         uses: actions/download-artifact@v4
         with:
