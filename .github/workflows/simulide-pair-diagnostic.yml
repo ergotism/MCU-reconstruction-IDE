@@ -1639,7 +1639,8 @@ jobs:
                                           root / 'current-candidate/generated.cpp',
                                           json.loads((out / 'pc-windows.json').read_text()),
                                           out / 'source', max_pcs=32768)
-          if result['status'] != 'diagnostic_only':
+          if result['status'] != 'diagnostic_only' or not result['debug_flash_identical'] or \
+                  result['candidate_sha256'] != summary['candidate_sha256']:
               raise SystemExit('Full PC debug-Flash mapping NOT_VERIFIED: ' + str(result.get('reason')))
           rows = []
           if len(result['windows']) != 2:
