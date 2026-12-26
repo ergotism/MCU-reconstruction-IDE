@@ -848,6 +848,10 @@ def emit_cpp(program: IRProgram) -> CppEmitResult:
         "// циклов задержки), не сохраняются: pulseIn, SoftwareSerial и Servo ведут себя иначе.",
         "// Те же байты и тайминг даёт «Точный C++».",
         "// Обращение вне отображённой памяти останавливает МК: адрес в fw::trap_address.",
+        "// Standalone avr-g++ build, NOT an Arduino sketch: no setup()/loop() or Arduino core main().",
+        "#if defined(ARDUINO)",
+        '#error "Standalone reconstructed AVR C++: compile without Arduino core; setup()/loop() conversion is not implemented"',
+        "#endif",
         "#include <avr/io.h>",
         "#include <avr/interrupt.h>",
     ]
